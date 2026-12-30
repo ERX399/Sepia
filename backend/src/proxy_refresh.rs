@@ -170,6 +170,40 @@ impl ProxyRefreshJobs {
     }
 }
 
+/// Refresh one due subscription after the scheduler has checked maintenance
+/// and site role. Only committed changes need a version bump and a console hint.
+pub async fn refresh_scheduled_subscription(
+    state: &crate::server::AppState,
+    subscription_id: i64,
+    client: &reqwest::Client,
+) -> Result<bool, String> {
+    refresh_scheduled_with_bump(state, subscription_id, client, || {
+        state.store.bump_config_version()
+    })
+    .await
+}
+
+async fn refresh_scheduled_with_bump<T, E>(
+    state: &crate::server::AppState,
+    subscription_id: i64,
+    client: &reqwest::Client,
+    bump: impl AsyncFnOnce() -> Result<T, E>,
+) -> Result<bool, String> {
+    let changed = state
+        .store
+        .refresh_proxy_subscription_inner(subscription_id, client, &state.keys, None)
+        .await?;
+    if changed {
+        // The merge is already committed. Never replay it or suppress the
+        // local hint because the separate version update failed.
+        if bump().await.is_err() {
+            eprintln!("scheduled proxy refresh committed but version update failed");
+        }
+        state.events.publish(&["providers", "routes"]);
+    }
+    Ok(changed)
+}
+
 /// Starts (or joins) the manual refresh of the subscription and returns at
 /// once: the feed is fetched and its nodes merged in the background. The job
 /// publishes `providers` and `routes` when the merge succeeded — nothing is
@@ -215,6 +249,54 @@ mod tests {
     use std::sync::Arc;
 
     use super::{CANCELLED, ProxyRefreshJob, ProxyRefreshJobs};
+
+    #[tokio::test]
+    async fn failed_version_update_still_publishes_once_after_commit() {
+        use axum::{Router, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::broadcast::error::TryRecvError;
+
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let calls = downloads.clone();
+        let router = Router::new().route(
+            "/",
+            get(move || async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                "http://127.0.0.1:8001"
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("notify.db"))
+            .await
+            .unwrap();
+        let state = crate::server::AppState::for_testing(store.clone()).await;
+        let pool = store.create_proxy_pool("Notify", 3, 60).await.unwrap();
+        let sub = store
+            .create_proxy_subscription(pool.id, &url, "raw", 3600, true)
+            .await
+            .unwrap();
+        let mut receiver = state.events.subscribe();
+        let mut attempts = 0;
+        let bump = async || {
+            assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 1);
+            assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+            attempts += 1;
+            Err::<(), _>(())
+        };
+        let changed = super::refresh_scheduled_with_bump(&state, sub.id, &client, bump)
+            .await
+            .unwrap();
+        assert!(changed);
+        assert_eq!(attempts, 1);
+        assert_eq!(downloads.load(Ordering::Relaxed), 1);
+        assert_eq!(receiver.try_recv().unwrap(), ["providers", "routes"]);
+        assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+        server.abort();
+    }
 
     fn fresh_job() -> Arc<ProxyRefreshJob> {
         ProxyRefreshJob::new(7, 3)

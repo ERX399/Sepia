@@ -1100,6 +1100,21 @@ impl Store {
         keys: &crate::KeyStore,
         job: Option<&crate::proxy_refresh::ProxyRefreshJob>,
     ) -> Result<ProxySubscription, String> {
+        self.refresh_proxy_subscription_inner(subscription_id, client, keys, job)
+            .await?;
+        self.subscription_by_id(subscription_id)
+            .await?
+            .ok_or_else(|| "proxy subscription not found".into())
+    }
+
+    /// Returns whether the committed merge changed this subscription's nodes.
+    pub(crate) async fn refresh_proxy_subscription_inner(
+        &self,
+        subscription_id: i64,
+        client: &reqwest::Client,
+        keys: &crate::KeyStore,
+        job: Option<&crate::proxy_refresh::ProxyRefreshJob>,
+    ) -> Result<bool, String> {
         let subscription = self
             .subscription_by_id(subscription_id)
             .await?
@@ -1197,17 +1212,14 @@ impl Store {
         };
         match feed {
             Ok(feed) => {
-                if let Err(message) = self
+                let result = self
                     .merge_subscription_nodes(&subscription, &feed.nodes, feed.skipped as i64, keys)
-                    .await
-                {
-                    self.finish_subscription_refresh(&subscription, &message, 0, 0)
+                    .await;
+                if let Err(message) = &result {
+                    self.finish_subscription_refresh(&subscription, message, 0, 0)
                         .await?;
-                    return Err(message);
                 }
-                self.subscription_by_id(subscription_id)
-                    .await?
-                    .ok_or_else(|| "proxy subscription not found".into())
+                result
             }
             Err(message) => {
                 eprintln!(
@@ -1263,7 +1275,7 @@ impl Store {
         nodes: &[crate::proxy_feed::FeedNode],
         skipped: i64,
         keys: &crate::KeyStore,
-    ) -> Result<usize, String> {
+    ) -> Result<bool, String> {
         use std::collections::HashMap;
         // The whole merge is one transaction: concurrent refreshes of the same
         // subscription serialize (SQLite write lock) instead of double-inserting
@@ -1323,6 +1335,7 @@ impl Store {
         .fetch_one(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
+        let mut changed = false;
         let mut imported = 0usize;
         for node in nodes {
             imported += 1;
@@ -1341,6 +1354,7 @@ impl Store {
                     .await
                     .map_err(|e| e.to_string())?;
                 } else {
+                    changed = true;
                     let id = crate::database::insert_id(
                         &mut tx,
                         self.pool.kind(),
@@ -1372,6 +1386,7 @@ impl Store {
                 (Some(n), Some(c))
             };
             if let Some(entry) = owned.remove(&node.identity()) {
+                changed |= !entry.plain_secret_matches(keys, &node.password);
                 sqlx::query(
                     "UPDATE proxy_entries SET secret_nonce = ?, secret_ciphertext = ? \
                      WHERE id = ?",
@@ -1383,6 +1398,7 @@ impl Store {
                 .await
                 .map_err(|e| e.to_string())?;
             } else {
+                changed = true;
                 sqlx::query(
                     "INSERT INTO proxy_entries (pool_id, scheme, host, port, username, \
                      secret_nonce, secret_ciphertext, source, subscription_id, position) \
@@ -1404,6 +1420,7 @@ impl Store {
             }
         }
         // Nodes that vanished from the feed lose their entries (and health).
+        changed |= !owned.is_empty();
         for entry in owned.values() {
             sqlx::query("DELETE FROM proxy_entries WHERE id = ?")
                 .bind(entry.id)
@@ -1424,7 +1441,21 @@ impl Store {
         .await
         .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
-        Ok(imported)
+        Ok(changed)
+    }
+}
+
+impl ProxyEntry {
+    // Compare effective values before replacing the encrypted columns. A partial
+    // or unreadable old value can still be repaired by the normal merge.
+    fn plain_secret_matches(&self, keys: &crate::KeyStore, incoming: &str) -> bool {
+        match (&self.secret_nonce, &self.secret_ciphertext) {
+            (None, None) => incoming.is_empty(),
+            (Some(nonce), Some(ciphertext)) if !incoming.is_empty() => keys
+                .decrypt(nonce, ciphertext)
+                .is_ok_and(|current| &*current == incoming),
+            _ => false,
+        }
     }
 }
 
@@ -1747,5 +1778,50 @@ fn proxy_entry_from_row(row: sqlx::any::AnyRow) -> ProxyEntry {
         tunnel_ciphertext: row.get("tunnel_ciphertext"),
         secret_nonce: nonce,
         secret_ciphertext: ciphertext,
+    }
+}
+
+#[cfg(test)]
+mod subscription_merge_tests {
+    use crate::{Store, proxy_feed::FeedNode, server::AppState};
+
+    #[tokio::test]
+    async fn matched_plain_entry_uses_the_new_value_after_commit() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("merge.db"))
+            .await
+            .unwrap();
+        let state = AppState::for_testing(store.clone()).await;
+        let pool = store.create_proxy_pool("Merge", 3, 60).await.unwrap();
+        let sub = store
+            .create_proxy_subscription(pool.id, "http://127.0.0.1/feed", "raw", 3600, true)
+            .await
+            .unwrap();
+        let mut node = FeedNode {
+            scheme: "http".into(),
+            host: "127.0.0.1".into(),
+            port: 8001,
+            username: "example".into(),
+            password: String::new(),
+            tunnel: None,
+        };
+        for revision in 1..=2 {
+            node.password = format!("row{revision}");
+            assert!(
+                store
+                    .merge_subscription_nodes(&sub, std::slice::from_ref(&node), 0, &state.keys)
+                    .await
+                    .unwrap()
+            );
+            let mut entries = store.proxy_entries(pool.id).await.unwrap();
+            assert_eq!(entries.len(), 1);
+            let mut entry = entries.remove(0);
+            assert!(entry.plain_secret_matches(&state.keys, &node.password));
+            let nonce = entry.secret_nonce.take();
+            assert!(!entry.plain_secret_matches(&state.keys, ""));
+            entry.secret_nonce = nonce;
+            entry.secret_ciphertext = None;
+            assert!(!entry.plain_secret_matches(&state.keys, &node.password));
+        }
     }
 }

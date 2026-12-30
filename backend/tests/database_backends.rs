@@ -17,6 +17,8 @@
 
 #[path = "support/group_events.rs"]
 mod group_events;
+#[path = "support/scheduled_proxy.rs"]
+mod scheduled_proxy;
 
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
@@ -762,6 +764,7 @@ async fn backend_contract(backend: Backend) {
         provider.id,
     )
     .await;
+    scheduled_proxy::assert_scheduled_merges(&state).await;
     assert_model_sync_toggle(state.clone(), &session, provider.id).await;
     assert_enable_endpoints_reject_a_missing_resource(
         state.clone(),
