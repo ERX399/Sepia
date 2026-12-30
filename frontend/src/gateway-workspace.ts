@@ -422,9 +422,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     setKeySession(panel)
   }, [])
 
-  // Subscribe to gateway change hints once a session exists; EventSource
-  // reconnects on its own, and a re-open means events may have been missed, so
-  // it asks for one full refresh.
+  // Subscribe to gateway change hints once a session exists. A stream the
+  // browser gave up on is reopened with backoff; every open, including the
+  // first, asks for one full refresh because events may have been missed.
   const liveSession = session !== null && status !== 'login'
   useEffect(() => {
     if (!liveSession) return
@@ -432,7 +432,6 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     let closed = false
     const dirty = new Set<WorkspaceDomain>()
     let dirtyAll = false
-    const source = new EventSource('/api/v1/events')
     const request = (domains: LiveRefreshDomains) => {
       if (closed || capturedEpoch !== authEpoch.current) return
       if (document.hidden) {
@@ -442,12 +441,40 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       }
       live.hint(domains)
     }
-    // A reconnect may have missed changes while the stream was down.
-    source.onopen = () => request('all')
-    source.onmessage = (message) => {
-      const domains = parseLiveEvent(message.data)
-      if (domains !== null) request(domains)
+    let source: EventSource | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let retryDelay = 1_000
+    const disconnect = () => {
+      if (!source) return
+      source.onopen = source.onmessage = source.onerror = null
+      source.close()
+      source = undefined
     }
+    const connect = () => {
+      if (closed || source || capturedEpoch !== authEpoch.current) return
+      const current = new EventSource('/api/v1/events')
+      source = current
+      current.onopen = () => {
+        // Events may have been missed before any open, including the first.
+        if (current !== source) return
+        retryDelay = 1_000
+        request('all')
+      }
+      current.onmessage = (message) => {
+        if (current !== source) return
+        const domains = parseLiveEvent(message.data)
+        if (domains !== null) request(domains)
+      }
+      current.onerror = () => {
+        // CONNECTING means the browser is already retrying. A terminal HTTP
+        // error (e.g. 502) instead leaves this EventSource permanently CLOSED.
+        if (current !== source || current.readyState !== EventSource.CLOSED) return
+        disconnect()
+        retry = setTimeout(connect, retryDelay)
+        retryDelay = Math.min(30_000, retryDelay * 2)
+      }
+    }
+    connect()
     const onVisibility = () => {
       if (closed || capturedEpoch !== authEpoch.current) return
       if (!document.hidden && (dirtyAll || dirty.size)) {
@@ -461,7 +488,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     return () => {
       closed = true
       document.removeEventListener('visibilitychange', onVisibility)
-      source.close()
+      clearTimeout(retry)
+      disconnect()
     }
   }, [capturedEpoch, live, liveSession])
 
