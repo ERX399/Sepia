@@ -212,6 +212,7 @@ fn tool(value: &Value) -> Result<Tool, String> {
     };
     Ok(Tool {
         name: text(function.get("name"))?,
+        anthropic_cache_control: None,
         description: function
             .get("description")
             .and_then(Value::as_str)
@@ -328,6 +329,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .filter(|s| !s.is_empty())
             .ok_or("model is required")?,
         system,
+        anthropic_system: Vec::new(),
         messages,
         max_tokens: max_tokens(
             root.get("max_tokens")

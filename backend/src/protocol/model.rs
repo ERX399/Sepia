@@ -95,6 +95,8 @@ pub struct Message {
     /// Opaque native Responses replay item (reasoning or an unknown item type).
     /// Kept separate from chat content; only the Responses encoder forwards it.
     pub responses_reasoning: Option<Value>,
+    /// Native cache breakpoints indexed by the original content block.
+    pub anthropic_cache_control: std::collections::BTreeMap<usize, Value>,
 }
 
 impl Message {
@@ -105,6 +107,7 @@ impl Message {
             content: vec![ContentBlock::Text(text.clone())],
             text,
             responses_reasoning: None,
+            anthropic_cache_control: Default::default(),
         }
     }
     pub fn with_content(role: Role, content: Vec<ContentBlock>) -> Self {
@@ -117,6 +120,7 @@ impl Message {
             text,
             content,
             responses_reasoning: None,
+            anthropic_cache_control: Default::default(),
         }
     }
 }
@@ -126,6 +130,14 @@ pub struct Tool {
     pub name: String,
     pub description: Option<String>,
     pub parameters: Value,
+    pub anthropic_cache_control: Option<Value>,
+}
+
+/// Retain block boundaries without keeping a second, unredacted system prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnthropicSystemBlock {
+    pub(super) newlines: usize,
+    pub(super) cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -142,6 +154,7 @@ pub enum ToolChoice {
 pub struct ChatRequest {
     pub model: String,
     pub system: Option<String>,
+    pub anthropic_system: Vec<AnthropicSystemBlock>,
     pub messages: Vec<Message>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,

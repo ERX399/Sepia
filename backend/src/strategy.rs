@@ -1040,6 +1040,7 @@ mod tests {
             text: "0123456789ab".into(),
             content: vec![],
             responses_reasoning: None,
+            anthropic_cache_control: Default::default(),
         };
         assert_eq!(estimate_tokens(Some("abcd"), &[message]), 4);
         assert_eq!(estimate_tokens(None, &[]), 1);

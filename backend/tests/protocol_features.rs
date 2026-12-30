@@ -731,6 +731,83 @@ fn openai_and_anthropic_tolerate_unknown_roles_and_thinking_parts() {
 }
 
 #[test]
+fn anthropic_cache_control_stays_on_the_original_system_message_and_tool_blocks() {
+    let short = json!({"type":"ephemeral","ttl":"5m"});
+    let long = json!({"type":"ephemeral","ttl":"1h"});
+    let input = json!({
+        "model":"alias","max_tokens":64,
+        "system":[
+            {"type":"text","text":"Rules\ncontinued","cache_control":long},
+            {"type":"text","text":"Context"}
+        ],
+        "tools":[
+            {"name":"lookup","description":"Lookup","input_schema":{"type":"object"}},
+            {"name":"capture","description":"Capture","input_schema":{"type":"object"},"cache_control":long}
+        ],
+        "messages":[
+            {"role":"user","content":[
+                {"type":"text","text":"Before"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="},"cache_control":short},
+                {"type":"text","text":"After"}
+            ]},
+            {"role":"assistant","content":[{"type":"tool_use","id":"c","name":"lookup","input":{}}]},
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"c","content":"Found","is_error":false,"cache_control":short},
+                {"type":"text","text":"Continue"}
+            ]}
+        ]
+    });
+    let mut request = decode_request(Protocol::Anthropic, input.clone(), None).unwrap();
+    assert_eq!(request.system.as_deref(), Some("Rules\ncontinued\nContext"));
+    let native = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+    assert_eq!(native["model"], "upstream");
+    for field in ["system", "tools", "messages"] {
+        assert_eq!(native[field], input[field], "{field}");
+    }
+    for target in [
+        Protocol::OpenAI,
+        Protocol::OpenAIResponses,
+        Protocol::Gemini,
+    ] {
+        let wire = encode_request(target, &request, "upstream").unwrap();
+        assert!(!wire.to_string().contains("cache_control"), "{target:?}");
+    }
+
+    request.system = Some("Rewritten as a single line".into());
+    let updated = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+    assert_eq!(updated["system"], "Rewritten as a single line");
+    assert_eq!(updated["messages"], input["messages"]);
+    assert_eq!(updated["tools"], input["tools"]);
+}
+
+#[test]
+fn anthropic_cache_markers_use_current_text_after_prompt_changes() {
+    let marker = json!({"type":"ephemeral"});
+    let mut request = decode_request(
+        Protocol::Anthropic,
+        json!({"model":"alias","max_tokens":64,
+            "system":[{"type":"text","text":"Original","cache_control":marker}],
+            "messages":[{"role":"user","content":[
+                {"type":"text","text":"Original","cache_control":marker}
+            ]}]
+        }),
+        None,
+    )
+    .unwrap();
+    request.system = Some("Updated\ninstructions".into());
+    request.messages[0].content[0] = ContentBlock::text("Updated message");
+    let wire = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+    assert_eq!(
+        wire["system"],
+        json!([{"type":"text","text":"Updated\ninstructions","cache_control":marker}])
+    );
+    assert_eq!(
+        wire["messages"][0]["content"],
+        json!([{"type":"text","text":"Updated message","cache_control":marker}])
+    );
+}
+
+#[test]
 fn anthropic_thinking_content_blocks_are_supported_in_requests_and_responses() {
     let thinking =
         json!({"type":"thinking","thinking":"private reasoning","signature":"opaque-signature"});
