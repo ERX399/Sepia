@@ -171,10 +171,15 @@ type RequestClearJob = {
 }
 
 type Patch = Partial<Settings>
-type DraftState = { sent: Patch | null; edits: Patch; shared: boolean }
+type DraftState = {
+  sent: Patch | null
+  edits: Patch
+  shared: boolean
+  awaitingRead: readonly (keyof Settings)[]
+}
 type DraftAction =
   | { type: 'edit'; patch: Patch; settings: Settings }
-  | { type: 'sync'; settings: Settings; locked: readonly (keyof Settings)[] }
+  | { type: 'sync'; settings: Settings; locked: readonly (keyof Settings)[]; unconfirmed: boolean }
   | { type: 'ack'; confirmed: boolean }
   | { type: 'begin' | 'reject' | 'discard' }
 
@@ -184,14 +189,31 @@ const equalValue = (left: unknown, right: unknown) => JSON.stringify(left) === J
 
 function draftReducer(state: DraftState, action: DraftAction): DraftState {
   switch (action.type) {
-    case 'begin':
-      return { ...state, sent: state.edits, edits: {} }
-    case 'ack':
+    case 'begin': {
+      // While a read is outstanding, a local-only save cannot confirm server edits.
+      const sent = { ...state.edits }
+      const edits: Patch = {}
+      for (const key of state.awaitingRead) {
+        if (!(key in sent)) continue
+        Object.assign(edits, { [key]: sent[key] })
+        delete sent[key]
+      }
+      return { ...state, sent, edits }
+    }
+    case 'ack': {
+      const sent = state.sent ?? {}
+      const shared = sent.sharedThemeEnabled ?? state.shared
       // The refresh and ACK can land together, before sync has seen the switch.
       return {
         ...state, sent: null,
-        shared: action.confirmed ? state.sent?.sharedThemeEnabled ?? state.shared : state.shared,
+        shared: action.confirmed ? shared : state.shared,
+        // A failed read leaves the pre-write value on screen. Remember only
+        // the affected keys so a later reversion isn't mistaken for a no-op.
+        awaitingRead: action.confirmed ? state.awaitingRead : serverSettingKeys.filter(
+          (key) => key in sent && (shared || !themeKeys.includes(key)),
+        ),
       }
+    }
     case 'reject':
       return { ...state, sent: null, edits: { ...state.sent, ...state.edits } }
     case 'discard':
@@ -205,7 +227,7 @@ function draftReducer(state: DraftState, action: DraftAction): DraftState {
           delete edits.sidebarWidth
         }
         for (const key of patchKeys(action.patch)) {
-          if (equalValue(edits[key], action.settings[key])) delete edits[key]
+          if (!state.awaitingRead.includes(key) && equalValue(edits[key], action.settings[key])) delete edits[key]
         }
       }
       return { ...state, edits }
@@ -213,7 +235,8 @@ function draftReducer(state: DraftState, action: DraftAction): DraftState {
     case 'sync': {
       const { settings, locked } = action
       const shared = settings.sharedThemeEnabled
-      if (shared === state.shared && !state.sent && !patchKeys(state.edits).length) return state
+      if (shared === state.shared && !state.sent && !state.awaitingRead.length && !patchKeys(state.edits).length) return state
+      const awaitingRead = action.unconfirmed ? state.awaitingRead : []
       const sent = state.sent && { ...state.sent }
       const edits = { ...state.edits }
       // An external ownership change must not turn a browser edit into a server write.
@@ -223,11 +246,11 @@ function draftReducer(state: DraftState, action: DraftAction): DraftState {
         if (locked.includes(key) || (switched && themeKeys.includes(key))) {
           if (sent) delete sent[key]
           delete edits[key]
-        } else if (!sent && equalValue(edits[key], settings[key])) {
+        } else if (!sent && !awaitingRead.includes(key) && equalValue(edits[key], settings[key])) {
           delete edits[key]
         }
       }
-      return { sent, edits, shared }
+      return { sent, edits, shared, awaitingRead }
     }
   }
 }
@@ -279,8 +302,8 @@ export default function SettingsView() {
       ? serverSettingKeys.filter((key) => !siteLocalKeys.includes(key))
       : []
   ).filter((key) => !(themeKeys.includes(key) && !settings.sharedThemeEnabled))
-  const [{ sent, edits }, dispatch] = useReducer(draftReducer, {
-    sent: null, edits: {}, shared: settings.sharedThemeEnabled,
+  const [{ sent, edits, awaitingRead }, dispatch] = useReducer(draftReducer, {
+    sent: null, edits: {}, shared: settings.sharedThemeEnabled, awaitingRead: [],
   })
   const saving = sent !== null
   const draft = { ...settings, ...sent, ...edits }
@@ -359,11 +382,12 @@ export default function SettingsView() {
   }, [session, active])
 
   useLayoutEffect(() => {
-    dispatch({ type: 'sync', settings, locked: lockedServerKeys })
-  }, [settings, saving, isAdmin, isReplica])
+    dispatch({ type: 'sync', settings, locked: lockedServerKeys, unconfirmed: unconfirmed > 0 })
+  }, [settings, saving, isAdmin, isReplica, unconfirmed])
 
   const dirty = patchKeys({ ...sent, ...edits }).some((key) => !equalValue(draft[key], settings[key])) ||
     (draft.chinaMode && Number(rateInput) !== draft.exchangeRate)
+  const hasDraft = dirty || awaitingRead.some((key) => key in edits)
   const patchDraft = (patch: Patch) => dispatch({ type: 'edit', patch, settings })
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     patchDraft({ [key]: value })
@@ -1547,14 +1571,14 @@ export default function SettingsView() {
 
           <div className="settings-bottom">
             <span>
-              {dirty
+              {hasDraft
                 ? t('unsavedChanges')
                 : t(settings.sharedThemeEnabled ? 'sharedThemeSaved' : 'savedInBrowser')}
             </span>
             <button
               type="button"
               className="button text-button"
-              disabled={!dirty || saving}
+              disabled={!hasDraft || saving}
               onClick={() => {
                 if (inFlight.current) return
                 dispatch({ type: 'discard' })
