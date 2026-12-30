@@ -2130,7 +2130,8 @@ async fn record_remote_result(
         .join(format!("{}.sepia", record.id));
     for (index, stored) in destinations.iter().enumerate() {
         let sent = jobs.begin(&record.id, &stored.id);
-        record.remotes[index] = remote::replicate(stored, keys, &record.id, &archive, &sent).await;
+        record.remotes[index] =
+            remote::replicate(stored, keys, &record.id, &archive, record.bytes, &sent).await;
         let _ = save_upload_state(directory, record);
     }
     let failed: Vec<String> = record

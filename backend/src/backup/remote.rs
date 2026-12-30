@@ -16,7 +16,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -1029,11 +1029,14 @@ impl Destination {
         &self,
         id: &str,
         source: &Path,
+        expected: u64,
         sent: &Arc<AtomicU64>,
     ) -> Result<(), RemoteFailure> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
         match self {
-            Self::S3(dest) => transfer_until(deadline, dest.store(id, source, sent)).await,
+            Self::S3(dest) => {
+                transfer_until(deadline, dest.store(id, source, expected, sent)).await
+            }
             Self::Webdav(dest) => transfer_until(deadline, dest.store(id, source, sent)).await,
             Self::Sftp(dest) => dest.store_until(id, source, sent, deadline).await,
             Self::Local(dest) => dest.store_until(id, source, sent, deadline).await,
@@ -1076,6 +1079,7 @@ pub(super) async fn replicate(
     keys: &KeyStore,
     id: &str,
     source: &Path,
+    expected: u64,
     sent: &Arc<AtomicU64>,
 ) -> RemoteResult {
     let mut result = RemoteResult {
@@ -1100,7 +1104,7 @@ pub(super) async fn replicate(
     for attempt in 1..=3u8 {
         result.attempts = attempt;
         sent.store(0, Ordering::Relaxed);
-        match destination.store(id, source, sent).await {
+        match destination.store(id, source, expected, sent).await {
             Ok(()) => {
                 result.remote = "uploaded".into();
                 result.code.clear();
@@ -1177,7 +1181,11 @@ async fn streaming_body(path: &Path, sent: Arc<AtomicU64>) -> Result<reqwest::Bo
     Ok(counted_body(file, sent, None))
 }
 
-async fn s3_body(path: &Path, sent: Arc<AtomicU64>) -> Result<(u64, reqwest::Body), RemoteFailure> {
+async fn s3_body(
+    path: &Path,
+    expected: u64,
+    sent: Arc<AtomicU64>,
+) -> Result<(reqwest::Body, Arc<AtomicBool>), RemoteFailure> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(upload_unavailable)?;
@@ -1188,8 +1196,16 @@ async fn s3_body(path: &Path, sent: Arc<AtomicU64>) -> Result<(u64, reqwest::Bod
             "backup is not a regular file",
         ));
     }
-    let length = metadata.len();
-    Ok((length, counted_body(file, sent, Some(length))))
+    // Every attempt must send the length recorded when the archive was created.
+    if metadata.len() != expected {
+        return Err(RemoteFailure::new(
+            RemoteFailureCode::LocalUnavailable,
+            "backup file length changed",
+        ));
+    }
+    let failed = Arc::new(AtomicBool::new(false));
+    let body = counted_body(file, sent, Some((expected, failed.clone())));
+    Ok((body, failed))
 }
 
 fn read_limit(remaining: Option<u64>) -> usize {
@@ -1200,15 +1216,16 @@ fn read_limit(remaining: Option<u64>) -> usize {
 fn counted_body(
     mut file: tokio::fs::File,
     sent: Arc<AtomicU64>,
-    length: Option<u64>,
+    fixed: Option<(u64, Arc<AtomicBool>)>,
 ) -> reqwest::Body {
     let stream = async_stream::stream! {
         let mut buffer = vec![0; TRANSFER_CHUNK];
-        let mut remaining = length;
+        let mut remaining = fixed.as_ref().map(|(length, _)| *length);
         while remaining != Some(0) {
             match file.read(&mut buffer[..read_limit(remaining)]).await {
                 Ok(0) => {
-                    if remaining.is_some() {
+                    if let Some((_, failed)) = &fixed {
+                        failed.store(true, Ordering::Release);
                         yield Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                     }
                     break;
@@ -1219,6 +1236,9 @@ fn counted_body(
                     yield Ok(bytes::Bytes::copy_from_slice(&buffer[..n]));
                 }
                 Err(error) => {
+                    if let Some((_, failed)) = &fixed {
+                        failed.store(true, Ordering::Release);
+                    }
                     yield Err(error);
                     break;
                 }
@@ -1397,11 +1417,11 @@ impl S3Dest {
         &self,
         method: reqwest::Method,
         id: &str,
-        body: Option<(&Path, &Arc<AtomicU64>)>,
+        body: Option<(&Path, u64, &Arc<AtomicU64>)>,
     ) -> Result<reqwest::Response, RemoteFailure> {
         let (host, base, path) = self.target(id)?;
         let payload_hash = match body {
-            Some((file, _)) => {
+            Some((file, _, _)) => {
                 let file = file.to_path_buf();
                 blocking(move || file_sha256(&file))
                     .await
@@ -1440,15 +1460,24 @@ impl S3Dest {
             .header("x-amz-date", stamp)
             .header("x-amz-content-sha256", payload_hash)
             .header("authorization", authorization);
-        if let Some((file, sent)) = body {
-            let (length, body) = s3_body(file, sent.clone()).await?;
+        let mut read_failed = None;
+        if let Some((file, expected, sent)) = body {
+            let (body, failed) = s3_body(file, expected, sent.clone()).await?;
+            read_failed = Some(failed);
             request = request
-                .header(reqwest::header::CONTENT_LENGTH, length)
+                .header(reqwest::header::CONTENT_LENGTH, expected)
                 .body(body);
         }
-        request
-            .send()
-            .await
+        let response = request.send().await;
+        // reqwest can wrap a body error as a transport failure. Retrying a
+        // short read would sign a different, truncated archive.
+        if read_failed.is_some_and(|failed| failed.load(Ordering::Acquire)) {
+            return Err(RemoteFailure::new(
+                RemoteFailureCode::LocalUnavailable,
+                "backup file could not be read",
+            ));
+        }
+        response
             .map_err(|_| RemoteFailure::new(RemoteFailureCode::Unreachable, "S3 request failed"))
     }
 
@@ -1456,10 +1485,11 @@ impl S3Dest {
         &self,
         id: &str,
         source: &Path,
+        expected: u64,
         sent: &Arc<AtomicU64>,
     ) -> Result<(), RemoteFailure> {
         let response = self
-            .request(reqwest::Method::PUT, id, Some((source, sent)))
+            .request(reqwest::Method::PUT, id, Some((source, expected, sent)))
             .await?;
         let status = response.status();
         match status.is_success() {
@@ -2419,6 +2449,126 @@ mod temporary_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
+
+    // No status means truncate as soon as the first PUT headers arrive.
+    // A 503 changes the file only after a complete, valid first request.
+    async fn s3_failed_upload(first_status: Option<StatusCode>) -> RemoteResult {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive");
+        let expected = if first_status.is_none() {
+            16 * 1024 * 1024
+        } else {
+            103
+        };
+        fs::File::create(&path).unwrap().set_len(expected).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let puts = requests.clone();
+        let source = path.clone();
+        let handler = move |request: axum::extract::Request| {
+            let source = source.clone();
+            let puts = puts.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let length = parts.headers["content-length"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                let first = {
+                    let mut requests = puts.lock().unwrap();
+                    requests.push(length);
+                    requests.len() == 1
+                };
+                let truncate = || {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&source)
+                        .unwrap()
+                        .set_len(23)
+                        .unwrap()
+                };
+                if first && first_status.is_none() {
+                    truncate();
+                }
+                let Ok(bytes) = axum::body::to_bytes(body, expected as usize).await else {
+                    return StatusCode::BAD_REQUEST;
+                };
+                if bytes.len() as u64 != length
+                    || parts.headers["x-amz-content-sha256"]
+                        != hex::encode(Sha256::digest(&bytes)).as_str()
+                {
+                    return StatusCode::FORBIDDEN;
+                }
+                if first && let Some(status) = first_status {
+                    if status == StatusCode::SERVICE_UNAVAILABLE {
+                        truncate();
+                    }
+                    return status;
+                }
+                // A retry signed over the fragment would be accepted.
+                StatusCode::OK
+            }
+        };
+        let app = axum::Router::new().route("/{*path}", axum::routing::put(handler));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let keys = KeyStore::testing();
+        let input = S3Input {
+            endpoint,
+            bucket: "copies".into(),
+            region: "us-east-1".into(),
+            prefix: String::new(),
+            access_key: hex::encode(rand::random::<[u8; 16]>()),
+            secret_key: hex::encode(rand::random::<[u8; 32]>()),
+        };
+        let stored = RemoteStored {
+            id: "s3".into(),
+            name: "S3".into(),
+            enabled: true,
+            target: validate_s3(&input, None, &keys).unwrap(),
+        };
+        let sent = Arc::new(AtomicU64::new(0));
+        let result = timeout(
+            Duration::from_secs(15),
+            replicate(&stored, &keys, "item", &path, expected, &sent),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(result.remote, "failed");
+        assert_eq!(*requests.lock().unwrap(), [expected]);
+        if first_status.is_none() || first_status == Some(StatusCode::SERVICE_UNAVAILABLE) {
+            assert_eq!(fs::metadata(&path).unwrap().len(), 23);
+            assert!(sent.load(Ordering::Relaxed) < expected);
+            assert_eq!(result.code, "local_unavailable");
+        }
+        result
+    }
+
+    #[tokio::test]
+    async fn s3_short_read_during_put_is_permanent() {
+        assert_eq!(s3_failed_upload(None).await.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn s3_retry_refuses_to_send_a_changed_length() {
+        let result = s3_failed_upload(Some(StatusCode::SERVICE_UNAVAILABLE)).await;
+        assert_eq!(result.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn s3_auth_refusals_are_still_permanent() {
+        for (status, code) in [
+            (StatusCode::UNAUTHORIZED, "auth_failed"),
+            (StatusCode::FORBIDDEN, "forbidden"),
+        ] {
+            let result = s3_failed_upload(Some(status)).await;
+            assert_eq!(result.attempts, 1);
+            assert_eq!(result.code, code);
+        }
+    }
 
     #[tokio::test]
     async fn s3_stream_counts_exact_bytes() {
@@ -2435,21 +2585,21 @@ mod tests {
             let data = vec![42; size];
             fs::write(&path, &data).unwrap();
             sent.store(0, Ordering::Relaxed);
-            let (length, body) = s3_body(&path, sent.clone())
+            let (body, failed) = s3_body(&path, size as u64, sent.clone())
                 .await
                 .unwrap_or_else(|e| panic!("{}", e.detail));
-            assert_eq!(length, size as u64);
             let received = axum::body::to_bytes(axum::body::Body::new(body), size)
                 .await
                 .unwrap();
             assert_eq!(received.as_ref(), data.as_slice());
-            assert_eq!(sent.load(Ordering::Relaxed), length);
+            assert!(!failed.load(Ordering::Acquire));
+            assert_eq!(sent.load(Ordering::Relaxed), size as u64);
         }
         assert_eq!(read_limit(Some((1u64 << 32) + 1)), TRANSFER_CHUNK);
         fs::remove_file(&path).unwrap();
         for invalid in [path.as_path(), directory.path()] {
             assert!(matches!(
-                s3_body(invalid, sent.clone()).await,
+                s3_body(invalid, 0, sent.clone()).await,
                 Err(RemoteFailure {
                     code: RemoteFailureCode::LocalUnavailable,
                     ..
@@ -2465,11 +2615,15 @@ mod tests {
         for (initial, changed) in [("data", "da"), ("da", "data")] {
             fs::write(&path, initial).unwrap();
             let sent = Arc::new(AtomicU64::new(0));
-            let (_, body) = s3_body(&path, sent.clone())
+            let (body, failed) = s3_body(&path, initial.len() as u64, sent.clone())
                 .await
                 .unwrap_or_else(|e| panic!("{}", e.detail));
             fs::write(&path, changed).unwrap();
             let received = axum::body::to_bytes(axum::body::Body::new(body), 4).await;
+            assert_eq!(
+                failed.load(Ordering::Acquire),
+                changed.len() < initial.len()
+            );
             if changed.len() < initial.len() {
                 assert!(received.is_err());
             } else {
