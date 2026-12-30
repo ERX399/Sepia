@@ -1333,7 +1333,10 @@ async fn promotion_waits_for_a_sync_in_flight_so_its_snapshot_cannot_undo_later_
     let (address, cookie) = (replica.address, replica.cookie.clone());
     let promotion = tokio::spawn(async move {
         let response = reqwest::Client::new()
-            .put(format!("http://{address}/api/v1/site"))
+            .request(
+                reqwest::Method::PUT,
+                format!("http://{address}/api/v1/site"),
+            )
             .header("cookie", cookie)
             .send()
             .await
