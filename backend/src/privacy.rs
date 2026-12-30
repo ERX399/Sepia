@@ -1,7 +1,7 @@
-//! Local privacy protection for chat inference. Sensitive spans in the
+//! Local privacy protection for chat and auxiliary JSON requests. Spans in the
 //! request text are detected with local rules BEFORE anything is sent
 //! upstream; the policy warns, blocks, or replaces each span with a
-//! request-scoped placeholder that the reply restores.
+//! placeholder. Only chat replies support restoration.
 //!
 //! Ordinary requests use shared `ChatRequest` text: system text, message text,
 //! tool-call arguments and tool results. Persistent Responses instead inspect
@@ -1270,6 +1270,31 @@ impl<'a> Inspection<'a> {
         }
     }
 
+    // Only known text inputs and their text parts can safely take placeholders.
+    // Inspect other strings without changing resource references or the schema.
+    fn auxiliary_value(&mut self, value: &mut Value, text: bool) {
+        match value {
+            Value::String(s) if text => {
+                self.native_string(s);
+            }
+            Value::String(s) => self.protected(s),
+            Value::Array(items) => {
+                for item in items {
+                    self.auxiliary_value(item, text);
+                }
+            }
+            Value::Object(fields) => {
+                for (name, field) in fields {
+                    self.protected(name);
+                    let part = matches!(name.as_str(), "text" | "content" | "title");
+                    self.auxiliary_value(field, text && part);
+                }
+            }
+            // Numeric embedding inputs are already encoded.
+            _ => {}
+        }
+    }
+
     fn finish(mut self) -> Outcome {
         if !self.outcome.counts.is_empty() && self.outcome.decision == Decision::Allow {
             self.outcome.decision = match self.policy.action {
@@ -1283,6 +1308,57 @@ impl<'a> Inspection<'a> {
         }
         self.outcome
     }
+}
+
+pub(crate) fn inspect_auxiliary(
+    policy: &Policy,
+    key: &[u8; 32],
+    path: &str,
+    body: &mut Value,
+) -> Outcome {
+    let mut inspection = Inspection::new(policy, key);
+    if let Value::Object(fields) = body {
+        for (name, field) in fields {
+            inspection.protected(name);
+            if path == "suno/fetch" && name == "ids" {
+                // These are already authorized gateway task IDs.
+                continue;
+            }
+            let text = match path {
+                "embeddings" | "moderations" => name == "input",
+                "rerank" => matches!(name.as_str(), "query" | "documents"),
+                "images/generations" | "videos" | "video/generations" => {
+                    matches!(name.as_str(), "prompt" | "negative_prompt" | "content")
+                }
+                "audio/speech" => matches!(name.as_str(), "input" | "instructions"),
+                "search" | "alpha/search" | "tools/search" | "tools/fetch" => {
+                    matches!(name.as_str(), "query" | "queries" | "q")
+                }
+                _ if path.starts_with("suno/submit/") => matches!(
+                    name.as_str(),
+                    "prompt"
+                        | "gpt_description_prompt"
+                        | "title"
+                        | "lyrics"
+                        | "tags"
+                        | "negative_tags"
+                        | "style"
+                        | "text"
+                ),
+                _ => false,
+            };
+            if path == "moderations"
+                && name == "input"
+                && let Value::Array(parts) = field
+            {
+                inspection.check_text_parts(parts);
+            }
+            inspection.auxiliary_value(field, text);
+        }
+    } else {
+        inspection.auxiliary_value(body, false);
+    }
+    inspection.finish()
 }
 
 pub(crate) fn apply_persistent(policy: &Policy, key: &[u8; 32], body: &mut Value) -> Outcome {
@@ -1654,6 +1730,82 @@ mod tests {
         ChatRequest {
             messages: vec![crate::protocol::Message::new(Role::User, text)],
             ..ChatRequest::default()
+        }
+    }
+
+    #[test]
+    fn auxiliary_json_rewrites_only_supported_text() {
+        use serde_json::json;
+        let policy = policy(&HashMap::from([
+            ("privacy_enabled".into(), json!(true)),
+            ("privacy_kinds".into(), json!(["email"])),
+            (
+                "privacy_custom_rules".into(),
+                json!([{"kind":"email","pattern":"marigold"}]),
+            ),
+        ]))
+        .unwrap();
+        let key = placeholder_key(&crate::KeyStore::testing().backup_master_key());
+        for (path, mut body) in [
+            ("embeddings", json!({"input":["marigold", "other"]})),
+            (
+                "moderations",
+                json!({"input":[{"type":"text","text":"marigold"}]}),
+            ),
+            (
+                "rerank",
+                json!({"query":"marigold","documents":["marigold",{"text":"marigold"}]}),
+            ),
+            ("images/generations", json!({"prompt":"marigold"})),
+            ("videos", json!({"prompt":"marigold"})),
+            ("video/generations", json!({"negative_prompt":"marigold"})),
+            (
+                "audio/speech",
+                json!({"input":"marigold","instructions":"marigold"}),
+            ),
+            ("search", json!({"query":"marigold"})),
+            ("alpha/search", json!({"q":"marigold"})),
+            ("tools/search", json!({"queries":["marigold"]})),
+            ("tools/fetch", json!({"query":"marigold"})),
+            (
+                "suno/submit/music",
+                json!({"prompt":"marigold","lyrics":"marigold"}),
+            ),
+        ] {
+            let matches = body.to_string().matches("marigold").count();
+            let outcome = inspect_auxiliary(&policy, &key, path, &mut body);
+            assert_eq!(outcome.decision, Decision::Redact, "{path}");
+            assert_eq!(outcome.counts[&Kind::Email], matches);
+            assert_eq!(outcome.redactions.len(), 1);
+            assert!(!body.to_string().contains("marigold"));
+        }
+        for (path, mut body, decision) in [
+            (
+                "embeddings",
+                json!({"input":[[1,2],[3,4]]}),
+                Decision::Allow,
+            ),
+            ("suno/fetch", json!({"ids":["marigold"]}), Decision::Allow),
+            (
+                "tools/fetch",
+                json!({"url":"https://example.org/marigold"}),
+                Decision::Block,
+            ),
+            (
+                "embeddings",
+                json!({"extra":{"notes":"marigold"}}),
+                Decision::Block,
+            ),
+            (
+                "moderations",
+                json!({"input":[{"text":"mari"},{"text":"gold"}]}),
+                Decision::Block,
+            ),
+        ] {
+            let original = body.clone();
+            let outcome = inspect_auxiliary(&policy, &key, path, &mut body);
+            assert_eq!(outcome.decision, decision, "{path}");
+            assert_eq!(body, original);
         }
     }
 

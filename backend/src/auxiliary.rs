@@ -1,14 +1,15 @@
 //! OpenAI-compatible auxiliary endpoints: embeddings, rerank, moderations,
 //! image generation/editing, speech, transcription/translation, video and
-//! music generation, and search. Bodies otherwise pass through verbatim;
-//! routing, key scopes, quotas and observation match inference.
+//! music generation, and search. JSON text uses the inference privacy policy.
+//! Multipart uploads retain their existing metadata-only request logs.
 //! Only OpenAI/OpenAIResponses providers serve these endpoints. Async video
 //! and Suno tasks expose gateway IDs mapped to their submitting endpoint/key
 //! and upstream ID, so independent upstream task counters never alias.
 use crate::{
-    ProviderProtocol, Store,
+    ProviderProtocol, Store, privacy,
     server::{
         AppState, ProtocolCredential, error, extract_credential, model_allowed, route_for_model,
+        with_privacy_warning,
     },
 };
 use axum::{
@@ -64,14 +65,42 @@ struct Prepared {
     required_task: Option<String>,
     /// Every requested batch task must belong to this client and channel.
     batch_tasks: Vec<String>,
-    log_request: String,
 }
+impl Prepared {
+    /// Sync the checked JSON before logging and estimating the outgoing body.
+    /// Only the upstream copy uses provider task IDs.
+    fn finalize_payload(
+        &mut self,
+        redact: bool,
+        log: bool,
+        task_mappings: &[(String, String)],
+    ) -> serde_json::Result<Option<String>> {
+        Ok(match &mut self.payload {
+            Payload::None => None,
+            Payload::Json { bytes, value } => {
+                if redact {
+                    *bytes = Bytes::from(serde_json::to_vec(value)?);
+                }
+                let client_body =
+                    log.then(|| crate::relay::capped_body(&String::from_utf8_lossy(bytes)));
+                if !self.batch_tasks.is_empty() {
+                    value["ids"] =
+                        json!(task_mappings.iter().map(|(id, _)| id).collect::<Vec<_>>());
+                    *bytes = Bytes::from(serde_json::to_vec(value)?);
+                }
+                client_body
+            }
+            Payload::Parts(parts) => log.then(|| {
+                let fields: Vec<_> = parts.iter().map(|part| &part.name).collect();
+                crate::relay::capped_body(&json!({"model":self.model,"fields":fields}).to_string())
+            }),
+        })
+    }
+}
+
 enum Payload {
     None,
-    Raw {
-        bytes: Vec<u8>,
-        content_type: String,
-    },
+    Json { bytes: Bytes, value: Value },
     Parts(Vec<Part>),
 }
 struct Part {
@@ -85,7 +114,7 @@ impl Payload {
     fn size(&self) -> usize {
         match self {
             Payload::None => 0,
-            Payload::Raw { bytes, .. } => bytes.len(),
+            Payload::Json { bytes, .. } => bytes.len(),
             Payload::Parts(parts) => parts.iter().map(|part| part.bytes.len()).sum(),
         }
     }
@@ -168,6 +197,34 @@ async fn json_body(body: Bytes) -> Result<Value, Box<Response>> {
     serde_json::from_slice(&body)
         .map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "invalid JSON body")))
 }
+
+// Value keeps only the last occurrence of a field. Before forwarding verbatim
+// JSON under a privacy policy, ensure the parsed tree covers every field.
+fn has_duplicate_fields(bytes: &[u8], value: &Value) -> bool {
+    fn field_count(value: &Value) -> usize {
+        match value {
+            Value::Object(fields) => fields.len() + fields.values().map(field_count).sum::<usize>(),
+            Value::Array(items) => items.iter().map(field_count).sum(),
+            _ => 0,
+        }
+    }
+    // The input is already valid JSON. Count only colons outside strings.
+    let mut raw = bytes.iter();
+    let mut quoted = false;
+    let mut fields = 0;
+    while let Some(&byte) = raw.next() {
+        match byte {
+            b'\\' => {
+                let _ = raw.next();
+            }
+            b'"' => quoted = !quoted,
+            b':' if !quoted => fields += 1,
+            _ => {}
+        }
+    }
+    fields != field_count(value)
+}
+
 fn body_model(value: &Value) -> Option<String> {
     value
         .get("model")
@@ -175,20 +232,21 @@ fn body_model(value: &Value) -> Option<String> {
         .filter(|model| !model.is_empty())
         .map(str::to_owned)
 }
-fn raw_prepared(path: &str, task_kind: Option<&'static str>, body: Bytes) -> Prepared {
+fn json_prepared(
+    path: &str,
+    task_kind: Option<&'static str>,
+    body: Bytes,
+    value: Value,
+) -> Prepared {
     Prepared {
         path: path.into(),
         suno: false,
         get: false,
-        payload: Payload::Raw {
-            bytes: body.to_vec(),
-            content_type: "application/json".into(),
-        },
-        model: None,
+        model: body_model(&value),
+        payload: Payload::Json { bytes: body, value },
         task_kind,
         required_task: None,
         batch_tasks: Vec::new(),
-        log_request: String::from_utf8_lossy(&body).into_owned(),
     }
 }
 
@@ -202,8 +260,7 @@ async fn embeddings(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("embeddings", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("embeddings", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn rerank(
@@ -216,8 +273,7 @@ async fn rerank(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("rerank", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("rerank", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn moderations(
@@ -230,8 +286,7 @@ async fn moderations(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("moderations", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("moderations", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn image_generations(
@@ -244,8 +299,7 @@ async fn image_generations(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("images/generations", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("images/generations", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn speech(
@@ -258,8 +312,7 @@ async fn speech(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("audio/speech", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("audio/speech", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn search(
@@ -272,8 +325,7 @@ async fn search(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("search", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("search", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn alpha_search(
@@ -286,8 +338,7 @@ async fn alpha_search(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("alpha/search", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("alpha/search", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn tools_search(
@@ -300,8 +351,7 @@ async fn tools_search(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("tools/search", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("tools/search", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn tools_fetch(
@@ -314,8 +364,7 @@ async fn tools_fetch(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("tools/fetch", None, body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("tools/fetch", None, body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn video_create(
@@ -328,8 +377,7 @@ async fn video_create(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("videos", Some("video"), body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("videos", Some("video"), body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn video_generations(
@@ -342,8 +390,7 @@ async fn video_generations(
         Ok(value) => value,
         Err(response) => return *response,
     };
-    let mut prepared = raw_prepared("video/generations", Some("video"), body);
-    prepared.model = body_model(&value);
+    let prepared = json_prepared("video/generations", Some("video"), body, value);
     forward(state, headers, peer.ip(), prepared).await
 }
 async fn video_poll(
@@ -361,7 +408,6 @@ async fn video_poll(
         task_kind: None,
         required_task: Some(task_id),
         batch_tasks: Vec::new(),
-        log_request: String::new(),
     };
     forward(state, headers, peer.ip(), prepared).await
 }
@@ -380,7 +426,6 @@ async fn video_generations_poll(
         task_kind: None,
         required_task: Some(task_id),
         batch_tasks: Vec::new(),
-        log_request: String::new(),
     };
     forward(state, headers, peer.ip(), prepared).await
 }
@@ -398,10 +443,11 @@ async fn suno_submit(
     {
         return error(StatusCode::BAD_REQUEST, "invalid Suno action");
     }
-    if let Err(response) = json_body(body.clone()).await {
-        return *response;
-    }
-    let mut prepared = raw_prepared(&format!("suno/submit/{action}"), Some("suno"), body);
+    let value = match json_body(body.clone()).await {
+        Ok(value) => value,
+        Err(response) => return *response,
+    };
+    let mut prepared = json_prepared(&format!("suno/submit/{action}"), Some("suno"), body, value);
     prepared.suno = true;
     prepared.model = Some(if action == "lyrics" {
         "suno_lyrics".into()
@@ -434,7 +480,7 @@ async fn suno_fetch(
     else {
         return error(StatusCode::BAD_REQUEST, "task ids must be nonempty strings");
     };
-    let mut prepared = raw_prepared("suno/fetch", None, body);
+    let mut prepared = json_prepared("suno/fetch", None, body, value);
     prepared.suno = true;
     prepared.batch_tasks = ids;
     forward(state, headers, peer.ip(), prepared).await
@@ -454,7 +500,6 @@ async fn suno_poll(
         task_kind: None,
         required_task: Some(task_id),
         batch_tasks: Vec::new(),
-        log_request: String::new(),
     };
     forward(state, headers, peer.ip(), prepared).await
 }
@@ -465,7 +510,6 @@ async fn multipart_prepared(
 ) -> Result<Prepared, Box<Response>> {
     let mut parts = Vec::new();
     let mut model = None;
-    let mut fields = Vec::new();
     while let Ok(Some(field)) = multipart.next_field().await {
         let name = field.name().unwrap_or_default().to_string();
         let file_name = field.file_name().map(str::to_owned);
@@ -484,7 +528,6 @@ async fn multipart_prepared(
                 .ok()
                 .filter(|m| !m.is_empty());
         }
-        fields.push(name.clone());
         parts.push(Part {
             name,
             file_name,
@@ -497,11 +540,10 @@ async fn multipart_prepared(
         suno: false,
         get: false,
         payload: Payload::Parts(parts),
-        model: model.clone(),
+        model,
         task_kind: None,
         required_task: None,
         batch_tasks: Vec::new(),
-        log_request: json!({"model":model,"fields":fields}).to_string(),
     })
 }
 async fn image_edits(
@@ -754,37 +796,23 @@ fn build_request(
         let builder = http.post(url);
         match &prepared.payload {
             Payload::None => builder,
-            Payload::Raw {
-                bytes,
-                content_type,
-            } => {
-                let builder = builder.header(reqwest::header::CONTENT_TYPE, content_type);
-                // Built-in parameter rewriting applies to verbatim JSON bodies
-                // only; non-JSON payloads pass through untouched.
-                let is_json = content_type
-                    .split(';')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .eq_ignore_ascii_case("application/json");
-                if is_json
-                    && ((!prepared.suno && prepared.model.as_deref() != Some(model))
-                        || !rewrite.param_replace.is_empty()
-                        || !rewrite.param_defaults.is_empty())
+            Payload::Json { bytes, value } => {
+                // Every attempt starts with the same privacy-checked payload.
+                if (!prepared.suno && prepared.model.as_deref() != Some(model))
+                    || !rewrite.param_replace.is_empty()
+                    || !rewrite.param_defaults.is_empty()
                 {
-                    if let Ok(mut value) = serde_json::from_slice::<Value>(bytes) {
-                        if !prepared.suno
-                            && let Some(object) = value.as_object_mut()
-                        {
-                            object.insert("model".into(), json!(model));
-                        }
-                        let rewritten = crate::rewrite::apply_raw_params(value, rewrite);
-                        builder.json(&rewritten)
-                    } else {
-                        builder.body(bytes.clone())
+                    let mut value = value.clone();
+                    if !prepared.suno
+                        && let Some(object) = value.as_object_mut()
+                    {
+                        object.insert("model".into(), json!(model));
                     }
+                    builder.json(&crate::rewrite::apply_raw_params(value, rewrite))
                 } else {
-                    builder.body(bytes.clone())
+                    builder
+                        .header(reqwest::header::CONTENT_TYPE, "application/json")
+                        .body(bytes.clone())
                 }
             }
             Payload::Parts(parts) => {
@@ -830,7 +858,19 @@ async fn forward(
     state: AppState,
     headers: HeaderMap,
     peer: std::net::IpAddr,
+    prepared: Prepared,
+) -> Response {
+    let mut warning = None;
+    let response = forward_inner(state, headers, peer, prepared, &mut warning).await;
+    with_privacy_warning(response, warning.as_deref())
+}
+
+async fn forward_inner(
+    state: AppState,
+    headers: HeaderMap,
+    peer: std::net::IpAddr,
     mut prepared: Prepared,
+    warning: &mut Option<String>,
 ) -> Response {
     let peer = crate::client_ip::client_ip(&headers, peer, state.trusted_proxy);
     let token = match extract_credential(&headers, ProtocolCredential::OpenAI, None) {
@@ -893,14 +933,6 @@ async fn forward(
                 pinned = Some(task);
             }
         }
-        if !task_mappings.is_empty()
-            && let Payload::Raw { bytes, .. } = &mut prepared.payload
-        {
-            // The batch handler already validated this JSON and its ids array.
-            let mut value: Value = serde_json::from_slice(bytes).expect("validated Suno batch");
-            value["ids"] = json!(task_mappings.iter().map(|(id, _)| id).collect::<Vec<_>>());
-            *bytes = value.to_string().into_bytes();
-        }
     }
     if pinned
         .as_ref()
@@ -955,15 +987,6 @@ async fn forward(
             .await;
     }
     let snapshot = state.snapshots.get();
-    if snapshot.log_bodies && !prepared.log_request.is_empty() {
-        let _ = state
-            .store
-            .save_request_body(
-                &request_id,
-                &crate::relay::capped_body(&prepared.log_request),
-            )
-            .await;
-    }
     if pinned.is_none() && !model_allowed(&client, &snapshot.routes, &model) {
         guard.reject("denied").await;
         return error(StatusCode::FORBIDDEN, "model is not allowed by this key");
@@ -972,6 +995,53 @@ async fn forward(
     if pinned.is_none() && route.is_none() {
         guard.reject("no_route").await;
         return error(StatusCode::NOT_FOUND, "no route for model");
+    }
+    let mut log_bodies = snapshot.log_bodies;
+    let mut redact = false;
+    if let Some(policy) = &snapshot.privacy
+        && let Payload::Json { bytes, value } = &mut prepared.payload
+    {
+        if has_duplicate_fields(bytes, value) {
+            guard.reject("denied").await;
+            return error(StatusCode::BAD_REQUEST, "duplicate JSON fields");
+        }
+        let key = privacy::placeholder_key(&state.keys.backup_master_key());
+        let outcome = privacy::inspect_auxiliary(policy, &key, &prepared.path, value);
+        if outcome.decision != privacy::Decision::Allow
+            && state
+                .store
+                .set_request_privacy(&request_id, outcome.decision_name(), &json!(outcome.counts))
+                .await
+                .is_err()
+        {
+            eprintln!("set_request_privacy failed for {request_id}");
+        }
+        match outcome.decision {
+            privacy::Decision::Block => {
+                guard.reject("denied").await;
+                return error(StatusCode::BAD_REQUEST, outcome.block_message());
+            }
+            privacy::Decision::Warn => {
+                *warning = Some(outcome.warning_summary());
+                // An upstream reply or error may echo the unmodified input.
+                log_bodies = false;
+            }
+            privacy::Decision::Redact => redact = true,
+            privacy::Decision::Allow => {}
+        }
+    }
+    match prepared.finalize_payload(redact, log_bodies, &task_mappings) {
+        Ok(Some(body)) => {
+            let _ = state.store.save_request_body(&request_id, &body).await;
+        }
+        Ok(None) => {}
+        Err(_) => {
+            guard.reject("failed").await;
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request serialization failed",
+            );
+        }
     }
     let route_label = route
         .map(|route| route.slug.clone())
@@ -1353,7 +1423,7 @@ async fn forward(
                         let diagnostic = crate::relay::http_attempt_error(
                             status,
                             &prepared.path,
-                            snapshot.log_bodies.then_some(bytes.as_slice()),
+                            (log_bodies && !redact).then_some(bytes.as_slice()),
                             [&secret, &token],
                         );
                         record_attempt(
@@ -1662,7 +1732,7 @@ async fn forward(
                     } else {
                         bytes
                     };
-                    if snapshot.log_bodies
+                    if log_bodies
                         && content_type
                             .as_deref()
                             .is_some_and(|kind| kind.contains("json") || kind.starts_with("text/"))
@@ -1738,10 +1808,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn batch_logs_client_ids_and_sends_only_upstream_ids() {
+        let body = Bytes::from_static(br#"{ "ids": ["local"] }"#);
+        let value = serde_json::from_slice(&body).unwrap();
+        let mut batch = json_prepared("suno/fetch", None, body, value);
+        batch.batch_tasks.push("local".into());
+        let logged = batch
+            .finalize_payload(false, true, &[("remote".into(), "local".into())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&logged).unwrap(),
+            json!({"ids":["local"]})
+        );
+        let Payload::Json { bytes, value } = batch.payload else {
+            panic!("expected batch JSON")
+        };
+        assert_eq!(value, json!({"ids":["remote"]}));
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), value);
+    }
+
+    #[test]
     fn context_fit_estimate_uses_wire_payload_not_log_text() {
-        // GET polls carry no body and an empty log string; the estimate must
-        // still floor at 1 instead of collapsing to the empty-log length.
-        let poll = Prepared {
+        // GET polls carry no body. The estimate must still floor at 1.
+        let mut poll = Prepared {
             path: "videos/task".into(),
             suno: false,
             get: true,
@@ -1750,13 +1840,18 @@ mod tests {
             task_kind: None,
             required_task: Some("task".into()),
             batch_tasks: Vec::new(),
-            log_request: String::new(),
         };
+        assert!(poll.finalize_payload(false, true, &[]).unwrap().is_none());
         assert_eq!(poll.payload.size(), 0);
         assert_eq!(((poll.payload.size() as i64 + 3) / 4).max(1), 1);
 
         let body = Bytes::from_static(b"{\"model\":\"m\",\"input\":\"0123456789ab\"}");
-        let prepared = raw_prepared("embeddings", None, body.clone());
+        let prepared = json_prepared(
+            "embeddings",
+            None,
+            body.clone(),
+            serde_json::from_slice(&body).unwrap(),
+        );
         assert_eq!(prepared.payload.size(), body.len());
         assert_eq!(
             ((prepared.payload.size() as i64 + 3) / 4).max(1),

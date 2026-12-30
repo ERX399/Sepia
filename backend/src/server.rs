@@ -270,7 +270,7 @@ pub fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
 }
 /// Adds the privacy warning header to a reply the policy only warned about.
-fn with_privacy_warning(mut response: Response, warning: Option<&str>) -> Response {
+pub(crate) fn with_privacy_warning(mut response: Response, warning: Option<&str>) -> Response {
     if let Some(warning) = warning
         && let Ok(value) = axum::http::HeaderValue::from_str(warning)
     {

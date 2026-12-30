@@ -1568,3 +1568,224 @@ async fn unlimited_auxiliary_terminates_on_an_all_unsupported_round() {
     assert_eq!(attempts[0].status, "retry");
     assert_eq!(requests[0].status, "failed");
 }
+
+mod privacy {
+    use super::*;
+    use axum::http::StatusCode;
+    use sepia_gateway::observability::RequestRecord;
+
+    struct Observed {
+        response: reqwest::Response,
+        sent: Vec<String>,
+        record: RequestRecord,
+        bodies: Option<(String, Option<String>)>,
+    }
+
+    async fn send(
+        action: Option<&str>,
+        log: bool,
+        path: &str,
+        body: &str,
+        replies: &[u16],
+    ) -> Observed {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let replies = replies.to_vec();
+        let observed = sent.clone();
+        let binary = path == "audio/speech";
+        let upstream = serve(Router::new().fallback(move |body: String| {
+            let mut calls = observed.lock().unwrap();
+            let status = StatusCode::from_u16(replies[calls.len()]).unwrap();
+            calls.push(body.clone());
+            async move {
+                if binary {
+                    return vec![1_u8, 2, 3].into_response();
+                }
+                let value: Value = serde_json::from_str(&body).unwrap();
+                (status, axum::Json(json!({"message":value["input"]}))).into_response()
+            }
+        }))
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("privacy.db"))
+            .await
+            .unwrap();
+        let mut candidates = Vec::new();
+        for model in ["vector", "fallback"] {
+            let provider = store
+                .create_provider(
+                    NewProvider {
+                        name: model.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: format!("http://{upstream}/v1"),
+                        models: vec![model.into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    &uuid::Uuid::new_v4().to_string(),
+                    &[],
+                    &KeyStore::testing(),
+                )
+                .await
+                .unwrap();
+            candidates.push((provider.id, model.into()));
+        }
+        default_route(&store, candidates).await;
+        store
+            .set_settings_batch(&std::collections::HashMap::from([
+                ("privacy_enabled".into(), json!(action.is_some())),
+                ("privacy_action".into(), json!(action.unwrap_or("redact"))),
+                ("privacy_kinds".into(), json!(["email"])),
+                (
+                    "privacy_custom_rules".into(),
+                    json!([{"kind":"email","pattern":"marigold"}]),
+                ),
+                ("log_bodies".into(), json!(log)),
+                ("max_attempts".into(), json!(2)),
+            ]))
+            .await
+            .unwrap();
+        let client = client_key(&store, vec!["vector".into()]).await;
+        let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/{path}"))
+            .bearer_auth(client)
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
+        let mut requests = store.requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let record = requests.pop().unwrap();
+        let bodies = store.request_bodies(&record.id).await.unwrap();
+        let sent = sent.lock().unwrap().clone();
+        Observed {
+            response,
+            sent,
+            record,
+            bodies,
+        }
+    }
+
+    const INPUT: &str = r#"{ "model": "vector", "input": "marigold" }"#;
+
+    #[tokio::test]
+    async fn block_precedes_body_logging_and_attempts() {
+        let result = send(Some("block"), true, "embeddings", INPUT, &[200]).await;
+        assert_eq!(result.response.status(), 400);
+        assert!(!result.response.text().await.unwrap().contains("marigold"));
+        assert_eq!(result.record.status, "denied");
+        assert_eq!(
+            result.record.privacy,
+            Some(json!({"decision":"block","findings":{"email":1}}))
+        );
+        assert!(result.sent.is_empty());
+        assert!(result.bodies.is_none());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_json_cannot_forward_or_log_uninspected_fields() {
+        let body = r#"{"model":"vector","input":[{"text":"marigold","te\u0078t":"other"}]}"#;
+        let result = send(Some("redact"), true, "embeddings", body, &[200]).await;
+        assert_eq!(result.response.status(), 400);
+        assert!(result.sent.is_empty());
+        assert!(result.bodies.is_none());
+    }
+
+    #[tokio::test]
+    async fn redact_once_before_logging_model_rewrite_and_failover() {
+        let result = send(Some("redact"), true, "embeddings", INPUT, &[500, 200]).await;
+        assert_eq!(result.response.status(), 200);
+        assert_eq!(
+            result.record.privacy,
+            Some(json!({"decision":"redact","findings":{"email":1}}))
+        );
+        let (logged, reply) = result.bodies.unwrap();
+        assert!(!logged.contains("marigold"));
+        let checked: Value = serde_json::from_str(&logged).unwrap();
+        assert_eq!(checked["model"], "vector");
+        assert!(checked["input"].as_str().unwrap().starts_with("<email_"));
+        assert_eq!(result.sent.len(), 2);
+        for (body, model) in result.sent.iter().zip(["vector", "fallback"]) {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(value["model"], model);
+            assert_eq!(value["input"], checked["input"]);
+        }
+        let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+        assert_eq!(reply["message"], checked["input"]);
+        assert_eq!(result.response.json::<Value>().await.unwrap(), reply);
+    }
+
+    #[tokio::test]
+    async fn redact_before_truncating_the_request_log() {
+        let body = json!({"model":"vector","input":format!("marigold {}", "a".repeat(1024*1024))});
+        let result = send(
+            Some("redact"),
+            true,
+            "embeddings",
+            &body.to_string(),
+            &[200],
+        )
+        .await;
+        assert_eq!(result.response.status(), 200);
+        let (logged, _) = result.bodies.unwrap();
+        assert!(logged.contains("[truncated"));
+        assert!(logged.contains("<email_"));
+        assert!(!logged.contains("marigold"));
+        assert!(result.sent[0].len() > logged.len());
+        assert!(!result.sent[0].contains("marigold"));
+    }
+
+    #[tokio::test]
+    async fn warn_keeps_input_and_header_but_omits_echoes_from_logs() {
+        for (path, replies, status) in [
+            ("embeddings", &[200][..], 200),
+            ("audio/speech", &[200][..], 200),
+            ("embeddings", &[400][..], 400),
+            ("embeddings", &[500, 500][..], 503),
+        ] {
+            let result = send(Some("warn"), true, path, INPUT, replies).await;
+            assert_eq!(result.response.status(), status);
+            assert_eq!(
+                result.response.headers()["x-sepia-privacy-warning"],
+                "emailx1"
+            );
+            assert_eq!(
+                result.record.privacy,
+                Some(json!({"decision":"warn","findings":{"email":1}}))
+            );
+            assert!(result.bodies.is_none());
+            assert!(
+                result
+                    .record
+                    .errors
+                    .iter()
+                    .all(|error| !error.contains("marigold"))
+            );
+            assert_eq!(result.sent.len(), replies.len());
+            for body in result.sent {
+                let value: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(value["input"], "marigold");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn logging_and_privacy_switches_are_independent() {
+        for (action, input) in [
+            (None, INPUT),
+            (Some("redact"), r#"{ "model":"vector", "input":[1,2] }"#),
+            (Some("redact"), r#"{ "model":"vector", "input":"a\":b" }"#),
+        ] {
+            let result = send(action, true, "embeddings", input, &[200]).await;
+            assert_eq!(result.response.status(), 200);
+            assert!(result.record.privacy.is_none());
+            assert_eq!(result.bodies.unwrap().0, input);
+            assert_eq!(result.sent, [input]);
+        }
+        let result = send(Some("redact"), false, "embeddings", INPUT, &[200]).await;
+        assert_eq!(result.response.status(), 200);
+        assert!(!result.sent[0].contains("marigold"));
+        assert!(result.bodies.is_none());
+    }
+}

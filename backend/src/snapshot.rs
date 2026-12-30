@@ -21,7 +21,7 @@ pub struct ConfigSnapshot {
     /// Upper bound on honoring an upstream `Retry-After` header.
     pub retry_after_cap_seconds: u64,
     pub log_bodies: bool,
-    /// Local privacy policy applied to every chat request; `None` while
+    /// Local privacy policy for chat and auxiliary JSON requests; `None` while
     /// protection is switched off (the default).
     pub privacy: Option<crate::privacy::Policy>,
     pub retry_empty_stream: bool,
