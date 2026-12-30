@@ -7,14 +7,16 @@ import { jsxRuntime, label, loadModule, mountProbe, nodes } from './react-probe.
 
 const pool = (id, entry_count = 1) => ({ id, name: 'pool-' + id, entry_count })
 const entry = (id, host) => ({ id, host, scheme: 'http', port: 80, enabled: true })
+const subscription = (id, url_masked) => ({ id, pool_id: 1, url_masked, enabled: true })
 
-async function mount(t) {
+async function mount(t, subscriptions = []) {
   const messages = []
   const workspace = { providersRevision: 0, notify: message => messages.push(message) }
   const replies = {
     pools: [pool(1), pool(2)],
     '1/entries': [entry(11, 'first.example')],
     '1/health': { 11: { last_error: 'first health' } },
+    '1/subscriptions': subscriptions,
     '2/entries': [entry(22, 'other.example')],
     '2/health': {},
   }
@@ -51,6 +53,7 @@ async function mount(t) {
   })
   const toggle = id => click(id, node => node.props['aria-label'] === 'proxyPoolEntries')
   const reload = id => click(id, node => label(node) === 'proxyHealthRefresh')
+  const retry = id => click(id, node => label(node) === 'retry')
   const remove = () => click(1, node => node.props['aria-label'] === 'delete http://first.example:80')
   const removeSubscription = () => click(1, node => node.props['aria-label'] === 'delete feed.example')
   const revise = () => {
@@ -65,7 +68,7 @@ async function mount(t) {
   await toggle(1)
   assert.match(label(card(1)), /first.example/)
   calls.length = 0
-  return { ...probe, replies, calls, messages, toggle, reload, remove, removeSubscription, revise, defer, text: id => label(card(id)) }
+  return { ...probe, replies, calls, messages, toggle, reload, retry, remove, removeSubscription, revise, defer, text: id => label(card(id)) }
 }
 
 test('a delayed provider revision cannot restore deleted rows, health or the previous summary', async t => {
@@ -142,10 +145,36 @@ test('collapse during a remote deletion cannot expose cached entries or health i
   assert.deepEqual(g.messages, ['entries unavailable'])
 })
 
-test('a subscription removed while collapsed stays hidden through a failed reopen', async t => {
+test('reopening distinguishes loading and a failed health read from confirmed empty lists', async t => {
   const g = await mount(t)
-  g.replies['1/subscriptions'] = [{ id: 31, pool_id: 1, url_masked: 'feed.example', enabled: true }]
-  await g.reload(1)
+  await g.toggle(1)
+  const health = g.defer('1/health')
+  const feeds = g.defer('1/subscriptions')
+  await g.toggle(1)
+  assert.match(g.text(1), /loading/)
+  assert.doesNotMatch(g.text(1), /proxyPoolEntriesEmpty|proxySubscriptionEmpty/)
+  await act(async () => feeds.resolve([subscription(31, 'feed.example')]))
+  await act(async () => health.reject(new Error('health unavailable')))
+  assert.match(g.text(1), /size 1/)
+  assert.match(g.text(1), /feed.example/)
+  assert.match(g.text(1), /statusFailed/)
+  assert.doesNotMatch(g.text(1), /loading|proxyPoolEntriesEmpty|proxySubscriptionEmpty/)
+  assert.deepEqual(g.messages, ['health unavailable'])
+
+  const entries = g.defer('1/entries')
+  g.replies['1/health'] = {}
+  g.replies['1/subscriptions'] = []
+  await g.retry(1)
+  assert.match(g.text(1), /loading/)
+  assert.doesNotMatch(g.text(1), /statusFailed|proxyPoolEntriesEmpty/)
+  await act(async () => entries.resolve([]))
+  assert.match(g.text(1), /proxyPoolEntriesEmpty/)
+  assert.match(g.text(1), /proxySubscriptionEmpty/)
+  assert.doesNotMatch(g.text(1), /loading|statusFailed/)
+})
+
+test('a subscription removed while collapsed stays hidden through a failed reopen', async t => {
+  const g = await mount(t, [subscription(31, 'feed.example')])
   const deletion = g.defer('delete')
   await g.removeSubscription()
   await g.toggle(1)
@@ -153,10 +182,70 @@ test('a subscription removed while collapsed stays hidden through a failed reope
   assert.deepEqual(g.calls.slice(-2), ['DELETE 1/subscriptions/31', 'pools'])
   const reopened = g.defer('1/subscriptions')
   await g.toggle(1)
-  assert.doesNotMatch(g.text(1), /feed.example/)
+  assert.doesNotMatch(g.text(1), /feed.example|proxySubscriptionEmpty/)
   await act(async () => reopened.reject(new Error('subscriptions unavailable')))
-  assert.doesNotMatch(g.text(1), /feed.example/)
+  assert.doesNotMatch(g.text(1), /feed.example|proxySubscriptionEmpty|proxyPoolEntriesEmpty|loading/)
+  assert.match(g.text(1), /statusFailed/)
   assert.deepEqual(g.messages, ['proxySubscriptionRemoved', 'subscriptions unavailable'])
+})
+
+test('subscription DELETE evicts the reopened snapshot before a failed readback', async t => {
+  const g = await mount(t, [subscription(31, 'feed.example')])
+  const deletion = g.defer('delete')
+  await g.removeSubscription()
+  await g.toggle(1)
+  // The reopened pool sees both the old feed and a newly added peer.
+  g.replies['1/subscriptions'].push(subscription(32, 'peer.example'))
+  g.replies['1/entries'].push(
+    { ...entry(12, 'imported.example'), subscription_id: 31 },
+    { ...entry(13, 'kept.example'), subscription_id: 32 },
+  )
+  g.replies['1/health'][12] = { last_error: 'imported health' }
+  g.replies['1/health'][13] = { last_error: 'kept health' }
+  await g.toggle(1)
+  assert.match(g.text(1), /feed.example/)
+  assert.match(g.text(1), /imported health/)
+
+  const replacement = g.defer('1/subscriptions')
+  await act(async () => deletion.resolve())
+  assert.doesNotMatch(g.text(1), /feed.example|imported.example|imported health/)
+  await act(async () => replacement.reject(new Error('subscriptions unavailable')))
+  assert.doesNotMatch(g.text(1), /feed.example|imported.example|imported health/)
+  assert.match(g.text(1), /peer.example/)
+  assert.match(g.text(1), /kept.example/)
+  assert.match(g.text(1), /kept health/)
+  assert.match(g.text(1), /first.example/)
+  assert.deepEqual(g.messages, ['proxySubscriptionRemoved', 'subscriptions unavailable'])
+})
+
+test('a late reopen response cannot restore a subscription after DELETE and failed readback', async t => {
+  const feed = subscription(31, 'feed.example')
+  const g = await mount(t, [feed])
+  const deletion = g.defer('delete')
+  await g.removeSubscription()
+  await g.toggle(1)
+  const reopened = g.defer('1/subscriptions')
+  await g.toggle(1)
+  const replacement = g.defer('1/subscriptions')
+  await act(async () => deletion.resolve())
+  await act(async () => replacement.reject(new Error('subscriptions unavailable')))
+  await act(async () => reopened.resolve([feed]))
+  assert.doesNotMatch(g.text(1), /feed.example|proxySubscriptionEmpty|proxyPoolEntriesEmpty/)
+  assert.match(g.text(1), /statusFailed/)
+  assert.deepEqual(g.messages, ['proxySubscriptionRemoved', 'subscriptions unavailable'])
+})
+
+test('failed subscription DELETE keeps the feed and its imported entries', async t => {
+  const g = await mount(t, [subscription(31, 'feed.example')])
+  g.replies['1/entries'][0].subscription_id = 31
+  await g.reload(1)
+  const deletion = g.defer('delete')
+  await g.removeSubscription()
+  await act(async () => deletion.reject(new Error('delete failed')))
+  assert.match(g.text(1), /feed.example/)
+  assert.match(g.text(1), /first.example/)
+  assert.match(g.text(1), /first health/)
+  assert.deepEqual(g.messages, ['delete failed'])
 })
 
 test('old entry and summary failures stay silent after a successful delete', async t => {
