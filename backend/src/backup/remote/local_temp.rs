@@ -169,7 +169,7 @@ mod windows {
                 // SAFETY: the zeroed, pointer-aligned allocation includes space
                 // for the entire variable-length filename and lives through the call.
                 unsafe {
-                    (*info).Anonymous.ReplaceIfExists = true.into();
+                    (*info).Anonymous.ReplaceIfExists = true;
                     (*info).FileNameLength = bytes as u32;
                     std::ptr::copy_nonoverlapping(
                         name.as_ptr(),
@@ -179,9 +179,7 @@ mod windows {
                     SetFileInformationByHandle(handle, FileRenameInfo, info.cast(), size as u32)
                 }
             } else {
-                let info = FILE_DISPOSITION_INFO {
-                    DeleteFile: true.into(),
-                };
+                let info = FILE_DISPOSITION_INFO { DeleteFile: true };
                 // SAFETY: the handle has DELETE access and info lives through the call.
                 unsafe {
                     SetFileInformationByHandle(
