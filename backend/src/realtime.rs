@@ -34,6 +34,7 @@ use crate::{
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HANDSHAKE_FRAMES: usize = 1024;
 const MAX_METERED_RESPONSES: usize = 4096;
+const METERING_LIMIT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 const MAX_RESPONSE_ID_BYTES: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -677,17 +678,19 @@ async fn forward_session<C, U>(
                 Ok(message) => message,
                 Err(_) => return ForwardEnd::ClientReadError,
             };
-            // Let the final upstream response flush and end the select without
-            // starting more work in this direction.
-            if shared.lock().unwrap().usage.at_capacity() {
-                return std::future::pending().await;
-            }
+            let at_capacity = shared.lock().unwrap().usage.at_capacity();
             let converted = match message {
+                ClientMessage::Close(_) => return ForwardEnd::Closed,
+                // Keep listening for Close while the final response flushes.
+                // Even an always-ready client must let the send deadline run.
+                _ if at_capacity => {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 ClientMessage::Text(text) => Message::Text(text.to_string().into()),
                 ClientMessage::Binary(bytes) => Message::Binary(bytes.to_vec().into()),
                 ClientMessage::Ping(bytes) => Message::Ping(bytes.to_vec().into()),
                 ClientMessage::Pong(bytes) => Message::Pong(bytes.to_vec().into()),
-                ClientMessage::Close(_) => return ForwardEnd::Closed,
             };
             let bytes = converted.len();
             let (frame_type, event_type, preview) = frame_metadata(&converted, None);
@@ -710,7 +713,11 @@ async fn forward_session<C, U>(
                 })
                 .await;
         }
-        ForwardEnd::ClientEof
+        if shared.lock().unwrap().usage.at_capacity() {
+            ForwardEnd::MeteringLimit
+        } else {
+            ForwardEnd::ClientEof
+        }
     };
     let upstream_to_client = async {
         while let Some(message) = upstream_stream.next().await {
@@ -728,15 +735,26 @@ async fn forward_session<C, U>(
                 Message::Close(_) => return ForwardEnd::Closed,
                 Message::Frame(_) => continue,
             };
-            if client_sink.send(converted).await.is_err() {
+            let at_capacity = shared.lock().unwrap().usage.at_capacity();
+            let send = client_sink.send(converted);
+            let sent = if at_capacity {
+                // Usage is already confirmed. A stalled client cannot hold the
+                // reservation indefinitely or force us to read another frame.
+                match tokio::time::timeout(METERING_LIMIT_SEND_TIMEOUT, send).await {
+                    Ok(result) => result,
+                    Err(_) => return ForwardEnd::MeteringLimit,
+                }
+            } else {
+                send.await
+            };
+            if sent.is_err() {
                 return ForwardEnd::ClientWriteError;
             }
-            let (sequence, session_id, at_capacity) = {
+            let (sequence, session_id) = {
                 let mut summary = shared.lock().unwrap();
                 (
                     summary.note_upstream_frame(bytes),
                     summary.session_id.clone(),
-                    summary.usage.at_capacity(),
                 )
             };
             let _ = store
@@ -1173,15 +1191,19 @@ mod tests {
         app.assert_metered(2, false).await;
     }
 
+    fn seed_near_limit(summary: &SharedSession) {
+        // Seed the deduplication table without thousands of event writes.
+        for i in 1..MAX_METERED_RESPONSES {
+            frame_metadata(&Message::Text(done(&i.to_string()).into()), Some(summary));
+        }
+    }
+
     #[tokio::test]
     async fn metering_limit_delivers_last_response_then_settles_without_reading_more() {
         let directory = tempfile::tempdir().unwrap();
         let app = Admission::new(directory.path()).await;
         let (summary, guard) = app.priced_session().await;
-        // Seed the deduplication table without thousands of event writes.
-        for i in 1..MAX_METERED_RESPONSES {
-            frame_metadata(&Message::Text(done(&i.to_string()).into()), Some(&summary));
-        }
+        seed_near_limit(&summary);
         let mut upstream =
             stream::iter(["last", "extra"].map(|id| Ok::<_, ()>(Message::Text(done(id).into()))));
         // Try to submit more work while the final send is being recorded.
@@ -1215,9 +1237,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stalled_last_response_settles_on_client_close_or_send_timeout() {
+        for (close, status, reason) in [
+            (true, "success", "closed"),
+            (false, "failed", "metering_limit"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let app = Admission::new(directory.path()).await;
+            let (summary, guard) = app.priced_session().await;
+            seed_near_limit(&summary);
+            let (sending, started) = tokio::sync::oneshot::channel();
+            let mut client = stream::once(async {
+                started.await.unwrap();
+                if !close {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, ()>(ClientMessage::Close(None))
+            })
+            .boxed();
+            let mut upstream = stream::iter(
+                ["last", "extra"].map(|id| Ok::<_, ()>(Message::Text(done(id).into()))),
+            );
+            let mut stalled = sink::unfold(Some(sending), |sending, _| {
+                sending.unwrap().send(()).unwrap();
+                std::future::pending::<Result<_, ()>>()
+            });
+            tokio::time::timeout(
+                METERING_LIMIT_SEND_TIMEOUT + std::time::Duration::from_secs(3),
+                forward_session(
+                    &app.store,
+                    &summary,
+                    guard,
+                    &mut client,
+                    &mut sink::drain(),
+                    &mut upstream,
+                    &mut stalled,
+                ),
+            )
+            .await
+            .expect("stalled final send held the session open");
+            assert!(upstream.next().await.is_some());
+            let id = {
+                let summary = summary.lock().unwrap();
+                assert_eq!(summary.upstream_to_client_frames, 0);
+                summary.session_id.clone()
+            };
+            assert_finished(&app.store, &id, status, reason).await;
+            app.assert_metered(MAX_METERED_RESPONSES as i64, true).await;
+        }
+    }
+
+    #[tokio::test]
     async fn cancellation_during_client_send_settles_confirmed_usage() {
         let directory = tempfile::tempdir().unwrap();
-        let app = Admission::new(directory.path()).await;
+        let mut app = Admission::new(directory.path()).await;
+        // Arm a connection-local trigger for exactly one transaction. Removing
+        // it on the next checkout avoids racing the retry with a test timer.
+        let steps = Arc::new(Mutex::new(VecDeque::<&'static str>::new()));
+        let on_checkout = steps.clone();
+        let raw = app.store.pool.raw();
+        let pool = raw
+            .options()
+            .clone()
+            .max_connections(1)
+            .before_acquire(move |connection, _| {
+                let step = on_checkout.lock().unwrap().pop_front();
+                Box::pin(async move {
+                    if let Some(sql) = step {
+                        sqlx::query(sql).execute(connection).await.unwrap();
+                    }
+                    Ok(true)
+                })
+            })
+            .connect_with((*raw.connect_options()).clone())
+            .await
+            .unwrap();
+        app.store.pool = crate::database::DatabasePool::new(pool, app.store.pool.kind());
         let (summary, guard) = app.priced_session().await;
         let id = summary.lock().unwrap().session_id.clone();
         {
@@ -1236,6 +1331,11 @@ mod tests {
             ));
             assert!(futures_util::poll!(forwarding).is_pending());
             assert_eq!(summary.lock().unwrap().usage.total.input, 7);
+            steps.lock().unwrap().extend([
+                "CREATE TEMP TRIGGER stop_finish BEFORE UPDATE ON realtime_sessions
+                 BEGIN SELECT RAISE(FAIL, 'unavailable'); END",
+                "DROP TRIGGER stop_finish",
+            ]);
         }
         app.assert_metered(1, true).await;
         assert_finished(&app.store, &id, "cancelled", "cancelled").await;

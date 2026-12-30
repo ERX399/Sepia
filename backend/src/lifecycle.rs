@@ -306,10 +306,20 @@ impl Drop for RequestGuard {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _activity = activity;
-                match outcome
-                    .commit(&store, &request_id, &reservation, admitted)
-                    .await
-                {
+                // On cancellation this can be the first settlement attempt.
+                // Retry the same snapshot and reservation only on write failure.
+                let commit = || outcome.commit(&store, &request_id, &reservation, admitted);
+                let mut result = commit().await;
+                if outcome.realtime.is_some() {
+                    for delay_ms in [50, 200] {
+                        if result.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        result = commit().await;
+                    }
+                }
+                match result {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(cause) => {
