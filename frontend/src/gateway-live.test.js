@@ -49,9 +49,10 @@ async function mount(t, initial = {}) {
   const notifications = []
   let clears = 0
   const session = { username: 'operator', role: 'admin', can_edit: true }
+  const gateway = { session, status: { initialized: true } }
   const dependencies = {
     react: React,
-    './api': { ...api, api: async url => url.endsWith('/session') ? session : { initialized: true } },
+    './api': { ...api, api: async url => url.endsWith('/session') ? gateway.session : gateway.status },
     './key-login': { readStoredKey: () => null },
     './route-persist': routes,
     './settings': settings,
@@ -123,7 +124,7 @@ async function mount(t, initial = {}) {
   }
   return {
     current: () => workspace, replies, calls, timers, notifications, clears: () => clears,
-    tick, unmount, source,
+    tick, unmount, source, gateway,
     hint: (...domains) => source().onmessage({ data: JSON.stringify({ domains }) }),
     hide(hidden) {
       document.hidden = hidden
@@ -131,6 +132,71 @@ async function mount(t, initial = {}) {
     },
   }
 }
+
+async function deferSession(g) {
+  const session = Promise.withResolvers()
+  g.gateway.session = session.promise
+  let checking
+  await React.act(async () => { checking = g.current().checkGateway() })
+  return { session, checking }
+}
+
+for (const order of ['late 401', 'early 401', 'late identity change']) {
+  test(`public status failure remains retryable after ${order}`, async t => {
+    const g = await mount(t)
+    const original = g.current().session
+    const status = Promise.withResolvers()
+    g.gateway.status = status.promise
+    const { session, checking } = await deferSession(g)
+    const invalidate = () => React.act(async () => {
+      if (order === 'late identity change') session.resolve({ ...original, username: original.username + '-changed' })
+      else session.reject(new api.ApiError('expired', 401))
+    })
+    if (order === 'early 401') {
+      await invalidate()
+      assert.equal(g.current().providers.length, 0)
+    }
+    const failure = new api.ApiError('status unavailable', 503)
+    await React.act(async () => {
+      status.reject(failure)
+      await assert.rejects(checking, error => error === failure)
+    })
+    assert.equal(g.current().status, 'error')
+    if (order !== 'early 401') await invalidate()
+    await g.tick(60000)
+    assert.equal(g.current().status, 'error')
+    assert.equal(g.current().error, failure.message)
+    assert.ok(!g.current().session)
+    assert.equal(g.current().providers.length, 0)
+    assert.equal(g.calls.length, 0)
+
+    g.gateway.status = { initialized: true }
+    g.gateway.session = original
+    await React.act(async () => g.current().checkGateway())
+    assert.equal(g.current().status, 'ready')
+    assert.equal(g.current().error, '')
+    assert.equal(g.current().providers.length, 1)
+  })
+}
+
+test('a late 401 after a failed check cannot invalidate a successful retry', async t => {
+  const g = await mount(t)
+  const original = g.current().session
+  const status = Promise.withResolvers()
+  g.gateway.status = status.promise
+  const { session, checking } = await deferSession(g)
+  await React.act(async () => {
+    status.reject(new api.ApiError('status unavailable', 503))
+    await assert.rejects(checking, { status: 503 })
+  })
+  g.gateway.status = { initialized: true }
+  g.gateway.session = original
+  await React.act(async () => g.current().checkGateway())
+  await React.act(async () => session.reject(new api.ApiError('expired', 401)))
+  assert.equal(g.current().status, 'ready')
+  assert.ok(g.current().session === original)
+  assert.equal(g.current().providers.length, 1)
+})
 
 test('ten SSE windows behind a slow read cost only one trailing read per domain', async t => {
   const g = await mount(t)

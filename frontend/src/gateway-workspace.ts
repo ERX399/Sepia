@@ -106,15 +106,17 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const periodRef = useRef('30 days')
   const periodRevision = useRef(0)
   const hasSnapshot = useRef(false)
-  const captureSession = useCallback((next: ConsoleSession | null, request = sequence.current) => {
+  const captureSession = useCallback((next: ConsoleSession | null, request = sequence.current, checkFailed = false) => {
     if (request === sequence.current) {
       if (!next || next.username !== authUsername.current) {
         ++authEpoch.current
         liveRef.current?.cancel()
         activeRead.current?.abort()
+        // Public status may fail before or after this invalidation.
+        if (authUsername.current !== undefined) setAuth({ session: null, epoch: authEpoch.current })
         if (hasSnapshot.current) {
           publish(initialWorkspace())
-          setStatus('loading')
+          if (!checkFailed) setStatus('loading')
         }
         hasSnapshot.current = false
         periodRef.current = '30 days'
@@ -235,15 +237,16 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   ))
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
     const current = retireReads({ recheck: true })
+    let failed = false
     setError('')
     setKeyRestoreNotice(null)
     try {
       const [auth, gatewayStatus] = await Promise.all([
         // A slower public status read must not delay session invalidation.
         api<ConsoleSession>('/api/v1/auth/session').then(
-          next => captureSession(next, current),
+          next => captureSession(next, current, failed),
           (cause) => {
-            if (cause instanceof ApiError && cause.status === 401) return captureSession(null, current)
+            if (cause instanceof ApiError && cause.status === 401) return captureSession(null, current, failed)
             throw cause
           },
         ),
@@ -295,6 +298,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       }
       return result
     } catch (cause) {
+      failed = true
       if (current === sequence.current) {
         setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
         setStatus('error')
