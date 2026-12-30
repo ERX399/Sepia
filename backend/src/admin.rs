@@ -5059,15 +5059,100 @@ async fn cancel_proxy_subscription_refresh(
     State(state): State<AppState>,
     Path((_, subscription_id)): Path<(i64, i64)>,
 ) -> Response {
-    match state.proxy_refresh_jobs.running(subscription_id) {
-        Some(job) => {
-            job.cancel();
+    match state.proxy_refresh_jobs.get(subscription_id) {
+        Some(job) if job.try_cancel() => {
             (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
         }
-        None => error(
+        Some(job) if job.is_running() => error(
+            StatusCode::CONFLICT,
+            "proxy subscription refresh is already merging",
+        ),
+        _ => error(
             StatusCode::CONFLICT,
             "no proxy subscription refresh in progress",
         ),
+    }
+}
+
+#[cfg(test)]
+mod proxy_refresh_tests {
+    use super::*;
+    use crate::job_test::{bounded, source};
+    use crate::proxy_refresh::{CANCELLED, start_refresh};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_before_or_during_subscription_merge() {
+        const NODE: &str = "http://192.0.2.1:8080";
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::job_test::state(dir.path()).await;
+        let store = &state.store;
+        let pool = store.create_proxy_pool("manual", 3, 60).await.unwrap().id;
+        let (url, mut downloads) = source().await;
+        let id = store
+            .create_proxy_subscription(pool, &url, "raw", 600, true)
+            .await
+            .unwrap()
+            .id;
+        let cancel = || cancel_proxy_subscription_refresh(State(state.clone()), Path((pool, id)));
+        let mut events = state.events.subscribe();
+
+        for (body, early, expected) in [
+            (NODE, true, "cancelled"),
+            ("", true, "cancelled"),
+            ("", false, "failed"),
+            (NODE, false, "done"),
+        ] {
+            let job = start_refresh(&state, pool, id, state.http());
+            let (ready, release) = if early {
+                job.before_merge.arm()
+            } else {
+                job.merging.arm()
+            };
+            bounded(downloads.recv()).await.unwrap().send(body).unwrap();
+            bounded(ready).await.unwrap();
+            if early {
+                assert_eq!(job.snapshot().phase, "parsing");
+                assert_eq!(cancel().await.status(), StatusCode::ACCEPTED);
+                assert_eq!(cancel().await.status(), StatusCode::ACCEPTED);
+            } else {
+                assert_eq!(job.snapshot().phase, "merging");
+                assert_eq!(cancel().await.status(), StatusCode::CONFLICT);
+                assert!(!job.is_cancelled());
+            }
+            release.send(()).unwrap();
+            let snapshot = bounded(async {
+                loop {
+                    let snapshot = job.snapshot();
+                    if !matches!(snapshot.phase, "parsing" | "merging") {
+                        break snapshot;
+                    }
+                    assert!(snapshot.result.is_none() && snapshot.error.is_none());
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(snapshot.phase, expected);
+            assert_eq!(cancel().await.status(), StatusCode::CONFLICT);
+            let saved = store.proxy_subscription(pool, id).await.unwrap();
+            let entries = store.proxy_entries(pool).await.unwrap();
+            if early {
+                assert_eq!(snapshot.error.as_deref(), Some(CANCELLED));
+                assert!(saved.last_refreshed_at.is_none() && saved.last_error.is_empty());
+            } else if expected == "failed" {
+                assert!(!saved.last_error.is_empty());
+                assert_eq!(snapshot.error.as_deref(), Some(saved.last_error.as_str()));
+            } else {
+                assert_eq!(snapshot.result.as_ref().unwrap().last_imported, 1);
+                assert!(snapshot.error.is_none());
+                assert_eq!(
+                    bounded(events.recv()).await.unwrap(),
+                    ["providers", "routes"]
+                );
+            }
+            assert_eq!(snapshot.result.is_some(), expected == "done");
+            assert_eq!(entries.len(), usize::from(expected == "done"));
+            assert!(events.try_recv().is_err());
+        }
     }
 }
 

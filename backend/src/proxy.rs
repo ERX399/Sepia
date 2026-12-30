@@ -1170,17 +1170,7 @@ impl Store {
                 if let Some(job) = job {
                     job.set_parsing();
                 }
-                crate::proxy_feed::parse_feed(&subscription.format, &body).and_then(|feed| {
-                    // Cancellation stays safe up to the merge: past this point
-                    // the nodes are written in one transaction.
-                    if job.is_some_and(|job| job.is_cancelled()) {
-                        return Err(crate::proxy_refresh::CANCELLED.to_string());
-                    }
-                    if let Some(job) = job {
-                        job.set_merging();
-                    }
-                    Ok(feed)
-                })
+                crate::proxy_feed::parse_feed(&subscription.format, &body)
             }
         };
         let feed = match outcome {
@@ -1190,11 +1180,19 @@ impl Store {
                 // delete: treat it as a failed refresh.
                 Err("subscription returned no usable nodes".to_string())
             }
-            Ok(feed) => Ok(feed),
-            // A cancelled refresh stored nothing and records nothing.
-            Err(message) if message == crate::proxy_refresh::CANCELLED => return Err(message),
-            Err(message) => Err(message),
+            outcome => outcome,
         };
+        // Even a failed download or parse writes the subscription's last_error.
+        // An accepted cancellation must precede and prevent either kind of write.
+        if let Some(job) = job {
+            #[cfg(test)]
+            job.before_merge.wait().await;
+            if !job.try_begin_merge() {
+                return Err(crate::proxy_refresh::CANCELLED.to_string());
+            }
+            #[cfg(test)]
+            job.merging.wait().await;
+        }
         match feed {
             Ok(feed) => {
                 if let Err(message) = self
