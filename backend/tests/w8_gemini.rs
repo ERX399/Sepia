@@ -7,7 +7,8 @@ use axum::{
 };
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey, probe,
-    rewrite::{ParamReplaceRule, RewriteConfig, effective_model_for},
+    protocol::{ChatRequest, Protocol, decode_request, encode_request},
+    rewrite::{ParamDefaultRule, ParamReplaceRule, RewriteConfig, apply_params, effective_model_for},
     server::{AppState, app},
     store::PluginRecord,
 };
@@ -161,6 +162,7 @@ impl Gateway {
             })
             .await
             .unwrap();
+        store.set_route_strategy(route.id, "priority", &[]).await.unwrap();
         store.set_route_max_attempts(route.id, Some(budget)).await.unwrap();
         let access = store
             .create_client_key(UpsertClientKey {
@@ -211,10 +213,17 @@ impl Gateway {
 // for the result; the host writes its input at offset 1024.
 async fn install_plugin(store: &Store) {
     let payload = json!({"body":answer("plugin")}).to_string();
+    let marker = json!({"capability":"kv.set","payload":{"key":"fetch","value":"called"}}).to_string();
     let wasm = wat::parse_str(format!(
-        r#"(module (memory (export "memory") 1)
+        r#"(module
+            (import "env" "host_call" (func $host (param i32 i32) (result i64)))
+            (memory (export "memory") 1)
             (data (i32.const 0) {payload:?})
-            (func (export "handle") (param i32 i32) (result i64) i64.const {}))"#,
+            (data (i32.const 512) {marker:?})
+            (func (export "handle") (param i32 i32) (result i64)
+                (drop (call $host (i32.const 512) (i32.const {})))
+                i64.const {}))"#,
+        marker.len(),
         payload.len()
     ))
     .unwrap();
@@ -229,7 +238,7 @@ async fn install_plugin(store: &Store) {
                 status: "enabled".into(),
                 manifest: serde_json::from_value(json!({
                     "id":"native","name":"Native","version":"1.0.0",
-                    "events":["provider.fetch"],"permissions":["provider"]
+                    "events":["provider.fetch"],"permissions":["provider","kv"]
                 }))
                 .unwrap(),
                 config: json!({}),
@@ -302,4 +311,147 @@ async fn probe_and_multipart_keep_original_model() {
     assert_eq!(hits.len(), 1);
     let body = std::str::from_utf8(&hits[0].1).unwrap();
     assert!(body.contains(&format!("name=\"model\"\r\n\r\n{CANDIDATE}\r\n")));
+}
+
+const OTHER_PROTOCOLS: [Protocol; 3] = [
+    Protocol::OpenAI,
+    Protocol::OpenAIResponses,
+    Protocol::Anthropic,
+];
+
+fn native(body: Value) -> Result<ChatRequest, String> {
+    decode_request(Protocol::Gemini, body, Some("route"))
+}
+
+fn gemini(request: &ChatRequest) -> Value {
+    encode_request(Protocol::Gemini, request, CANDIDATE).unwrap()
+}
+
+fn configured(config: Value) -> Value {
+    let mut body = prompt();
+    body["generationConfig"] = config;
+    body
+}
+
+fn generation() -> Value {
+    json!({
+        "maxOutputTokens":64,"temperature":0.5,"topP":0.75,"stopSequences":["end"],
+        "topK":7,"seed":0,"presencePenalty":0.25,"candidateCount":1,
+        "responseMimeType":"application/json",
+        "responseSchema":{"type":"OBJECT","properties":{"x":{"type":"STRING"}},"required":["x"]},
+        "thinkingConfig":{"thinkingBudget":128,"includeThoughts":false}
+    })
+}
+
+#[test]
+fn generation_extra_survives_native_roundtrip() {
+    for config in [
+        generation(),
+        json!({
+            "responseJsonSchema":{"type":"array","items":{"anyOf":[{"type":"number"},{"type":"null"}]}},
+            "future":{"enabled":false,"values":[0,null,{"nested":true}]}
+        }),
+    ] {
+        let request = native(configured(config.clone())).unwrap();
+        assert!(request.passthrough.is_empty());
+        let wire = gemini(&request);
+        assert_eq!(wire["generationConfig"], config);
+        assert_eq!(gemini(&native(wire.clone()).unwrap()), wire);
+    }
+}
+
+#[test]
+fn generation_override_clear_then_defaults() {
+    let mut request = native(configured(generation())).unwrap();
+    request.temperature = Some(0.125);
+    request.max_tokens = None;
+    request.stop.clear();
+    request.passthrough.insert("generationConfig".into(), json!({"seed":42}));
+    for key in ["maxOutputTokens", "temperature", "topP", "stopSequences"] {
+        assert!(!request.gemini_generation_extra.contains_key(key));
+        request.gemini_generation_extra.insert(key.into(), json!("stale"));
+    }
+    let mut first = gemini(&request);
+    let defaults = RewriteConfig {
+        param_defaults: vec![
+            ParamDefaultRule { field: "max_tokens".into(), value: json!(128) },
+            ParamDefaultRule { field: "temperature".into(), value: json!(0.9) },
+        ],
+        ..Default::default()
+    };
+    apply_params(&mut first, &defaults, Protocol::Gemini);
+    let mut expected = generation();
+    expected["temperature"] = json!(0.125);
+    expected["maxOutputTokens"] = json!(128);
+    expected.as_object_mut().unwrap().remove("stopSequences");
+    assert_eq!(first["generationConfig"], expected);
+    expected.as_object_mut().unwrap().remove("maxOutputTokens");
+    let second = encode_request(Protocol::Gemini, &request, "other").unwrap();
+    assert_eq!(second["generationConfig"], expected);
+}
+
+#[test]
+fn generation_scope_and_validation() {
+    for body in [prompt(), configured(Value::Null), configured(json!({"candidateCount":null}))] {
+        assert_eq!(gemini(&native(body).unwrap())["generationConfig"], json!({}));
+    }
+    for count in [json!(0), json!(2), json!(-1), json!("1"), json!(1.5)] {
+        assert!(native(configured(json!({"candidateCount":count}))).is_err());
+    }
+    for invalid in [json!([]), json!({"maxOutputTokens":0}), json!({"maxOutputTokens":"1"}),
+        json!({"temperature":false}), json!({"topP":[]}), json!({"stopSequences":[3]})] {
+        assert!(native(configured(invalid)).is_err());
+    }
+    let mut request = native(configured(generation())).unwrap();
+    // Responses rejects stop sequences independently of native extensions.
+    request.stop.clear();
+    for protocol in OTHER_PROTOCOLS {
+        let wire = encode_request(protocol, &request, CANDIDATE).unwrap();
+        for key in ["generationConfig", "thinkingConfig", "responseSchema", "topK", "seed",
+            "responseMimeType", "candidateCount", "presencePenalty"] {
+            assert!(wire.get(key).is_none(), "{protocol:?}: {key}");
+        }
+        assert_eq!(wire["temperature"], 0.5);
+        assert_eq!(wire["top_p"], 0.75);
+    }
+    request.source_protocol = Protocol::OpenAI;
+    let wire = gemini(&request);
+    assert!(wire["generationConfig"].get("seed").is_none());
+    assert_eq!(wire["generationConfig"]["maxOutputTokens"], 64);
+}
+
+const PROJECTION_ERROR: &str = "unsupported plugin request projection";
+
+async fn plugin_fallback(path: &str, body: Value) -> Value {
+    let gateway = Gateway::new(&[Target::Plugin, Target::Gemini], 1, Default::default()).await;
+    gateway.reply(Json(answer("http")));
+    let response = gateway.post(path).json(&body).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(response.text().await.unwrap().contains("http"));
+    let store = &gateway.state.store;
+    assert_eq!(store.plugin_kv_get("native", "fetch").await.unwrap(), None);
+    let records = store.requests().await.unwrap();
+    let attempts = store.attempts(&records[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts[0].error.as_deref().unwrap().ends_with(PROJECTION_ERROR));
+    assert_eq!(attempts[1].status, "success");
+    let hits = gateway.hits();
+    assert_eq!(hits.len(), 1);
+    serde_json::from_slice(&hits[0].1).unwrap()
+}
+
+#[tokio::test]
+async fn generation_projection_skips_only_incompatible_plugins() {
+    let wire = plugin_fallback(GENERATE, configured(generation())).await;
+    assert_eq!(wire["generationConfig"], generation());
+
+    let gateway = Gateway::new(&[Target::Plugin], 1, Default::default()).await;
+    let response = gateway.post(GENERATE).json(&configured(generation())).send().await.unwrap();
+    assert_eq!(response.status(), 503);
+    let store = &gateway.state.store;
+    assert_eq!(store.plugin_kv_get("native", "fetch").await.unwrap(), None);
+    let response = gateway.post(GENERATE).json(&prompt()).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap()["candidates"][0]["content"]["parts"][0]["text"], "plugin");
+    assert_eq!(store.plugin_kv_get("native", "fetch").await.unwrap().as_deref(), Some("called"));
 }

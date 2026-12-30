@@ -1100,6 +1100,21 @@ pub async fn relay(
                                 encode_model,
                             )
                         };
+                        // Session providers forward the encoded body directly. Other
+                        // plugins receive only the shared text and parameter projection.
+                        let projects_request = match &provider.plugin_id {
+                            Some(id) if encoded.is_ok() => {
+                                !state.plugins.read().await.sessions.contains_key(id)
+                            }
+                            _ => false,
+                        };
+                        let encoded = encoded.and_then(|body| {
+                            if projects_request && rewritten_request.needs_native_plugin_body(*protocol) {
+                                Err("unsupported plugin request projection".into())
+                            } else {
+                                Ok(body)
+                            }
+                        });
                         let mut encoded_body = match encoded {
                             Ok(body) => body,
                             Err(message) => {

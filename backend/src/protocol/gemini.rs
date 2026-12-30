@@ -2,18 +2,33 @@ use super::model::*;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 
+fn remove_shared_generation_fields(config: &mut Map<String, Value>) {
+    for key in ["maxOutputTokens", "temperature", "topP", "stopSequences"] {
+        config.remove(key);
+    }
+}
+
 pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequest, String> {
     let root = object(&value)?;
-    let generation = root
+    let mut generation = root
         .get("generationConfig")
         .filter(|value| !value.is_null())
         .map(object)
         .transpose()?
         .cloned()
         .unwrap_or_default();
-    if optional_u64(&generation, "candidateCount")?.is_some_and(|count| count != 1) {
-        return Err("unsupported_feature: multiple candidates".into());
+    let max_tokens = max_tokens(generation.get("maxOutputTokens"))?;
+    let temperature = optional_number(&generation, "temperature")?;
+    let top_p = optional_number(&generation, "topP")?;
+    let stop = stops(generation.get("stopSequences"))?;
+    match optional_u64(&generation, "candidateCount")? {
+        None => {
+            generation.remove("candidateCount");
+        }
+        Some(1) => {}
+        Some(_) => return Err("unsupported_feature: multiple candidates".into()),
     }
+    remove_shared_generation_fields(&mut generation);
     let system = root
         .get("systemInstruction")
         .filter(|value| !value.is_null())
@@ -125,10 +140,10 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .ok_or("model path is required")?,
         system,
         messages,
-        max_tokens: max_tokens(generation.get("maxOutputTokens"))?,
-        temperature: optional_number(&generation, "temperature")?,
-        top_p: optional_number(&generation, "topP")?,
-        stop: stops(generation.get("stopSequences"))?,
+        max_tokens,
+        temperature,
+        top_p,
+        stop,
         stream: false,
         tools,
         tool_choice,
@@ -149,6 +164,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
         source_protocol: Protocol::Gemini,
+        gemini_generation_extra: generation,
     })
 }
 pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
@@ -327,7 +343,12 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if model.is_empty() {
         return Err("upstream model is required".into());
     }
-    let mut config = Map::new();
+    let mut config = if request.source_protocol == Protocol::Gemini {
+        request.gemini_generation_extra.clone()
+    } else {
+        Map::new()
+    };
+    remove_shared_generation_fields(&mut config);
     if let Some(n) = request.max_tokens {
         config.insert("maxOutputTokens".into(), n.into());
     }
@@ -356,10 +377,11 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         value["toolConfig"] = json!({"functionCallingConfig":{"mode":mode,"allowedFunctionNames":request.allowed_tools}});
     }
-    value
-        .as_object_mut()
-        .unwrap()
-        .extend(request.non_openai_extensions());
+    value.as_object_mut().unwrap().extend(
+        request
+            .non_openai_extensions()
+            .filter(|(key, _)| key != "generationConfig"),
+    );
     Ok(value)
 }
 

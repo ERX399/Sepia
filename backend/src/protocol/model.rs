@@ -138,6 +138,8 @@ pub struct ChatRequest {
     pub passthrough: Map<String, Value>,
     /// Distinguishes native extensions from controls normalized for another wire format.
     pub source_protocol: Protocol,
+    /// Native generationConfig entries without a shared representation.
+    pub gemini_generation_extra: Map<String, Value>,
 }
 
 /// Thinking budget mapped to an effort level. Gemini uses `-1` for its
@@ -177,6 +179,12 @@ pub fn thinking_level(level: Option<&Value>, budget: Option<&Value>) -> Option<S
 }
 
 impl ChatRequest {
+    pub(crate) fn needs_native_plugin_body(&self, target: Protocol) -> bool {
+        target == Protocol::Gemini
+            && self.source_protocol == Protocol::Gemini
+            && !self.gemini_generation_extra.is_empty()
+    }
+
     /// Other protocols can keep VALIDATED calls optional by exposing only
     /// the allowed functions, without forcing a particular tool.
     pub(super) fn non_gemini_tools(&self) -> impl Iterator<Item = &Tool> {
