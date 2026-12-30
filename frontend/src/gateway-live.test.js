@@ -280,6 +280,51 @@ test('workspace expiry aborts siblings immediately and the outer gateway check p
   assert.equal(g.timers.size, 0)
 })
 
+for (const status of [401, 403]) {
+  for (const mode of ['stalled', 'interrupted']) {
+    test(`live HTTP ${status} keeps its session and retry semantics when the body is ${mode}`, async t => {
+      const g = await mount(t)
+      const original = g.current().session
+      const value = {}
+      let body
+      g.replies.settings = () => new Response(new ReadableStream({
+        start(controller) { body = controller },
+      }), { status })
+      g.replies.analytics = { requests: 7 }
+      const done = g.current().run(async () => value, ['settings'])
+      g.hint('analytics')
+      await g.tick(400)
+      if (mode === 'stalled') {
+        const { signal } = g.calls.find(c => c.part === 'settings')
+        await g.tick(14999)
+        assert.equal(signal.aborted, false)
+        assert.equal(g.current().analytics.requests, 1)
+        await g.tick(1)
+        assert.equal(signal.aborted, true)
+        body.close()
+      } else {
+        body.error(new TypeError('connection lost'))
+      }
+      await g.tick(60000)
+      assert.equal(await done, value)
+      if (status === 401) {
+        assert.equal(g.current().status, 'login')
+        assert.ok(!g.current().session)
+        assert.equal(g.clears(), 1)
+        assert.equal(g.current().analytics.requests, 0)
+        assert.equal(g.notifications.length, 0)
+      } else {
+        assert.equal(g.current().status, 'ready')
+        assert.ok(g.current().session === original)
+        assert.equal(g.current().analytics.requests, 7)
+        assert.equal(g.notifications.length, 1)
+        assert.match(g.notifications[0], /403/)
+      }
+      assert.deepEqual(g.calls.map(c => c.part), ['analytics', 'settings'])
+    })
+  }
+}
+
 const unavailable = () => Response.json({}, { status: 503 })
 
 for (const failed of ['providers', 'routes']) {

@@ -165,10 +165,18 @@ export class WorkspaceRefreshQueue {
 
 // Race the whole client call, including body consumption. Some transports
 // ignore abort, so cancellation must also release the FIFO independently.
-async function readDomain<T>(client: ReturnType<typeof apiClient>, url: string, parent: AbortSignal): Promise<T> {
+async function readDomain<T>(fetcher: typeof fetch, url: string, parent: AbortSignal): Promise<T> {
   const cancelled = () => new DOMException('Workspace read cancelled', 'AbortError')
   if (parent.aborted) throw cancelled()
   const child = new AbortController()
+  // apiClient reads the body before constructing its error. Keep a denial
+  // local to this request in case the body never finishes.
+  let deniedStatus: number | undefined
+  const client = apiClient(async (input, init) => {
+    const response = await fetcher(input, init)
+    if (!child.signal.aborted && (response.status === 401 || response.status === 403)) deniedStatus = response.status
+    return response
+  })
   let timer: ReturnType<typeof setTimeout> | undefined
   let cancel: (() => void) | undefined
   const deadline = new Promise<never>((_, reject) => {
@@ -182,6 +190,10 @@ async function readDomain<T>(client: ReturnType<typeof apiClient>, url: string, 
   })
   try {
     return await Promise.race([client<T>(url, { signal: child.signal }), deadline])
+  } catch (cause) {
+    if (parent.aborted || deniedStatus === undefined) throw cause
+    if (cause instanceof ApiError && cause.status === deniedStatus) throw cause
+    throw new ApiError(`Request failed (${deniedStatus})`, deniedStatus)
   } finally {
     if (cancel) parent.removeEventListener('abort', cancel)
     clearTimeout(timer)
@@ -240,7 +252,6 @@ export async function readWorkspaceBatch(
   batch = new AbortController(),
   periodIsCurrent: () => boolean = () => true,
 ): Promise<ReadReport> {
-  const client = apiClient(fetcher)
   const requested = new Set<ReadPart>(domains)
   if (requested.has('providers')) requested.add('routes')
   if (includeVersion) requested.add('version')
@@ -252,7 +263,7 @@ export async function readWorkspaceBatch(
     const path = part === 'modelGroups' ? 'model-groups'
       : part === 'analytics' ? `analytics?period=${encodeURIComponent(period)}` : part
     try {
-      raw[part] = await readDomain<RawParts[K]>(client, `/api/v1/${path}`, batch.signal)
+      raw[part] = await readDomain<RawParts[K]>(fetcher, `/api/v1/${path}`, batch.signal)
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) {
         batch.abort()

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { ApiError } from './api.ts'
 import { changedServerSettings, defaultSettings } from './settings.ts'
 import { emptyAnalytics, loadWorkspaceSnapshot, mergeServerSettings, WorkspaceRefreshQueue, completeWorkspaceMutation } from './workspace-data.ts'
 
@@ -383,6 +384,42 @@ for (const stage of ['fetch', 'text']) {
     assert.equal(commits, 0)
   })
 }
+
+for (const status of [401, 403]) {
+  for (const mode of ['stalled', 'interrupted']) {
+    test(`direct read preserves HTTP ${status} when the response body is ${mode}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      let body, signal
+      const fetch = async (_, init) => {
+        signal = init.signal
+        return new Response(new ReadableStream({ start(controller) { body = controller } }), { status })
+      }
+      const read = loadWorkspaceSnapshot(fetch, current, ['routes'], '', false)
+      await new Promise(resolve => setImmediate(resolve))
+      if (mode === 'stalled') {
+        t.mock.timers.tick(14999)
+        assert.equal(signal.aborted, false)
+        t.mock.timers.tick(1)
+        assert.equal(signal.aborted, true)
+        body.close()
+      } else {
+        body.error(new TypeError('connection lost'))
+      }
+      await assert.rejects(read, error => error instanceof ApiError && error.status === status)
+    })
+  }
+}
+
+test('parent cancellation takes precedence over a pending HTTP denial body', async () => {
+  const batch = new AbortController()
+  let body
+  const fetch = async () => new Response(new ReadableStream({ start(controller) { body = controller } }), { status: 401 })
+  const read = loadWorkspaceSnapshot(fetch, current, ['routes'], '', false, undefined, batch)
+  await new Promise(resolve => setImmediate(resolve))
+  batch.abort()
+  await assert.rejects(read, { name: 'AbortError' })
+  body.close()
+})
 
 for (const failing of ['settings', 'analytics']) {
   for (const failFirst of [false, true]) {
