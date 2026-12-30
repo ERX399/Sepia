@@ -11,11 +11,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
+use tokio::sync::{futures::Notified, mpsc};
+use tokio::time::Instant;
 
 #[derive(Default)]
 pub struct PoolConcurrency {
@@ -72,18 +75,29 @@ impl PoolConcurrency {
 }
 
 impl ServiceConcurrency {
+    // A committed edit may still be publishing its limit. The caller holds
+    // the pool's configuration read guard across the entire dispatch scan.
+    fn try_acquire_locked(
+        self: &Arc<Self>,
+        _configuration: &tokio::sync::RwLockReadGuard<'_, ()>,
+    ) -> Option<PoolConcurrencyPermit> {
+        let mut counts = self.counts.lock().unwrap();
+        if counts.0 >= counts.1 {
+            return None;
+        }
+        counts.0 += 1;
+        Some(PoolConcurrencyPermit(self.clone()))
+    }
+
+    #[cfg(test)]
     async fn acquire(self: &Arc<Self>) -> PoolConcurrencyPermit {
         loop {
             // notify_waiters also wakes futures created but not yet polled.
             let notified = self.changed.notified();
             {
-                // A commit can become visible before its future returns. Fence
-                // even previously bound workers until the writer publishes it.
-                let _snapshot = self.configuration.read().await;
-                let mut counts = self.counts.lock().unwrap();
-                if counts.0 < counts.1 {
-                    counts.0 += 1;
-                    return PoolConcurrencyPermit(self.clone());
+                let snapshot = self.configuration.read().await;
+                if let Some(permit) = self.try_acquire_locked(&snapshot) {
+                    return permit;
                 }
             }
             notified.await;
@@ -1213,6 +1227,192 @@ fn disambiguate_slug(
     }
 }
 
+const MAX_ATTEMPTS: usize = 2;
+const REROUTE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
+
+struct Batch {
+    index: usize,
+    content: Arc<str>,
+    attempts: usize,
+    avoid: Option<(usize, Instant)>,
+}
+
+impl Batch {
+    fn new(index: usize, content: Arc<str>) -> Self {
+        Self {
+            index,
+            content,
+            attempts: 0,
+            avoid: None,
+        }
+    }
+}
+
+struct Assignment {
+    batch: Batch,
+    permit: PoolConcurrencyPermit,
+}
+
+struct BatchWorker {
+    service: usize,
+    concurrency: Arc<ServiceConcurrency>,
+    assignments: mpsc::UnboundedSender<Assignment>,
+}
+
+enum WorkerEvent {
+    Ready(usize),
+    Outcome {
+        worker: usize,
+        batch: Batch,
+        result: Result<Vec<Value>, String>,
+    },
+    Stopped(usize),
+}
+
+// One panicking worker cannot close the event channel while its peers
+// are alive. Account for its outstanding batch even in that case.
+struct WorkerExit(usize, mpsc::UnboundedSender<WorkerEvent>);
+
+impl Drop for WorkerExit {
+    fn drop(&mut self) {
+        let _ = self.1.send(WorkerEvent::Stopped(self.0));
+    }
+}
+
+#[derive(Default)]
+struct BatchScheduler {
+    queue: VecDeque<Batch>,
+    ready: VecDeque<usize>,
+    // Remaining work is exactly the queue plus these worker -> batch pairs.
+    in_flight: HashMap<usize, usize>,
+    errors: Vec<String>,
+}
+
+fn stopped_batch(index: usize) -> String {
+    format!("batch {}: AI service worker stopped", index + 1)
+}
+
+impl BatchScheduler {
+    async fn dispatch<'a>(
+        &mut self,
+        workers: &'a [BatchWorker],
+    ) -> (FuturesUnordered<Notified<'a>>, Option<Instant>) {
+        let changes = FuturesUnordered::new();
+        let Some(&first) = self.ready.front().filter(|_| !self.queue.is_empty()) else {
+            return (changes, None);
+        };
+        // All workers were bound under the same pool configuration lock.
+        let snapshot = workers[first].concurrency.configuration.read().await;
+        let now = Instant::now();
+        let mut full = HashSet::new();
+        self.ready.retain(|&id| {
+            let worker = &workers[id];
+            if self.queue.is_empty() || full.contains(&worker.service) {
+                return true;
+            }
+            let Some(position) = self.queue.iter().position(|batch| {
+                batch
+                    .avoid
+                    .is_none_or(|(service, until)| service != worker.service || now >= until)
+            }) else {
+                return true;
+            };
+
+            // notify_waiters covers a Notified created before the check,
+            // even if capacity returns before select! first polls it.
+            let changed = worker.concurrency.changed.notified();
+            let Some(permit) = worker.concurrency.try_acquire_locked(&snapshot) else {
+                full.insert(worker.service);
+                changes.push(changed);
+                return true;
+            };
+            let batch = self.queue.remove(position).unwrap();
+            let index = batch.index;
+            if worker
+                .assignments
+                .send(Assignment { batch, permit })
+                .is_ok()
+            {
+                self.in_flight.insert(id, index);
+            } else {
+                self.errors.push(stopped_batch(index));
+            }
+            false
+        });
+        drop(snapshot);
+        // New batches are seeded once, and retries are always appended.
+        // Scan only that suffix, using the same time as the eligibility check.
+        let deadline = self
+            .queue
+            .iter()
+            .rev()
+            .map_while(|batch| batch.avoid.map(|(_, until)| until))
+            .filter(|&until| until > now)
+            .min();
+        (changes, deadline)
+    }
+
+    async fn run(
+        mut self,
+        workers: &[BatchWorker],
+        mut events: mpsc::UnboundedReceiver<WorkerEvent>,
+    ) -> (Vec<Value>, Vec<String>) {
+        let mut proposals = Vec::new();
+        loop {
+            let (mut changes, deadline) = self.dispatch(workers).await;
+            if self.queue.is_empty() && self.in_flight.is_empty() {
+                break;
+            }
+            let event = tokio::select! {
+                event = events.recv() => event,
+                _ = changes.next(), if !changes.is_empty() && !self.queue.is_empty() => continue,
+                _ = async {
+                    tokio::time::sleep_until(deadline.unwrap()).await
+                }, if deadline.is_some() => continue,
+            };
+            match event {
+                Some(WorkerEvent::Ready(worker)) => self.ready.push_back(worker),
+                Some(WorkerEvent::Outcome {
+                    worker,
+                    mut batch,
+                    result,
+                }) => {
+                    self.in_flight.remove(&worker);
+                    match result {
+                        Ok(found) => proposals.extend(found),
+                        Err(_) if batch.attempts + 1 < MAX_ATTEMPTS => {
+                            batch.attempts += 1;
+                            batch.avoid =
+                                Some((workers[worker].service, Instant::now() + REROUTE_GRACE));
+                            self.queue.push_back(batch);
+                        }
+                        Err(message) => self
+                            .errors
+                            .push(format!("batch {}: {message}", batch.index + 1)),
+                    }
+                }
+                Some(WorkerEvent::Stopped(worker)) => {
+                    self.ready.retain(|&id| id != worker);
+                    if let Some(index) = self.in_flight.remove(&worker) {
+                        self.errors.push(stopped_batch(index));
+                    }
+                }
+                None => {
+                    self.errors
+                        .extend(self.queue.drain(..).map(|batch| stopped_batch(batch.index)));
+                    self.errors.extend(
+                        self.in_flight
+                            .drain()
+                            .map(|(_, index)| stopped_batch(index)),
+                    );
+                    break;
+                }
+            }
+        }
+        (proposals, self.errors)
+    }
+}
+
 pub async fn generate_routes(
     State(state): State<AppState>,
     Json(body): Json<GenerateBody>,
@@ -1393,82 +1593,50 @@ pub async fn generate_routes(
     };
     let mut existing_slugs: std::collections::HashSet<String> =
         existing.iter().map(|route| route.slug.clone()).collect();
-    // Dynamic dispatch: every service runs `concurrency` workers that report
-    // readiness to a central scheduler. The scheduler hands each ready worker
-    // one batch and collects outcomes asynchronously, so faster services take
-    // more batches. A failed batch is retried once, preferably by a different
-    // service; when only the failing service has idle workers the scheduler
-    // waits a short grace period for another service before forcing the retry.
-    const MAX_ATTEMPTS: usize = 2;
-    const REROUTE_GRACE: std::time::Duration = std::time::Duration::from_millis(300);
-    struct Batch {
-        index: usize,
-        content: Arc<str>,
-        attempts: usize,
-        failed_service: Option<usize>,
-        requeued_at: Option<std::time::Instant>,
-    }
-    enum WorkerEvent {
-        Ready(usize),
-        Outcome {
-            service: usize,
-            index: usize,
-            content: Arc<str>,
-            attempts: usize,
-            result: Result<Vec<Value>, String>,
-        },
-    }
-    struct Assignment {
-        batch: Batch,
-    }
     let batch_count = batches.len();
-    let mut queue: VecDeque<Batch> = batches
-        .into_iter()
-        .enumerate()
-        .map(|(index, content)| Batch {
-            index,
-            content: Arc::from(content.as_str()),
-            attempts: 0,
-            failed_service: None,
-            requeued_at: None,
-        })
-        .collect();
-    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerEvent>();
-    let mut assignment_txs = Vec::new();
-    let mut worker_services: Vec<usize> = Vec::new();
+    let scheduler = BatchScheduler {
+        queue: batches
+            .into_iter()
+            .enumerate()
+            .map(|(index, content)| Batch::new(index, Arc::from(content)))
+            .collect(),
+        ..Default::default()
+    };
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let mut dispatchers = Vec::new();
     let mut workers = tokio::task::JoinSet::new();
     for (service_index, (service, secret, endpoint, concurrency)) in active.iter().enumerate() {
         for _ in 0..service.concurrency {
             // Channels are indexed by global worker id, never by service
             // index: several workers share one service, and the scheduler
             // must hand each ready worker its own channel.
-            let worker_id = assignment_txs.len();
-            let (assign_tx, mut assign_rx) = tokio::sync::mpsc::unbounded_channel::<Assignment>();
-            assignment_txs.push(assign_tx);
-            worker_services.push(service_index);
+            let worker_id = dispatchers.len();
+            let (assignments, mut assign_rx) = mpsc::unbounded_channel();
+            dispatchers.push(BatchWorker {
+                service: service_index,
+                concurrency: concurrency.clone(),
+                assignments,
+            });
             let events = event_tx.clone();
-            let concurrency = concurrency.clone();
             let client = state.http();
             let endpoint = endpoint.to_string();
             let model = service.model.clone();
             let timeout = service.timeout_seconds;
             let secret = secret.to_string();
             workers.spawn(async move {
+                let _exit = WorkerExit(worker_id, events.clone());
                 while events.send(WorkerEvent::Ready(worker_id)).is_ok() {
-                    let Some(Assignment { batch }) = assign_rx.recv().await else {
+                    let Some(Assignment { batch, permit }) = assign_rx.recv().await else {
                         break;
                     };
-                    let permit = concurrency.acquire().await;
                     let result =
                         pool_chat(&client, &endpoint, &secret, &model, timeout, &batch.content)
                             .await
                             .and_then(|text| parse_proposals(&text));
                     drop(permit);
                     let sent = events.send(WorkerEvent::Outcome {
-                        service: service_index,
-                        index: batch.index,
-                        content: batch.content,
-                        attempts: batch.attempts,
+                        worker: worker_id,
+                        batch,
                         result,
                     });
                     if sent.is_err() {
@@ -1479,128 +1647,8 @@ pub async fn generate_routes(
         }
     }
     drop(event_tx);
-    let mut proposals = Vec::<Value>::new();
-    let mut errors = Vec::<String>::new();
-    let mut remaining = batch_count;
-    let mut in_flight = 0usize;
-    let mut ready_workers: VecDeque<usize> = VecDeque::new();
-    let eligible = |batch: &Batch, worker: usize| {
-        batch.failed_service != Some(worker_services[worker])
-            || batch
-                .requeued_at
-                .is_some_and(|at| at.elapsed() >= REROUTE_GRACE)
-    };
-    while remaining > 0 {
-        // Dispatch every eligible ready worker before waiting for events.
-        while let Some(position) = ready_workers
-            .iter()
-            .position(|worker| queue.iter().any(|batch| eligible(batch, *worker)))
-        {
-            let worker = ready_workers.remove(position).unwrap();
-            let batch_position = queue
-                .iter()
-                .position(|batch| eligible(batch, worker))
-                .unwrap();
-            let batch = queue.remove(batch_position).unwrap();
-            let batch_index = batch.index;
-            if assignment_txs[worker].send(Assignment { batch }).is_err() {
-                errors.push(format!(
-                    "batch {}: AI service worker stopped",
-                    batch_index + 1
-                ));
-                remaining -= 1;
-                continue;
-            }
-            in_flight += 1;
-        }
-        if remaining == 0 {
-            break;
-        }
-        // Nothing dispatchable: wait for a worker event. When every idle
-        // worker belongs to the failing service and nothing is in flight, cap
-        // the wait at the earliest requeue grace deadline to force the retry.
-        let grace_deadline = if in_flight == 0 && !queue.is_empty() && !ready_workers.is_empty() {
-            queue
-                .iter()
-                .filter_map(|batch| batch.requeued_at)
-                .min()
-                .map(|at| tokio::time::Instant::from_std(at + REROUTE_GRACE))
-        } else {
-            None
-        };
-        let event = match grace_deadline {
-            Some(deadline) => tokio::time::timeout_at(deadline, event_rx.recv())
-                .await
-                .unwrap_or(None),
-            None => event_rx.recv().await,
-        };
-        match event {
-            Some(WorkerEvent::Ready(worker)) => ready_workers.push_back(worker),
-            Some(WorkerEvent::Outcome {
-                service,
-                index,
-                content,
-                attempts,
-                result,
-                ..
-            }) => {
-                in_flight -= 1;
-                match result {
-                    Ok(found) => {
-                        proposals.extend(found);
-                        remaining -= 1;
-                    }
-                    Err(message) => {
-                        if attempts + 1 < MAX_ATTEMPTS {
-                            queue.push_back(Batch {
-                                index,
-                                content,
-                                attempts: attempts + 1,
-                                failed_service: Some(service),
-                                requeued_at: Some(std::time::Instant::now()),
-                            });
-                        } else {
-                            errors.push(format!("batch {}: {message}", index + 1));
-                            remaining -= 1;
-                        }
-                    }
-                }
-            }
-            None => {
-                if grace_deadline.is_some() {
-                    // Grace expired: allow retries on the failing service.
-                    for batch in queue.iter_mut() {
-                        batch.failed_service = None;
-                        batch.requeued_at = None;
-                    }
-                    continue;
-                }
-                // Channel closed with batches still pending: workers are gone.
-                for batch in queue.drain(..) {
-                    errors.push(format!(
-                        "batch {}: AI service worker stopped",
-                        batch.index + 1
-                    ));
-                }
-                remaining = in_flight;
-                while remaining > 0 {
-                    match event_rx.recv().await {
-                        Some(WorkerEvent::Outcome { index, result, .. }) => {
-                            match result {
-                                Ok(found) => proposals.extend(found),
-                                Err(message) => {
-                                    errors.push(format!("batch {}: {message}", index + 1))
-                                }
-                            }
-                            remaining -= 1;
-                        }
-                        _ => break,
-                    }
-                }
-            }
-        }
-    }
-    drop(assignment_txs);
+    let (proposals, errors) = scheduler.run(&dispatchers, event_rx).await;
+    drop(dispatchers);
     while workers.join_next().await.is_some() {}
     let families: std::collections::HashMap<(i64, String), String> = catalog
         .iter()
@@ -1632,6 +1680,248 @@ pub fn routes() -> axum::Router<AppState> {
 mod concurrency_tests {
     use super::*;
     use futures_util::FutureExt;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+    use tokio::time::{Duration, timeout};
+
+    fn worker(
+        service: usize,
+        counter: &Arc<ServiceConcurrency>,
+    ) -> (BatchWorker, UnboundedReceiver<Assignment>) {
+        let (assignments, rx) = unbounded_channel();
+        (
+            BatchWorker {
+                service,
+                concurrency: counter.clone(),
+                assignments,
+            },
+            rx,
+        )
+    }
+
+    fn scheduler(count: usize) -> BatchScheduler {
+        BatchScheduler {
+            queue: (0..count)
+                .map(|index| Batch::new(index, Arc::from("m")))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn saturated_first_worker_leaves_the_only_batch_for_an_idle_service() {
+        let pool = PoolConcurrency::default();
+        let a = pool.bind_service(1, 1);
+        let _held = a.acquire().await;
+        let b = pool.bind_service(2, 1);
+        let (first, mut rx_a) = worker(0, &a);
+        let (second, mut rx_b) = worker(1, &b);
+        let workers = [first, second];
+        let (tx, rx) = unbounded_channel();
+        tx.send(WorkerEvent::Ready(0)).unwrap();
+        tx.send(WorkerEvent::Ready(1)).unwrap();
+        let run = scheduler(1).run(&workers, rx);
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert!(rx_a.try_recv().is_err());
+        let Assignment { batch, permit } = rx_b.try_recv().unwrap();
+        assert_eq!(batch.attempts, 0);
+        drop(permit);
+        tx.send(WorkerEvent::Outcome {
+            worker: 1,
+            batch,
+            result: Ok(vec![json!(1)]),
+        })
+        .unwrap();
+        let (found, errors) = timeout(Duration::from_secs(5), run).await.unwrap();
+        assert_eq!(found, [json!(1)]);
+        assert!(errors.is_empty());
+        assert_eq!(a.counts.lock().unwrap().0, 1);
+        assert_eq!(b.counts.lock().unwrap().0, 0);
+    }
+
+    #[tokio::test]
+    async fn full_services_wake_without_ready_even_before_the_first_wait_poll() {
+        let pool = PoolConcurrency::default();
+        let a = pool.bind_service(1, 1);
+        let b = pool.bind_service(2, 1);
+        let _held_a = a.acquire().await;
+        let held_b = b.acquire().await;
+        let (first, mut rx_a) = worker(0, &a);
+        let (second, mut rx_b) = worker(1, &b);
+        let workers = [first, second];
+        let mut pending = scheduler(1);
+        pending.ready.extend([0, 1]);
+        let (mut changes, deadline) = pending.dispatch(&workers).await;
+        assert!(deadline.is_none());
+        assert_eq!(pending.queue.len(), 1);
+        assert_eq!(pending.ready.len(), 2);
+        assert!(pending.in_flight.is_empty());
+        drop(held_b);
+        assert_eq!(changes.next().now_or_never(), Some(Some(())));
+        drop(changes);
+
+        // Both full again. A release alone must drive the event loop.
+        let held_b = b.acquire().await;
+        let (_tx, rx) = unbounded_channel();
+        let mut run = Box::pin(pending.run(&workers, rx));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert!(rx_a.try_recv().is_err() && rx_b.try_recv().is_err());
+        drop(held_b);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert!(rx_a.try_recv().is_err());
+        assert_eq!(rx_b.len(), 1);
+        drop(run);
+        drop(rx_b);
+        assert_eq!(b.counts.lock().unwrap().0, 0);
+    }
+
+    #[tokio::test]
+    async fn retry_deadlines_are_individual_and_capacity_does_not_spend_an_attempt() {
+        let pool = PoolConcurrency::default();
+        let a = pool.bind_service(1, 2);
+        let b = pool.bind_service(2, 1);
+        let held_b = b.acquire().await;
+        let (first, mut rx_a) = worker(0, &a);
+        let (second, mut rx_b) = worker(1, &b);
+        let (third, mut rx_other_a) = worker(0, &a);
+        let workers = [first, second, third];
+        let mut pending = scheduler(2);
+        pending.ready.extend([0, 1, 2]);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(60);
+        for (batch, until) in pending.queue.iter_mut().zip([now, later]) {
+            batch.attempts = 1;
+            batch.avoid = Some((0, until));
+        }
+        let (_, deadline) = pending.dispatch(&workers).await;
+        assert_eq!(deadline, Some(later));
+        assert_eq!(rx_a.try_recv().unwrap().batch.index, 0);
+        assert!(rx_other_a.try_recv().is_err());
+        drop(held_b);
+        let _ = pending.dispatch(&workers).await;
+        let retry = rx_b.try_recv().unwrap();
+        assert_eq!((retry.batch.index, retry.batch.attempts), (1, 1));
+        assert!(pending.queue.is_empty());
+    }
+
+    #[tokio::test]
+    async fn retry_returns_to_original_service_after_grace_and_stops_at_two() {
+        let pool = PoolConcurrency::default();
+        let a = pool.bind_service(1, 1);
+        let (only, mut assignments) = worker(0, &a);
+        let workers = [only];
+        let (tx, rx) = unbounded_channel();
+        let respond = async {
+            tx.send(WorkerEvent::Ready(0)).unwrap();
+            let mut failed_at = None;
+            for attempt in 0..2 {
+                let Assignment { batch, permit } = assignments.recv().await.unwrap();
+                assert_eq!(batch.attempts, attempt);
+                if let Some(at) = failed_at {
+                    assert!(Instant::now() >= at + REROUTE_GRACE);
+                }
+                drop(permit);
+                failed_at = Some(Instant::now());
+                tx.send(WorkerEvent::Outcome {
+                    worker: 0,
+                    batch,
+                    result: Err("failed".into()),
+                })
+                .unwrap();
+                tx.send(WorkerEvent::Ready(0)).unwrap();
+            }
+        };
+        let ((_, errors), ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(scheduler(1).run(&workers, rx), respond)
+        })
+        .await
+        .unwrap();
+        assert_eq!(errors, ["batch 1: failed"]);
+        assert_eq!(a.counts.lock().unwrap().0, 0);
+    }
+
+    #[tokio::test]
+    async fn limit_increase_wakes_the_scheduler_after_publication() {
+        let pool = PoolConcurrency::default();
+        let service = pool.bind_service(1, 1);
+        let _held = service.acquire().await;
+        let (only, mut assignments) = worker(0, &service);
+        let workers = [only];
+        let (_tx, rx) = unbounded_channel();
+        let mut pending = scheduler(1);
+        pending.ready.push_back(0);
+        let run = pending.run(&workers, rx);
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        let edit = pool.configuration.try_write().unwrap();
+        pool.bind_service(1, 2);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        assert!(assignments.try_recv().is_err());
+        drop(edit);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        drop(assignments.try_recv().unwrap());
+        assert_eq!(service.counts.lock().unwrap().0, 1);
+    }
+
+    #[tokio::test]
+    async fn worker_exit_settles_its_batch_while_a_peer_is_alive() {
+        let pool = PoolConcurrency::default();
+        let service = pool.bind_service(1, 1);
+        let (first, mut first_rx) = worker(0, &service);
+        let (second, mut second_rx) = worker(0, &service);
+        let workers = [first, second];
+        let (tx, rx) = unbounded_channel();
+        tx.send(WorkerEvent::Ready(0)).unwrap();
+        tx.send(WorkerEvent::Ready(1)).unwrap();
+        let run = scheduler(2).run(&workers, rx);
+        tokio::pin!(run);
+        assert!(futures_util::poll!(&mut run).is_pending());
+        drop(first_rx.try_recv().unwrap());
+        drop(WorkerExit(0, tx.clone()));
+        assert!(futures_util::poll!(&mut run).is_pending());
+        let Assignment { batch, permit } = second_rx.try_recv().unwrap();
+        assert_eq!(batch.index, 1);
+        drop(permit);
+        tx.send(WorkerEvent::Outcome {
+            worker: 1,
+            batch,
+            result: Ok(Vec::new()),
+        })
+        .unwrap();
+        let (_, errors) = timeout(Duration::from_secs(5), run).await.unwrap();
+        assert_eq!(errors, ["batch 1: AI service worker stopped"]);
+        assert_eq!(service.counts.lock().unwrap().0, 0);
+    }
+
+    #[tokio::test]
+    async fn stopped_workers_settle_failed_sends_and_all_outstanding_batches() {
+        for disconnected in [true, false] {
+            let pool = PoolConcurrency::default();
+            let service = pool.bind_service(1, 1);
+            let (only, assignments) = worker(0, &service);
+            let mut receiver = Some(assignments);
+            if disconnected {
+                drop(receiver.take());
+            }
+            let (tx, rx) = unbounded_channel();
+            tx.send(WorkerEvent::Ready(0)).unwrap();
+            drop(tx);
+            let (_, mut errors) = timeout(Duration::from_secs(5), scheduler(2).run(&[only], rx))
+                .await
+                .unwrap();
+            errors.sort();
+            assert_eq!(
+                errors,
+                [
+                    "batch 1: AI service worker stopped",
+                    "batch 2: AI service worker stopped"
+                ]
+            );
+            assert_eq!(service.counts.lock().unwrap().0, usize::from(!disconnected));
+            drop(receiver);
+            assert_eq!(service.counts.lock().unwrap().0, 0);
+        }
+    }
 
     fn service_body(name: &str, concurrency: i64) -> Json<PoolServiceBody> {
         Json(PoolServiceBody {
