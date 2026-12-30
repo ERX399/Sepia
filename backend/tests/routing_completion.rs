@@ -245,6 +245,50 @@ async fn completion_reports_sse_terminal_outcome() {
 }
 
 #[tokio::test]
+async fn stream_settlement_disconnect_after_usage_keeps_one_priced_cancellation() {
+    let upstream = serve(Router::new().fallback(post(|| async {
+        let frames = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":7}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        ([("content-type", "text/event-stream")], frames)
+    })))
+    .await;
+    let (state, key, _directory) = setup(upstream).await;
+    let provider = state.store.providers().await.unwrap()[0].id;
+    state
+        .store
+        .set_model_price(provider, "upstream-model", 1_000_000, 2_000_000, 0, 0)
+        .await
+        .unwrap();
+    // Poll the real gateway body only through the usage frame. No TCP buffering
+    // can advance its terminal write before we drop the downstream consumer.
+    let mut body = infer(&state, &key, true)
+        .await
+        .into_body()
+        .into_data_stream();
+    loop {
+        let frame = body.next().await.unwrap().unwrap();
+        if String::from_utf8_lossy(&frame).contains("completion_tokens") {
+            break;
+        }
+    }
+    drop(body);
+    completion(&state, false, "cancelled").await;
+    let row = state.store.requests().await.unwrap().remove(0);
+    let attempts = state.store.attempts(&row.id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    let attempt = &attempts[0];
+    assert_eq!(attempt.status, "cancelled");
+    assert_eq!(
+        (row.input_tokens, row.output_tokens, row.cost_micros),
+        (3, 7, 17)
+    );
+    assert_eq!((attempt.input_tokens, attempt.output_tokens), (3, 7));
+}
+
+#[tokio::test]
 async fn completion_is_not_emitted_at_sse_headers_and_drop_reports_cancelled() {
     let (frames, receiver) = tokio::sync::mpsc::channel::<String>(2);
     let receiver = std::sync::Arc::new(tokio::sync::Mutex::new(receiver));

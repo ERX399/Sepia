@@ -8,6 +8,8 @@ pub struct RequestGuard {
     reservation: String,
     admitted: bool,
     streaming_attempt: bool,
+    // Disconnects can race the last usage frame or the settlement transaction.
+    stream_usage: (u64, u64, Option<i64>),
     started: std::time::Instant,
     completed: AtomicBool,
     events: crate::events::Events,
@@ -91,6 +93,7 @@ impl RequestGuard {
             started: std::time::Instant::now(),
             admitted: true,
             streaming_attempt: false,
+            stream_usage: (0, 0, None),
             completed: AtomicBool::new(false),
             events,
             observer: None,
@@ -135,6 +138,52 @@ impl RequestGuard {
         output_tokens: u64,
         cost_micros: Option<i64>,
     ) -> Result<(), String> {
+        self.complete_in(status, (input_tokens, output_tokens, cost_micros), None)
+            .await
+    }
+
+    pub(crate) fn remember_stream_usage(&mut self, input: u64, output: u64, cost: Option<i64>) {
+        self.stream_usage = (input, output, cost);
+    }
+
+    pub(crate) async fn complete_stream(
+        &self,
+        status: &str,
+        response: Option<crate::database::DatabaseTransaction<'_>>,
+    ) -> Result<(), String> {
+        let Err(cause) = self.complete_in(status, self.stream_usage, response).await else {
+            return Ok(());
+        };
+        // Log before awaiting the fallback: the downstream may disconnect.
+        eprintln!(
+            "stream settlement failed for {} ({status}): {}",
+            self.request_id,
+            crate::db_settings::sanitize_error(&cause)
+        );
+        // Retry the rolled-back charge once, without the success outcome.
+        // A second failure must leave the reservation intact, not trigger a
+        // third settlement as a client cancellation on Drop.
+        let fallback = match status {
+            "cancelled" => "cancelled",
+            _ => "failed",
+        };
+        if let Err(retry) = self.complete_in(fallback, self.stream_usage, None).await {
+            self.completed.store(true, Ordering::Release);
+            eprintln!(
+                "stream settlement fallback failed for {}: {}",
+                self.request_id,
+                crate::db_settings::sanitize_error(&retry)
+            );
+        }
+        Err(cause)
+    }
+
+    async fn complete_in(
+        &self,
+        status: &str,
+        (input_tokens, output_tokens, cost_micros): (u64, u64, Option<i64>),
+        response: Option<crate::database::DatabaseTransaction<'_>>,
+    ) -> Result<(), String> {
         if self.completed.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -146,15 +195,19 @@ impl RequestGuard {
             latency_ms: self.elapsed_ms(),
             streaming_attempt: self.streaming_attempt,
         };
-        outcome
+        let committed = outcome
             .commit(
                 &self.store,
                 &self.request_id,
                 &self.reservation,
                 self.admitted,
+                response,
             )
             .await?;
         self.completed.store(true, Ordering::Release);
+        if !committed {
+            return Err("request missing or already settled".into());
+        }
         self.events.publish(crate::events::REQUESTS_CHANGED);
         if let Some(observer) = &self.observer {
             observer.observe(&self.request_id, status);
@@ -181,17 +234,19 @@ impl Outcome<'_> {
         id: &str,
         reservation: &str,
         admitted: bool,
+        response: Option<crate::database::DatabaseTransaction<'_>>,
     ) -> Result<bool, String> {
-        let mut tx = store
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| e.to_string())?;
-        let usage = self
-            .input_tokens
-            .checked_add(self.output_tokens)
-            .and_then(|n| i64::try_from(n).ok())
-            .ok_or("invalid actual usage")?;
+        let mut tx = match response {
+            Some(tx) => tx,
+            None => store
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| e.to_string())?,
+        };
+        let input = i64::try_from(self.input_tokens).map_err(|_| "invalid actual usage")?;
+        let output = i64::try_from(self.output_tokens).map_err(|_| "invalid actual usage")?;
+        let usage = input.checked_add(output).ok_or("invalid actual usage")?;
         if !Store::settle_quota_tx(
             &mut tx,
             reservation,
@@ -228,8 +283,10 @@ impl Outcome<'_> {
         .await?;
         if self.streaming_attempt {
             sqlx::query(
-                "UPDATE attempts SET status = 'cancelled' WHERE request_id = ? AND status = 'streaming'",
+                "UPDATE attempts SET status = 'cancelled', input_tokens = ?, output_tokens = ? WHERE request_id = ? AND status = 'streaming'",
             )
+            .bind(input)
+            .bind(output)
             .bind(id)
             .execute(&mut tx)
             .await
@@ -246,11 +303,12 @@ impl Drop for RequestGuard {
             return;
         }
         let admitted = self.admitted;
+        let (input_tokens, output_tokens, cost_micros) = self.stream_usage;
         let outcome = Outcome {
             status: "cancelled",
-            input_tokens: 0,
-            output_tokens: 0,
-            cost_micros: None,
+            input_tokens,
+            output_tokens,
+            cost_micros,
             latency_ms: self.elapsed_ms(),
             streaming_attempt: self.streaming_attempt,
         };
@@ -264,7 +322,7 @@ impl Drop for RequestGuard {
             runtime.spawn(async move {
                 let _activity = activity;
                 match outcome
-                    .commit(&store, &request_id, &reservation, admitted)
+                    .commit(&store, &request_id, &reservation, admitted, None)
                     .await
                 {
                     Ok(true) => {}

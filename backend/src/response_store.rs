@@ -233,6 +233,37 @@ impl super::Store {
         output_items: &[Value],
         events: &[Value],
     ) -> Result<bool, String> {
+        let Some(transaction) = self
+            .prepare_response(
+                client_key_id,
+                id,
+                status,
+                response_json,
+                output_items,
+                events,
+            )
+            .await?
+        else {
+            return Ok(false);
+        };
+        transaction
+            .commit()
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
+    /// Streaming callers commit the response, replay and conversation together
+    /// with the request and quota, so a rejected settlement cannot be replayed.
+    pub(crate) async fn prepare_response(
+        &self,
+        client_key_id: i64,
+        id: &str,
+        status: &str,
+        response_json: &Value,
+        output_items: &[Value],
+        events: &[Value],
+    ) -> Result<Option<crate::database::DatabaseTransaction<'_>>, String> {
         let mut transaction = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -258,7 +289,7 @@ impl super::Store {
                 .commit()
                 .await
                 .map_err(|error| error.to_string())?;
-            return Ok(false);
+            return Ok(None);
         };
         sqlx::query("UPDATE api_responses SET status=?,response_json=?,output_items_json=?,stream_events_json=?,updated_at=? WHERE id=? AND client_key_id=?")
             .bind(status).bind(response_json.to_string()).bind(serde_json::to_string(output_items).map_err(|error| error.to_string())?).bind(serde_json::to_string(events).map_err(|error| error.to_string())?).bind(chrono::Utc::now().to_rfc3339()).bind(id).bind(client_key_id)
@@ -277,11 +308,7 @@ impl super::Store {
             )
             .await?;
         }
-        transaction
-            .commit()
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(true)
+        Ok(Some(transaction))
     }
     pub async fn response(
         &self,
