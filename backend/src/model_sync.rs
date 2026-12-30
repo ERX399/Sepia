@@ -277,6 +277,18 @@ impl SyncJob {
     }
 }
 
+// Only the creator holds this guard, from registration through the last
+// background await. Dropping a starter or aborting a task must wake joiners.
+struct SyncJobOwner(Arc<SyncJob>);
+
+impl Drop for SyncJobOwner {
+    fn drop(&mut self) {
+        if self.0.is_running() {
+            self.0.end("done", Err("model sync job was dropped".into()));
+        }
+    }
+}
+
 impl ModelSyncJobs {
     /// The job still running for `provider_id`.
     pub fn running(&self, provider_id: i64) -> Option<Arc<SyncJob>> {
@@ -288,9 +300,18 @@ impl ModelSyncJobs {
         self.0.lock().unwrap().get(&provider_id).cloned()
     }
 
-    fn insert(&self, job: Arc<SyncJob>) -> Arc<SyncJob> {
-        self.0.lock().unwrap().insert(job.provider_id, job.clone());
-        job
+    fn claim(&self, provider_id: i64) -> (Arc<SyncJob>, bool) {
+        use std::collections::hash_map::Entry;
+
+        let mut jobs = self.0.lock().unwrap();
+        match jobs.entry(provider_id) {
+            Entry::Occupied(entry) if entry.get().is_running() => (entry.get().clone(), false),
+            slot => {
+                let job = SyncJob::new(provider_id);
+                slot.insert_entry(job.clone());
+                (job, true)
+            }
+        }
     }
 }
 
@@ -310,18 +331,22 @@ pub async fn sync_provider(
 /// Starts (or joins) the model sync job of one provider and returns at once:
 /// the keys are probed in the background, a few at a time, and the catalog is
 /// applied once every key has answered. A job already running for the
-/// provider is returned instead of a second one. The job is registered
-/// before the provider is first read, so of two starters that both find no
-/// running job (the hourly sweep under a manual sync) the later one joins
-/// the earlier one's job rather than probing the same keys beside it.
+/// provider is returned instead of a second one. Claim the job atomically
+/// before reading the provider so even concurrent starters share one plan.
 pub async fn start_sync(
     state: &crate::server::AppState,
     provider_id: i64,
 ) -> Result<Arc<SyncJob>, String> {
-    if let Some(job) = state.model_sync_jobs.running(provider_id) {
+    let (job, created) = state.model_sync_jobs.claim(provider_id);
+    if !created {
         return Ok(job);
     }
-    let job = state.model_sync_jobs.insert(SyncJob::new(provider_id));
+    let owner = SyncJobOwner(job.clone());
+    #[cfg(test)]
+    if let Ok(gate) = tests::PLANNING.try_with(Arc::clone) {
+        gate.wait().await;
+        gate.wait().await;
+    }
     let plan = match plan_job(state, &job, provider_id).await {
         Ok(plan) => plan,
         Err(message) => {
@@ -337,9 +362,8 @@ pub async fn start_sync(
         probes,
     } = plan;
     let task_state = state.clone();
-    let task_job = job.clone();
     tokio::spawn(async move {
-        run_job(&task_state, task_job, provider, probes, expected_config).await;
+        run_job(&task_state, owner, provider, probes, expected_config).await;
     });
     Ok(job)
 }
@@ -512,13 +536,14 @@ async fn discover_with_key(
 /// all answered, or nothing at all when the job was cancelled first.
 async fn run_job(
     state: &crate::server::AppState,
-    job: Arc<SyncJob>,
+    owner: SyncJobOwner,
     provider: crate::store::Provider,
     probes: Vec<KeyProbe>,
     expected_config: crate::store::ProviderDiscoveryConfig,
 ) {
+    let job = &owner.0;
     if !job.is_cancelled() {
-        let discoveries = discover_keys(state, &job, &provider, probes).await;
+        let discoveries = discover_keys(state, job, &provider, probes).await;
         if !job.is_cancelled() {
             let outcome = complete_sync(state, job.provider_id, discoveries, expected_config).await;
             job.end("done", outcome);
@@ -621,7 +646,105 @@ async fn apply_discoveries(
 
 #[cfg(test)]
 mod tests {
-    use super::SyncStatus;
+    use super::{ModelSyncJobs, SyncJobOwner, SyncStatus, start_sync};
+    use std::sync::Arc;
+    use tokio::sync::Barrier;
+    use tokio::time::{Duration, timeout};
+
+    tokio::task_local! {
+        pub(super) static PLANNING: Arc<Barrier>;
+    }
+
+    #[test]
+    fn concurrent_claims_share_one_owner_per_provider() {
+        let jobs = ModelSyncJobs::default();
+        let start = std::sync::Barrier::new(2);
+        let claim = || {
+            start.wait();
+            jobs.claim(7)
+        };
+        let ((first, first_owned), (second, second_owned)) = std::thread::scope(|scope| {
+            let other = scope.spawn(claim);
+            (claim(), other.join().unwrap())
+        });
+        assert_ne!(first_owned, second_owned);
+        assert!(Arc::ptr_eq(&first, &second));
+        let owner = SyncJobOwner(first.clone());
+        let (independent, created) = jobs.claim(8);
+        assert!(created);
+        assert!(!Arc::ptr_eq(&first, &independent));
+
+        first.end("cancelled", Err(SyncStatus::Cancelled.stored_text()));
+        let (replacement, created) = jobs.claim(7);
+        assert!(created);
+        assert!(!Arc::ptr_eq(&replacement, &first));
+        drop(owner);
+        assert_eq!(first.snapshot().phase, "cancelled");
+        assert!(Arc::ptr_eq(&jobs.running(7).unwrap(), &replacement));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn planning_abort_and_failure_both_finish_the_joined_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&dir.path().join("sync.db"))
+            .await
+            .unwrap();
+        let state = crate::server::AppState::for_testing(store).await;
+        let mut previous = None;
+        for abort in [true, false] {
+            let gate = Arc::new(Barrier::new(2));
+            let planner = state.clone();
+            let task = tokio::spawn(PLANNING.scope(gate.clone(), async move {
+                // A missing provider makes the second plan fail normally.
+                start_sync(&planner, 7).await
+            }));
+            let limit = Duration::from_secs(5);
+            timeout(limit, gate.wait()).await.unwrap();
+            let registered = state.model_sync_jobs.running(7).unwrap();
+            let joined = timeout(limit, start_sync(&state, 7))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&joined, &registered));
+            if let Some(previous) = previous.replace(registered) {
+                assert!(!Arc::ptr_eq(&previous, &joined));
+            }
+            let waiter = joined.wait();
+            tokio::pin!(waiter);
+            assert!(futures_util::poll!(&mut waiter).is_pending());
+            if abort {
+                task.abort();
+                assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+                assert!(timeout(limit, waiter).await.unwrap().is_err());
+            } else {
+                gate.wait().await;
+                let message = task.await.unwrap().err().unwrap();
+                assert_eq!(timeout(limit, waiter).await.unwrap().unwrap_err(), message);
+            }
+            assert!(state.model_sync_jobs.running(7).is_none());
+            assert_eq!(joined.snapshot().phase, "done");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_background_owner_releases_waiters() {
+        let jobs = ModelSyncJobs::default();
+        let (job, _) = jobs.claim(7);
+        let owner = SyncJobOwner(job.clone());
+        let task = tokio::spawn(async move {
+            let _owner = owner;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        let _ = task.await;
+        assert!(
+            timeout(Duration::from_secs(5), job.wait())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        assert!(jobs.claim(7).1);
+    }
 
     #[test]
     fn sync_status_round_trips_through_the_stored_sentence() {
