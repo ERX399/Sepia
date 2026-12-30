@@ -19,10 +19,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::{Child, Command};
+use tokio::time::{Instant, timeout_at};
 
 const RELEASE_API: &str = "https://api.github.com/repos/SagerNet/sing-box/releases/latest";
 const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
 const RECONCILE_SECONDS: u64 = 5;
+// Leave room for a bounded stop and cleanup within a 60s maintenance drain.
+const RECONCILE_TIMEOUT: Duration = Duration::from_secs(55);
 
 /// What the console shows about the sidecar. `state` is one of
 /// idle / downloading / running / error; `ready` counts live inlets.
@@ -91,7 +94,11 @@ pub struct TunnelSupervisor {
     /// resume immediately instead of waiting for the next reconcile interval.
     wake: Arc<tokio::sync::Notify>,
     release_api: Arc<str>,
+    release_header_timeout: Duration,
     release_timeout: Duration,
+    archive_timeout: Duration,
+    #[cfg(test)]
+    before_probe: Arc<crate::job_test::Pause>,
 }
 
 impl Default for TunnelSupervisor {
@@ -101,7 +108,11 @@ impl Default for TunnelSupervisor {
             reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             wake: Arc::new(tokio::sync::Notify::new()),
             release_api: RELEASE_API.into(),
+            release_header_timeout: Duration::from_secs(8),
             release_timeout: Duration::from_secs(10),
+            archive_timeout: Duration::from_secs(45),
+            #[cfg(test)]
+            before_probe: Default::default(),
         }
     }
 }
@@ -144,6 +155,26 @@ impl TunnelSupervisor {
         let Some(_activity) = store.maintenance().try_activity() else {
             return;
         };
+        // One budget from admission through extraction, version detection and
+        // the last inlet. Per-request and per-probe limits can only shorten it.
+        let deadline = Instant::now() + RECONCILE_TIMEOUT;
+        let work = self.reconcile_once(store, keys, proxies, data_directory);
+        if timeout_at(deadline, work).await.is_err() {
+            self.set_status("error", "sing-box reconcile timed out");
+            // The lock stays held until cleanup. If the child cannot be reaped
+            // in time, stop_child keeps it for the next reconcile.
+            let cleanup = self.clear_inlets(proxies, data_directory);
+            let _ = timeout_at(deadline + Duration::from_secs(3), cleanup).await;
+        }
+    }
+
+    async fn reconcile_once(
+        &self,
+        store: &Store,
+        keys: &crate::KeyStore,
+        proxies: &crate::proxy::ProxyRuntime,
+        data_directory: &Path,
+    ) {
         // Terminal and handoff-pause states: nothing may respawn. Checked at
         // entry AND again inside the spawn lock (a shutdown or handoff pause
         // racing an in-flight reconcile must win before the child is installed).
@@ -261,10 +292,7 @@ impl TunnelSupervisor {
         }
         let mut config = build_config(&nodes);
         let mut ports: Vec<(i64, i64)> = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
-        let mut fingerprint = {
-            use sha2::{Digest, Sha256};
-            hex::encode(Sha256::digest(config.to_string().as_bytes()))
-        };
+        let mut fingerprint = config_fingerprint(&config);
         // Resolve the binary (download on first use when no path is configured).
         let binary = match self.resolve_binary(&configured_path, data_directory).await {
             Ok(binary) => binary,
@@ -326,10 +354,7 @@ impl TunnelSupervisor {
             }
             config = build_config(&nodes);
             ports = nodes.iter().map(|(id, _, port)| (*id, *port)).collect();
-            fingerprint = {
-                use sha2::{Digest, Sha256};
-                hex::encode(Sha256::digest(config.to_string().as_bytes()))
-            };
+            fingerprint = config_fingerprint(&config);
             let config_path = sing_box_directory(data_directory).join("config.json");
             // Track the plaintext file from the moment the write STARTS (it
             // may have failed halfway, leaving a credential-bearing tmp).
@@ -399,6 +424,8 @@ impl TunnelSupervisor {
         // Probe each inlet; publish the live set to the proxy runtime.
         let mut ready = HashSet::new();
         for (entry_id, port) in &ports {
+            #[cfg(test)]
+            self.before_probe.wait().await;
             if probe_port(*port).await {
                 ready.insert((*entry_id, *port));
             }
@@ -518,7 +545,7 @@ impl TunnelSupervisor {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             // The sweep checks the flag between reconciles and after each
             // sleep tick; an in-flight reconcile runs to its next checkpoint
-            // (bounded: probes ≤300 ms/inlet, stop waits ≤2 s). The terminal
+            // (the shared deadline also covers all probes). The terminal
             // latch makes any racing reconcile inert before a child install.
             let stopped = self.inner.lock().unwrap().sweep_stopped.clone();
             if let Some(stopped) = stopped {
@@ -568,15 +595,20 @@ impl TunnelSupervisor {
             inner.ready.clear();
             inner.child.take().or_else(|| inner.stopping.take())
         };
-        if let Some(mut child) = child {
-            let _ = child.start_kill();
-            // Bounded wait: a wedged child must not block reconcile forever.
-            // The lock is NOT held across the await.
-            match tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await {
-                Ok(_) => {}
-                Err(_) => {
-                    self.inner.lock().unwrap().stopping = Some(child);
+        // A reconcile timeout can also interrupt this shorter wait.
+        struct PendingStop<'a>(&'a TunnelSupervisor, Option<Child>);
+        impl Drop for PendingStop<'_> {
+            fn drop(&mut self) {
+                if let Some(child) = self.1.take() {
+                    self.0.inner.lock().unwrap().stopping = Some(child);
                 }
+            }
+        }
+        let mut pending = PendingStop(self, child);
+        if let Some(child) = pending.1.as_mut() {
+            let _ = child.start_kill();
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                pending.1 = None;
             }
         }
     }
@@ -605,17 +637,22 @@ impl TunnelSupervisor {
             }
             inner.downloading = true;
         }
+        struct Download<'a>(&'a TunnelSupervisor);
+        impl Drop for Download<'_> {
+            fn drop(&mut self) {
+                self.0.inner.lock().unwrap().downloading = false;
+            }
+        }
+        let _download = Download(self);
         self.set_status("downloading", "");
-        let result = download_binary(
-            data_directory,
-            &path,
-            &self.release_api,
-            self.release_timeout,
-        )
-        .await;
-        self.inner.lock().unwrap().downloading = false;
-        result.map(|_| path)
+        download_binary(self, data_directory, &path).await?;
+        Ok(path)
     }
+}
+
+fn config_fingerprint(config: &Value) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(config.to_string().as_bytes()))
 }
 
 /// Build the sing-box config for a set of `(entry_id, outbound_spec, port)`
@@ -710,9 +747,8 @@ async fn write_config(path: &Path, config: &Value) -> Result<(), String> {
         .await
         .map_err(|e| format!("sing-box config sync: {e}"))?;
     drop(file);
-    tokio::fs::rename(&temporary, path)
-        .await
-        .map_err(|e| format!("sing-box config: {e}"))?;
+    // A queued blocking rename could publish after timeout cleanup.
+    std::fs::rename(&temporary, path).map_err(|e| format!("sing-box config: {e}"))?;
     // The rename consumed the tmp; the final config is tracked by the
     // supervisor and removed once sing-box has parsed it (or on shutdown).
     cleanup.defuse();
@@ -778,7 +814,7 @@ fn spawn(binary: &Path, config_path: &Path) -> Result<Child, String> {
 /// blocking the reconcile.
 async fn binary_version(binary: &Path) -> String {
     let mut command = Command::new(binary);
-    command.arg("version");
+    command.arg("version").kill_on_drop(true);
     #[cfg(windows)]
     {
         // CREATE_NO_WINDOW: never flash a console window on Windows.
@@ -832,28 +868,27 @@ fn platform_asset(version: &str) -> Option<(String, bool)> {
 /// Reuses the self-update download/verify facilities; the release JSON carries
 /// a per-asset `digest` ("sha256:<hex>"), so no sidecar file is needed.
 async fn download_binary(
+    supervisor: &TunnelSupervisor,
     data_directory: &Path,
     destination: &Path,
-    release_api: &str,
-    release_timeout: Duration,
 ) -> Result<(), String> {
     let client = crate::self_update::github_client_for_tunnel()?;
-    // Bound headers and the entire body while reconcile holds a maintenance
-    // activity. Let resolve_binary exit normally so it clears downloading.
+    // Shorter network limits also apply within the reconcile deadline.
     let metadata = async {
-        let response = client
-            .get(release_api)
+        let request = client
+            .get(supervisor.release_api.as_ref())
             .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", concat!("Sepia/", env!("CARGO_PKG_VERSION")))
-            .send()
+            .header("User-Agent", concat!("Sepia/", env!("CARGO_PKG_VERSION")));
+        let response = tokio::time::timeout(supervisor.release_header_timeout, request.send())
             .await
+            .map_err(|_| "sing-box release response headers timed out")?
             .map_err(|e| format!("sing-box release unreachable: {e}"))?;
         if !response.status().is_success() {
             return Err(format!("sing-box release HTTP {}", response.status()));
         }
         crate::self_update::capped_body_for_tunnel(response, MAX_API_BYTES).await
     };
-    let bytes = tokio::time::timeout(release_timeout, metadata)
+    let bytes = tokio::time::timeout(supervisor.release_timeout, metadata)
         .await
         .map_err(|_| "sing-box release metadata timed out")??;
     let body: Value =
@@ -895,51 +930,53 @@ async fn download_binary(
     tokio::fs::create_dir_all(&directory)
         .await
         .map_err(|e| format!("sing-box directory: {e}"))?;
-    let temporary = directory.join(format!(".download-{}", uuid::Uuid::new_v4()));
-    let result = async {
-        let digest =
-            crate::self_update::download_archive_for_tunnel(&client, url, &temporary).await?;
-        if digest != expected {
-            return Err(format!(
-                "sing-box archive SHA256 mismatch: expected {expected}, got {digest}"
-            ));
-        }
-        let archive = temporary.clone();
-        // Extract to a staging file, then rename onto the final path: a
-        // crash/disk-full mid-extract must never leave a truncated binary at
-        // the resolved path, where `is_file` would accept it forever.
-        let staged = directory.join(format!(".staged-{}", uuid::Uuid::new_v4()));
-        let prefix = format!("sing-box-{version}-{}", platform_suffix());
-        let staged_for_extract = staged.clone();
-        let extracted = tokio::task::spawn_blocking(move || {
-            extract_binary(&archive, &staged_for_extract, &prefix, zip)
-        })
-        .await
-        .map_err(|e| format!("sing-box extraction: {e}"))?;
-        let result: Result<(), String> = async {
-            extracted?;
-            if !staged.is_file() {
-                return Err("sing-box archive has no binary".into());
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-                    .map_err(|e| format!("sing-box permissions: {e}"))?;
-            }
-            tokio::fs::rename(&staged, destination)
-                .await
-                .map_err(|e| format!("sing-box install: {e}"))?;
-            Ok(())
-        }
-        .await;
-        let _ = tokio::fs::remove_file(&staged).await;
-        result?;
-        Ok(())
+    let archive = RemoveOnDrop(directory.join(format!(".download-{}", uuid::Uuid::new_v4())));
+    let digest = tokio::time::timeout(
+        supervisor.archive_timeout,
+        crate::self_update::download_archive_for_tunnel(&client, url, &archive.0),
+    )
+    .await
+    .map_err(|_| "sing-box archive download timed out")??;
+    if digest != expected {
+        return Err(format!(
+            "sing-box archive SHA256 mismatch: expected {expected}, got {digest}"
+        ));
     }
-    .await;
-    let _ = tokio::fs::remove_file(&temporary).await;
-    result
+    let prefix = format!("sing-box-{version}-{}", platform_suffix());
+    install_binary(archive, destination, move |archive, staged| {
+        extract_binary(archive, staged, &prefix, zip)
+    })
+    .await
+}
+
+/// A blocking extractor can outlive the reconcile deadline. It owns both
+/// temporary files, but only the waiting reconcile may publish the result.
+async fn install_binary(
+    archive: RemoveOnDrop,
+    destination: &Path,
+    extract: impl FnOnce(&Path, &Path) -> Result<(), String> + Send + 'static,
+) -> Result<(), String> {
+    let staged =
+        RemoveOnDrop(destination.with_file_name(format!(".staged-{}", uuid::Uuid::new_v4())));
+    let mut staged = tokio::task::spawn_blocking(move || {
+        extract(&archive.0, &staged.0)?;
+        drop(archive);
+        if !staged.0.is_file() {
+            return Err("sing-box archive has no binary".to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&staged.0, std::fs::Permissions::from_mode(0o755))
+                .map_err(|e| format!("sing-box permissions: {e}"))?;
+        }
+        Ok(staged)
+    })
+    .await
+    .map_err(|e| format!("sing-box extraction: {e}"))??;
+    std::fs::rename(&staged.0, destination).map_err(|e| format!("sing-box install: {e}"))?;
+    staged.defuse();
+    Ok(())
 }
 
 fn platform_suffix() -> &'static str {
@@ -1064,6 +1101,15 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_release_body_allows_drain_handoff_and_retry() {
+        check_stalled_release(true).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_release_headers_allow_drain_handoff_and_retry() {
+        check_stalled_release(false).await;
+    }
+
+    async fn check_stalled_release(send_headers: bool) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::time::timeout;
         let directory = tempfile::tempdir().unwrap();
@@ -1093,7 +1139,12 @@ mod tests {
             .unwrap();
         let supervisor = TunnelSupervisor {
             release_api: format!("http://{}/latest", listener.local_addr().unwrap()).into(),
-            release_timeout: Duration::from_millis(200),
+            release_header_timeout: Duration::from_millis(200),
+            release_timeout: if send_headers {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(1)
+            },
             ..shared()
         };
         let proxies = crate::proxy::ProxyRuntime::shared();
@@ -1104,10 +1155,12 @@ mod tests {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = [0; 1024];
             assert!(socket.read(&mut request).await.unwrap() > 0);
-            socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{")
-                .await
-                .unwrap();
+            if send_headers {
+                socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n{")
+                    .await
+                    .unwrap();
+            }
             assert_eq!(supervisor.status().state, "downloading");
             // Keep the response open while maintenance waits for reconcile to exit.
             store
@@ -1122,7 +1175,11 @@ mod tests {
         assert_eq!(supervisor.status().state, "error");
         assert_eq!(
             supervisor.status().error,
-            "sing-box release metadata timed out"
+            if send_headers {
+                "sing-box release metadata timed out"
+            } else {
+                "sing-box release response headers timed out"
+            }
         );
         assert!(!supervisor.inner.lock().unwrap().downloading);
         drop(freeze);
@@ -1144,6 +1201,102 @@ mod tests {
             .await
             .unwrap();
         assert!(supervisor.status().error.contains("HTTP 503"));
+    }
+
+    #[tokio::test]
+    async fn trickling_archive_hits_total_deadline_and_removes_partial_file() {
+        use axum::{Json, Router, body::Body, routing::get};
+        let Some((asset, _)) = platform_asset("1.2.3") else {
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let metadata = json!({
+            "tag_name": "v1.2.3",
+            "assets": [{
+                "name": asset,
+                "browser_download_url": format!("{base}/archive"),
+                "digest": format!("sha256:{}", "0".repeat(64))
+            }]
+        });
+        let router = Router::new()
+            .route("/", get(move || async move { Json(metadata) }))
+            .route(
+                "/archive",
+                get(|| async {
+                    Body::from_stream(futures_util::stream::unfold((), |()| async {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Some((Ok::<_, std::io::Error>(vec![1u8]), ()))
+                    }))
+                }),
+            );
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let supervisor = TunnelSupervisor {
+            release_api: base.into(),
+            archive_timeout: Duration::from_millis(400),
+            ..shared()
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            supervisor.resolve_binary("", directory.path()),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(result.unwrap_err(), "sing-box archive download timed out");
+        assert!(!supervisor.inner.lock().unwrap().downloading);
+        assert_eq!(
+            std::fs::read_dir(sing_box_directory(directory.path()))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_extraction_cleans_its_files_without_installing() {
+        use crate::job_test::bounded;
+
+        let directory = tempfile::tempdir().unwrap();
+        let archive = RemoveOnDrop(directory.path().join(".download-test"));
+        std::fs::write(&archive.0, b"archive").unwrap();
+        let destination = directory.path().join("sing-box");
+        let (started, extracting) = tokio::sync::oneshot::channel();
+        let (finished, completed) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let mut install = Box::pin(install_binary(
+            archive,
+            &destination,
+            move |archive, staged| {
+                std::fs::write(staged, b"partial").unwrap();
+                started.send(()).unwrap();
+                resume.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert!(archive.is_file());
+                std::fs::write(staged, b"completed late").unwrap();
+                finished.send(()).unwrap();
+                Ok(())
+            },
+        ));
+        assert!(futures_util::poll!(&mut install).is_pending());
+        bounded(extracting).await.unwrap();
+        // timeout_at drops the waiter while the blocking thread is still writing.
+        drop(install);
+        release.send(()).unwrap();
+        bounded(completed).await.unwrap();
+        bounded(async {
+            while std::fs::read_dir(directory.path())
+                .unwrap()
+                .next()
+                .is_some()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(!destination.exists());
     }
 
     #[tokio::test]
@@ -2183,6 +2336,54 @@ mod tests {
         }
         proxies.set_ready(ready);
         (entry, pid)
+    }
+
+    #[tokio::test]
+    async fn reconcile_deadline_covers_inlet_probes_and_releases_maintenance() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("tunnel.db"))
+            .await
+            .unwrap();
+        let keys = crate::KeyStore::testing();
+        let supervisor = shared();
+        let proxies = crate::proxy::ProxyRuntime::shared();
+        let (entry, _) = start_snapshot(&store, &keys, &supervisor, &proxies).await;
+        // Match the live child's config so this pass goes straight to probing.
+        let binary = default_binary_path(directory.path());
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"cached").unwrap();
+        let config = build_config(&[(
+            entry.id,
+            entry.tunnel_spec(&keys).unwrap().unwrap(),
+            entry.local_port.unwrap(),
+        )]);
+        {
+            let mut inner = supervisor.inner.lock().unwrap();
+            inner.running_binary = binary.display().to_string();
+            inner.version_path = binary.display().to_string();
+            inner.running_fingerprint = config_fingerprint(&config);
+        }
+
+        let (probing, _resume) = supervisor.before_probe.arm();
+        let reconcile = supervisor.reconcile(&store, &keys, &proxies, directory.path());
+        tokio::pin!(reconcile);
+        tokio::select! {
+            () = &mut reconcile => panic!("reconcile did not reach the inlet"),
+            arrived = crate::job_test::bounded(probing) => arrived.unwrap(),
+        }
+        tokio::time::pause();
+        tokio::time::advance(RECONCILE_TIMEOUT + Duration::from_millis(10)).await;
+        tokio::time::resume();
+        crate::job_test::bounded(reconcile).await;
+        assert_eq!(supervisor.status().error, "sing-box reconcile timed out");
+        assert!(proxies.tunnel_ready().is_empty());
+        assert!(supervisor.inner.lock().unwrap().child.is_none());
+        assert!(supervisor.reconcile_lock.try_lock().is_ok());
+        let _freeze = store
+            .maintenance()
+            .enter(Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 
     async fn check_snapshot_change(change: &str, expected_error: Option<&str>) {
