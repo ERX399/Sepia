@@ -26,10 +26,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
-use crate::{
-    ClientKey, Store,
-    server::{AppState, error},
-};
+use crate::{ClientKey, server::{AppState, error}};
 
 /// The authenticated caller, attached to every MCP HTTP request.
 #[derive(Debug, Clone)]
