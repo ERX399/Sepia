@@ -292,11 +292,13 @@ export function Sidebar({
 
 export function Topbar({
   page,
+  themeSwitchPending,
   onOpenMobile,
   onOpenSearch,
   onOpenWorkspace,
 }: {
   page: Page
+  themeSwitchPending: boolean
   onOpenMobile: () => void
   onOpenSearch: () => void
   onOpenWorkspace: () => void
@@ -306,26 +308,30 @@ export function Topbar({
   const isLight = resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'light'
   // A shared theme belongs to the gateway: only an administrator of a primary
   // gateway may switch its color mode.
-  const themeEditable =
+  const themeEditable = !themeSwitchPending && (
     !settings.sharedThemeEnabled ||
     (session?.role === 'admin' && session.can_edit && session.site_role !== 'replica')
+  )
+  const themeLabel = isLight ? t('darkTheme') : t('lightTheme')
 
   const toggleTheme = async () => {
+    if (!themeEditable) return
     const themeMode = isLight ? 'dark' : 'light'
-    if (settings.sharedThemeEnabled) {
-      try {
-        await run(() =>
-          api('/api/v1/settings', {
-            method: 'POST',
-            body: JSON.stringify({ shared_theme_mode: themeMode }),
-          }), ['settings'],
-        )
-      } catch (cause) {
-        notify(cause instanceof Error ? cause.message : String(cause))
-        return
-      }
+    if (!settings.sharedThemeEnabled) {
+      setSettings((current) => current.sharedThemeEnabled ? current : { ...current, themeMode })
+      return
     }
-    setSettings({ ...settings, themeMode })
+    // The settings refresh owns the shared mode and may also change ownership.
+    try {
+      await run(() =>
+        api('/api/v1/settings', {
+          method: 'POST',
+          body: JSON.stringify({ shared_theme_mode: themeMode }),
+        }), ['settings'],
+      )
+    } catch (cause) {
+      notify(cause instanceof Error ? cause.message : String(cause))
+    }
   }
 
   return (
@@ -364,8 +370,8 @@ export function Topbar({
           className="icon-button top-theme-toggle"
           onClick={toggleTheme}
           disabled={!themeEditable}
-          aria-label={isLight ? t('darkTheme') : t('lightTheme')}
-          title={themeEditable ? (isLight ? t('darkTheme') : t('lightTheme')) : t('sharedThemeReadOnly')}
+          aria-label={themeLabel}
+          title={themeSwitchPending ? `${t('settings')} · ${t('sharedTheme')}` : themeEditable ? themeLabel : t('sharedThemeReadOnly')}
         >
           {isLight ? <Moon size={16} /> : <Sun size={16} />}
         </button>
