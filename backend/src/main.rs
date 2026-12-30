@@ -24,7 +24,7 @@ async fn main() -> Result<(), String> {
     if !arguments.is_empty() {
         return migrate_database(&arguments).await;
     }
-    std::fs::create_dir_all(&directory).map_err(|_| "data directory is unavailable")?;
+    db_settings::create_data_directory(&directory).map_err(|_| "data directory is unavailable")?;
     await_handoff_parent();
     let mut transition = db_settings::read_transition(&directory)?;
     if transition

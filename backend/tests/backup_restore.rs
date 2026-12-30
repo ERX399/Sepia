@@ -1283,6 +1283,55 @@ async fn server_round_trip(kind: database::DatabaseKind, base_url: &str) {
     let server = state_for(server_store, server_dir.path(), KeyStore::testing()).await;
     seed(&server.store, &server.keys, "Server").await;
 
+    // S5: both server engines must export a standalone file with the requested
+    // body policy. Only a numeric row id from the existing fixture is needed.
+    let client_id = server.store.client_keys().await.unwrap()[0].id;
+    let row = server
+        .store
+        .begin_request(client_id, ProviderProtocol::OpenAI, "page")
+        .await
+        .unwrap();
+    server.store.save_request_body(&row, "notes").await.unwrap();
+    server
+        .store
+        .finish_request(&row, "ok", 0, 0, 1)
+        .await
+        .unwrap();
+    for include in [false, true] {
+        use sqlx::Connection;
+        let path = server_dir.path().join("portable.db");
+        restore::snapshot_from_store(&server.store, &path, include)
+            .await
+            .unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .read_only(true)
+            .immutable(true);
+        let mut db = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM requests WHERE id = ?")
+            .bind(&row)
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        let body: Option<String> =
+            sqlx::query_scalar("SELECT request_body FROM request_bodies WHERE request_id = ?")
+                .bind(&row)
+                .fetch_optional(&mut db)
+                .await
+                .unwrap();
+        assert_eq!(body.as_deref(), include.then_some("notes"));
+        let result: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(result, "ok");
+        db.close().await.unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
     // 1. A server backup restores into the same server database.
     let record = create_backup(&server, true).await;
     let server_archive = server_dir
