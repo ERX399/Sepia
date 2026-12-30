@@ -7,7 +7,10 @@ use axum::{
 };
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey, probe,
-    protocol::{ChatRequest, Protocol, StreamEvent, ToolChoice, decode_request, decode_sse, encode_request},
+    protocol::{
+        ChatRequest, FinishReason, Protocol, SseDecoder, SseEncoder, StreamEvent, ToolChoice,
+        decode_request, decode_response, decode_sse, encode_request, encode_response,
+    },
     rewrite::{ParamDefaultRule, ParamReplaceRule, RewriteConfig, apply_params, effective_model_for},
     server::{AppState, app},
     store::PluginRecord,
@@ -921,4 +924,200 @@ async fn auto_text_tool_normalization_respects_names() {
         }
     }
     assert_eq!(gateway.hits().len(), 4);
+}
+
+const SIGNED: &str = "unsupported_feature: thoughtSignature";
+const THINKING: &str = "unsupported_feature: thinking";
+
+fn candidate(part: Value) -> Value {
+    json!({"candidates":[{"content":{"role":"model","parts":[part]}}]})
+}
+
+#[test]
+fn signed_parts_are_rejected_before_projection() {
+    for part in [
+        json!({"text":"answer"}),
+        json!({"inlineData":{"data":"YQ==","mimeType":"image/png"}}),
+        json!({"file_data":{"file_uri":"https://example.test/doc"}}),
+        json!({"functionCall":{"id":"a","name":"weather","args":{}}}),
+        json!({"functionResponse":{"id":"a","name":"weather","response":{"result":true}}}),
+    ] {
+        for key in ["thoughtSignature", "thought_signature"] {
+            for sentinel in [json!(""), json!(false), json!({}), json!(0)] {
+                let mut signed = part.clone();
+                signed[key] = sentinel;
+                let request = json!({"contents":[{"role":"model","parts":[signed]}]});
+                assert_eq!(native(request).unwrap_err(), SIGNED);
+                let response = candidate(signed);
+                assert_eq!(decode_response(Protocol::Gemini, response.clone()).unwrap_err(), SIGNED);
+                let frame = format!("data: {response}\n\n");
+                assert_eq!(decode_sse(Protocol::Gemini, &frame).unwrap_err(), SIGNED);
+            }
+        }
+    }
+    for (part, reason) in [
+        (json!({"text":"note","thought":true}), THINKING),
+        (json!({"text":"note","thought":true,"thoughtSignature":false}), THINKING),
+        (json!({"text":"note","thought":false,"thought_signature":[]}), SIGNED),
+        (json!({"text":"note","thoughtSignature":null,"thought_signature":false}), SIGNED),
+    ] {
+        let mut input = prompt();
+        input["systemInstruction"] = json!({"parts":[{"text":"first"},part]});
+        assert_eq!(native(input).unwrap_err(), reason);
+        assert_eq!(native(json!({"contents":[{"parts":[part]}]})).unwrap_err(), reason);
+        let response = candidate(part);
+        assert_eq!(decode_response(Protocol::Gemini, response.clone()).unwrap_err(), reason);
+        assert_eq!(decode_sse(Protocol::Gemini, &format!("data: {response}\n\n")).unwrap_err(), reason);
+    }
+}
+
+#[test]
+fn unsigned_parts_keep_existing_behavior() {
+    let mut input = prompt();
+    input["contents"][0]["parts"][0]["thought"] = json!(false);
+    input["contents"][0]["parts"][0]["thoughtSignature"] = Value::Null;
+    input["systemInstruction"] = json!({"parts":[{"text":"note","thought_signature":null}]});
+    let request = native(input).unwrap();
+    assert_eq!(request.system.as_deref(), Some("note"));
+    assert_eq!(gemini(&request)["contents"], prompt()["contents"]);
+    let reply = decode_response(Protocol::Gemini, answer("ok")).unwrap();
+    assert_eq!(reply.text, "ok");
+    assert_eq!(reply.finish_reason, FinishReason::Stop);
+
+    let mut decoder = SseDecoder::new(Protocol::Gemini);
+    let mut encoder = SseEncoder::new(Protocol::Gemini);
+    for (index, id) in ["a", "b"].into_iter().enumerate() {
+        let reply = candidate(json!({
+            "functionCall":{"id":id,"name":"weather","args":{"index":index}},
+            "thought":false,"thought_signature":null
+        }));
+        let events = decoder.decode(&format!("data: {reply}\n\n")).unwrap();
+        assert!(events.contains(&StreamEvent::ToolCallStart {
+            index, id: id.into(), name: "weather".into()
+        }));
+        let (end, rest) = events.split_last().unwrap();
+        assert_eq!(end, &StreamEvent::ToolCallEnd { index });
+        assert!(encoder.encode(rest).is_empty());
+        let frame = encoder.encode(std::slice::from_ref(end));
+        let wire: Value = serde_json::from_str(frame.trim().strip_prefix("data: ").unwrap()).unwrap();
+        let call = &wire["candidates"][0]["content"]["parts"][0]["functionCall"];
+        assert_eq!(call["id"], id);
+        assert_eq!(call["args"]["index"], index);
+    }
+    let finish = json!({"candidates":[{"finishReason":"STOP"}]});
+    let events = decoder.decode(&format!("data: {finish}\n\n")).unwrap();
+    assert_eq!(events, [StreamEvent::Stop(FinishReason::ToolUse)]);
+}
+
+#[tokio::test]
+async fn signed_input_fails_before_routing() {
+    let signed = json!({"text":"note","thoughtSignature":false});
+    let mut input = prompt();
+    input["systemInstruction"] = json!({"parts":[signed]});
+    assert_inbound_error(input, SIGNED).await;
+    assert_inbound_error(json!({"contents":[{"parts":[signed]}]}), SIGNED).await;
+    let thinking = json!({"contents":[{"parts":[{"text":"note","thought":true,"thought_signature":false}]}]});
+    assert_inbound_error(thinking, THINKING).await;
+}
+
+#[tokio::test]
+async fn signed_upstream_json_and_stream_fail_at_the_correct_stage() {
+    let rejected = candidate(json!({"text":"withheld","thoughtSignature":false}));
+    for path in [GENERATE, STREAM] {
+        let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
+        if path == STREAM {
+            gateway.reply(([("content-type", "text/event-stream")], format!("data: {rejected}\n\n")));
+        } else {
+            gateway.reply(Json(rejected.clone()));
+        }
+        let response = gateway.post(path).json(&prompt()).send().await.unwrap();
+        assert_eq!(response.status(), 503);
+        assert_eq!(gateway.hits().len(), 1);
+        gateway.assert_settled("failed", 0, 0).await;
+        let records = gateway.state.store.requests().await.unwrap();
+        assert!(records[0].errors.iter().any(|message| message.contains(SIGNED)));
+    }
+
+    let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
+    let first = candidate(json!({"text":"visible"}));
+    let last = answer("unreachable");
+    gateway.reply((
+        [("content-type", "text/event-stream")],
+        format!("data: {first}\n\ndata: {rejected}\n\ndata: {last}\n\n"),
+    ));
+    let response = gateway.post(STREAM).json(&prompt()).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("visible"));
+    assert!(body.contains("server_error") && body.contains(SIGNED));
+    assert!(!body.contains("withheld") && !body.contains("unreachable"));
+    assert!(!body.contains("finishReason"));
+    gateway.assert_settled("failed", 0, 0).await;
+}
+
+#[test]
+fn gemini_usage_counts_tool_prompts_once_and_splits_thoughts() {
+    for (tool_prompt, thoughts, input) in [(None, 0, 16), (Some(7), 0, 23), (Some(7), 5, 23)] {
+        let mut usage = json!({
+            "promptTokenCount":16, "cachedContentTokenCount":4,
+            "candidatesTokenCount":2, "thoughtsTokenCount":thoughts
+        });
+        if let Some(count) = tool_prompt {
+            usage["toolUsePromptTokenCount"] = json!(count);
+        }
+        let native = json!({"usageMetadata":usage});
+        let reply = decode_response(Protocol::Gemini, native.clone()).unwrap();
+        assert!(reply.content.is_empty());
+        assert_eq!(reply.input_tokens, input);
+        assert_eq!(reply.cached_tokens, 4);
+        assert_eq!(reply.output_tokens, 2 + thoughts);
+        assert_eq!(reply.reasoning_tokens, thoughts);
+        let wire = encode_response(Protocol::Gemini, &reply);
+        let usage = &wire["usageMetadata"];
+        assert_eq!(usage["promptTokenCount"], input);
+        assert_eq!(usage["candidatesTokenCount"], 2);
+        assert_eq!(usage["thoughtsTokenCount"], thoughts);
+        assert_eq!(usage["totalTokenCount"], input + 2 + thoughts);
+        assert!(usage.get("toolUsePromptTokenCount").is_none());
+        assert_eq!(decode_response(Protocol::Gemini, wire).unwrap(), reply);
+        let events = decode_sse(Protocol::Gemini, &format!("data: {native}\n\n")).unwrap();
+        assert!(events.contains(&StreamEvent::Usage {
+            input_tokens: input,
+            output_tokens: 2 + thoughts,
+            cached_tokens: 4,
+            cache_write_tokens: 0,
+            reasoning_tokens: thoughts,
+        }));
+        let frame = SseEncoder::new(Protocol::Gemini).encode(&events);
+        let wire: Value = serde_json::from_str(frame.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(wire["usageMetadata"]["totalTokenCount"], input + 2 + thoughts);
+    }
+    for count in [json!(-1), json!("7"), json!(i64::MAX), json!(u64::MAX)] {
+        let reply = json!({"usageMetadata":{"promptTokenCount":16,"toolUsePromptTokenCount":count}});
+        assert!(decode_response(Protocol::Gemini, reply.clone()).is_err());
+        assert!(decode_sse(Protocol::Gemini, &format!("data: {reply}\n\n")).is_err());
+    }
+}
+
+#[test]
+fn gemini_file_mime_fallback_preserves_explicit_types_and_data() {
+    let request = decode_request(
+        Protocol::Anthropic,
+        json!({"model":"route","max_tokens":64,"messages":[{"role":"user","content":[
+            {"type":"document","source":{"type":"url","url":"https://example.test/file"}},
+            {"type":"document","source":{"type":"base64","data":"YQ==","media_type":" "}},
+            {"type":"document","source":{"type":"base64","data":"Yg==","media_type":""}},
+            {"type":"document","source":{"type":"url","url":"https://example.test/doc","media_type":"application/pdf"}}
+        ]}]}),
+        None,
+    ).unwrap();
+    let wire = gemini(&request);
+    let parts = &wire["contents"][0]["parts"];
+    assert_eq!(parts[0]["fileData"]["fileUri"], "https://example.test/file");
+    assert_eq!(parts[0]["fileData"]["mimeType"], "application/octet-stream");
+    for (index, data) in [(1, "YQ=="), (2, "Yg==")] {
+        assert_eq!(parts[index]["inlineData"]["data"], data);
+        assert_eq!(parts[index]["inlineData"]["mimeType"], "application/octet-stream");
+    }
+    assert_eq!(parts[3]["fileData"]["mimeType"], "application/pdf");
 }

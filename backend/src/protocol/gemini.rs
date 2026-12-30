@@ -76,7 +76,11 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .map(|part| text(part.get("text")))
+                .map(|part| {
+                    let part = object(part)?;
+                    check_part_metadata(part)?;
+                    text(part.get("text"))
+                })
                 .collect::<Result<Vec<_>, _>>()?
                 .join("\n"))
         })
@@ -209,11 +213,23 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
         gemini_generation_extra: generation,
     })
 }
-pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
-    let part = object(value)?;
+
+fn check_part_metadata(part: &Map<String, Value>) -> Result<(), String> {
     if part.get("thought").and_then(Value::as_bool) == Some(true) {
         return Err("unsupported_feature: thinking".into());
     }
+    if ["thoughtSignature", "thought_signature"]
+        .iter()
+        .any(|key| part.get(*key).is_some_and(|value| !value.is_null()))
+    {
+        return Err("unsupported_feature: thoughtSignature".into());
+    }
+    Ok(())
+}
+
+pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
+    let part = object(value)?;
+    check_part_metadata(part)?;
     if let Some(text) = part.get("text") {
         return Ok(ContentBlock::Text(
             text.as_str().ok_or("text must be a string")?.into(),
