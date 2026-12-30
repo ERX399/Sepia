@@ -79,8 +79,16 @@ for (const [file, component, path, warning, name] of cases) {
       assert.ok(modal())
       await act(async () => writes[index].reject(index ? new TypeError() : new ApiError('', 409)))
       assert.ok(all('p', modal().children).some(p => p.role === 'alert'))
-      assert.equal(reads, before)
+      // A refused delete changes nothing. The AI pool re-reads after a lost
+      // reply, in case the delete committed; the other sections do not.
+      assert.equal(reads, before + (index && path === 'ai/pool/12' ? 1 : 0))
       assert.equal(notices.length, 0)
+    }
+    if (path === 'ai/pool/12') {
+      // The re-read replaced the row, so the dialog held for the old one is retired;
+      // deleting again starts from the row the list shows now.
+      await act(() => { modal().onClose() })
+      await act(() => { button().onClick() })
     }
     await act(() => { submit(all('form', modal().children)[0]) })
     await act(async () => writes[2].resolve())

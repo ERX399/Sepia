@@ -100,10 +100,13 @@ for (const section of ['passkeys', 'services']) {
 // overlapping readback in one mount comes from a toggle followed by a delete.
 test('services retires overlapping readbacks in the same mount', async t => {
   const ui = await mount(t, 'services')
-  await ui.answer(0, 'first')
-  await act(async () => ui.one('Toggle').onChange())
+  const row = (id, name) => ({ id, name, provider_id: 1, endpoint: '', enabled: true, model: 'm', models: ['m'], timeout_seconds: 10, concurrency: 1 })
+  await act(async () => ui.reads[0].resolve({ services: [row(1, 'first'), row(2, 'second')] }))
+  const drop = () => act(async () => ui.one('button', node => node.label === 'deleteNamed-second').onClick())
+  await act(async () => ui.all('Toggle')[0].onChange())
   await act(async () => ui.writes[0].resolve())
-  await ui.remove()
+  await drop()
+  await act(async () => { void ui.one('form', node => !node.className).onSubmit({ preventDefault() {} }) })
   await act(async () => ui.writes[1].resolve())
   await ui.answer(2, 'latest')
   await act(async () => ui.reads[1].reject(new Error('stale')))

@@ -21,6 +21,7 @@ async function install(t, reads, { accepted = job, reload = async () => {} } = {
     workspace,
     api: async (path, options) => {
       if (options.method === 'POST') {
+        if (path.endsWith('/install/preview')) return preview
         calls.uploads++
         if (accepted instanceof Error) throw accepted
         return accepted
@@ -35,10 +36,14 @@ async function install(t, reads, { accepted = job, reload = async () => {} } = {
   await act(() => view.first('input').onChange({ target: { files: [new File([], 'example.zip')] } }))
   const submit = () => view.first('form').onSubmit({ preventDefault() {} })
   await act(submit)
+  await act(submit)
   return { ...view, calls, workspace, submit, alert: () => view.all('p').find(p => p.role === 'alert')?.children }
 }
 
 const background = [undefined, ['plugins'], { background: true }]
+// The console previews a package before installing it, so the form is
+// submitted twice and only the preview endpoint answers the first one.
+const preview = { id: 'example/a', name: 'Example', version: '1.0.0', enabled: false, permissions: [], http_origins: [], sha256: 'abc' }
 
 test('retry only the per-plugin GET while the same installation stays locked', async t => {
   const { first, calls, submit } = await install(t, [offline, { ...job, phase: 'storing' }, unavailable, done])

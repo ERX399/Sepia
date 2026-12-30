@@ -259,7 +259,8 @@ test('logout, same-name re-entry and unmount retire reads and delayed write call
   const write = Promise.withResolvers()
   const result = {}
   g.replies.settings = () => slow.promise
-  const oldSource = g.source()
+  // Retiring the stream clears its handlers; keep the old ones to fire them late.
+  const staleOpen = g.source().onopen
   const done = g.current().run(() => write.promise, ['settings'])
   g.hint('settings')
   await g.tick(400)
@@ -268,7 +269,7 @@ test('logout, same-name re-entry and unmount retire reads and delayed write call
   g.replies.settings = { workspace_name: 'New session' }
   await React.act(async () => g.current().checkGateway())
   g.calls.length = 0
-  oldSource.onopen()
+  staleOpen()
   write.resolve(result)
   slow.resolve(Response.json({ workspace_name: 'Old session' }))
   await g.tick(500)

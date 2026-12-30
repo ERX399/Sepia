@@ -21,6 +21,15 @@ async function setup(t) {
   let initial = true
   const view = await mount(t, {
     workspace: { providers: [], notify: message => notices.push(message) },
+    // A deletion confirms first; the dialog is stubbed to accept at once.
+    modules: {
+      './DeleteConfirmation': {
+        useDeleteConfirmation: () => ({
+          busy: false, dialog: null,
+          request: (_name, _warning, remove) => { void remove().catch(() => {}) },
+        }),
+      },
+    },
     api: (path, options) => {
       if (initial) return Promise.resolve(list(false, true))
       const pending = Promise.withResolvers()
