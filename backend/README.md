@@ -23,7 +23,7 @@ Useful environment variables:
 - `SEPIA_BOOTSTRAP_TOKEN`: explicit token for automation
 - `SEPIA_MASTER_KEY`: Base64-encoded 32-byte master key; takes precedence over the OS keyring and the data-directory key file and cannot be rotated; optional (without a persistent keyring the key is auto-generated and persisted to `<data dir>/master-key`)
 - `SEPIA_FRONTEND_DIR`: optional absolute console build directory; containers use `/opt/sepia/frontend/dist`
-- `SEPIA_HTTP_LOOPBACK_COOKIE=true`: only for local HTTP access to a container published on loopback at `0.0.0.0:5000`; remove for remote/LAN deployment
+- `SEPIA_HTTP_LOOPBACK_COOKIE=true`: allows HTTP cookies without `Secure` for any `0.0.0.0` listen port on trusted local/LAN container mappings; remove for remote deployment
 - `SEPIA_TRUSTED_PROXY=true`: required for non-loopback listening; TLS is terminated by a trusted proxy
 - `SEPIA_DEV_INSECURE_KEYSTORE=1`: debug builds only; uses a file test key and must not protect production secrets
 - `SEPIA_METADATA_SOURCE`: primary metadata source; defaults to `https://models.dev/api.json`, with OpenAI-style model-list overrides also accepted
