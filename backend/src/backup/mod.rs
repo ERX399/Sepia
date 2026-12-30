@@ -2389,7 +2389,8 @@ async fn record_remote_result(
         .join(format!("{}.sepia", record.id));
     for (index, stored) in destinations.iter().enumerate() {
         let sent = jobs.begin(&record.id, &stored.id);
-        record.remotes[index] = remote::replicate(stored, keys, &record.id, &archive, &sent).await;
+        record.remotes[index] =
+            remote::replicate(stored, keys, &record.id, &archive, record.bytes, &sent).await;
         if let Err(message) = save_upload_state(directory, record) {
             eprintln!(
                 "backup {}: the outcome of the copy to {} could not be saved: {message}",
