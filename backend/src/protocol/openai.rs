@@ -141,6 +141,32 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
         _ => Ok(ContentBlock::Text(String::new())),
     }
 }
+// Streaming must reject unsupported parts before the request parser can
+// degrade an unknown kind to empty text.
+fn delta_content(value: &Value) -> Result<String, String> {
+    match value {
+        Value::Null => Ok(String::new()),
+        Value::String(text) => Ok(text.clone()),
+        Value::Array(parts) => {
+            let mut joined = String::new();
+            for part in parts {
+                if !matches!(
+                    part.get("type").and_then(Value::as_str),
+                    Some("text" | "input_text" | "output_text")
+                ) {
+                    return Err("unsupported Chat delta.content part: expected text".into());
+                }
+                let ContentBlock::Text(text) = content_block(part)? else {
+                    return Err("invalid Chat delta.content text part".into());
+                };
+                joined.push_str(&text);
+            }
+            Ok(joined)
+        }
+        _ => Err("Chat delta.content must be a string or an array of text parts".into()),
+    }
+}
+
 fn tool_arguments(value: &Value) -> Result<String, String> {
     match value {
         Value::String(raw) => Ok(raw.clone()),
@@ -968,12 +994,9 @@ pub(super) fn decode_sse(
                     reasoning.into(),
                 )));
             }
-            if let Some(text) = delta
-                .get("content")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-            {
-                output.push(StreamEvent::Delta(text.into()));
+            let text = delta_content(delta.get("content").unwrap_or(&Value::Null))?;
+            if !text.is_empty() {
+                output.push(StreamEvent::Delta(text));
             }
             for call in delta
                 .get("tool_calls")
