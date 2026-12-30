@@ -4055,6 +4055,7 @@ dependencies = [
  "rmcp",
  "russh",
  "russh-sftp",
+ "rustix 1.1.6",
  "semver",
  "serde",
  "serde_cbor_2",
@@ -4077,6 +4078,7 @@ dependencies = [
  "wasmtime",
  "wat",
  "webauthn-rs-core",
+ "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]

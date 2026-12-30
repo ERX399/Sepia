@@ -1248,7 +1248,7 @@ fn counted_body(
     reqwest::Body::wrap_stream(stream)
 }
 
-/// Copies into an exclusively created temporary file, closing it before publication.
+/// Copies into an exclusively created temporary file, syncing it before publication.
 async fn copy_counting(
     source: &Path,
     mut output: tokio::fs::File,
@@ -1678,18 +1678,14 @@ impl Drop for TempGuard {
 // Local or mounted directory
 // ---------------------------------------------------------------------------
 
-async fn remove_local(path: PathBuf) -> Result<(), RemoteFailureCode> {
-    loop {
-        match tokio::fs::remove_file(&path).await {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            // A cancelled Tokio write can still hold a Windows file handle.
-            Err(e) if cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(_) => return Err(RemoteFailureCode::LocalUnavailable),
-        }
-    }
+mod local_temp;
+use local_temp::LocalTemp;
+
+async fn remove_local(temporary: Arc<LocalTemp>) -> Result<(), RemoteFailureCode> {
+    tokio::task::spawn_blocking(move || temporary.finish(None))
+        .await
+        .map_err(|_| RemoteFailureCode::LocalUnavailable)?
+        .map_err(|_| RemoteFailureCode::LocalUnavailable)
 }
 
 fn local_copy_failure() -> RemoteFailure {
@@ -1749,41 +1745,61 @@ impl LocalDest {
         deadline: Instant,
         write: impl FnOnce(tokio::fs::File) -> F,
     ) -> Result<(), RemoteFailure> {
-        let temporary = self.directory.join(&name);
-        let path = temporary.clone();
+        let directory = self.directory.clone();
         let destination_id = self.destination_id.clone();
         // Install ownership in the blocking operation itself. If the caller
         // leaves during create, dropping its late result still schedules removal.
         let mut opening = tokio::task::spawn_blocking(move || {
-            let file = private_create(&path).map_err(|_| local_copy_failure())?;
-            let guard = TempGuard::new(&destination_id, &name, remove_local(path));
-            Ok::<_, RemoteFailure>((file, guard))
+            let temporary =
+                Arc::new(LocalTemp::create(&directory, &name).map_err(|_| local_copy_failure())?);
+            let guard = TempGuard::new(&destination_id, &name, remove_local(temporary.clone()));
+            let file = temporary
+                .file
+                .try_clone()
+                .map_err(|_| local_copy_failure())?;
+            Ok::<_, RemoteFailure>((file, temporary, guard))
         });
-        let (output, guard) = match timeout_at(deadline, &mut opening).await {
+        let (output, temporary, mut guard) = match timeout_at(deadline, &mut opening).await {
             Ok(result) => result.map_err(|_| local_copy_failure())??,
             Err(_) => {
                 // Abort if still queued. An already running filesystem call
                 // cannot be interrupted, so give it the cleanup budget to settle.
                 opening.abort();
                 let _ = timeout(CLEANUP_TIMEOUT, async {
-                    if let Ok(Ok((file, guard))) = opening.await {
+                    if let Ok(Ok((file, _, guard))) = opening.await {
                         drop(file);
-                        let _ = guard.complete(Err(transfer_timeout())).await;
+                        guard.cleanup().await;
                     }
                 })
                 .await;
                 return Err(transfer_timeout());
             }
         };
-        let outcome = transfer_until(deadline, async {
+        let written = transfer_until(deadline, async {
             write(tokio::fs::File::from_std(output))
-                .await
-                .map_err(|_| local_copy_failure())?;
-            tokio::fs::rename(&temporary, self.copy_path(id))
                 .await
                 .map_err(|_| local_copy_failure())
         })
         .await;
+        if written.is_err() {
+            return guard.complete(written).await;
+        }
+        // A blocking rename can outlive the caller. Move the guard into that
+        // operation so cancellation cannot run cleanup against it concurrently.
+        let target = format!("{id}.sepia");
+        let publishing = tokio::task::spawn_blocking(move || {
+            let outcome = temporary
+                .finish(Some(&target))
+                .map_err(|_| local_copy_failure());
+            if outcome.is_ok() {
+                guard.cleanup = None;
+            }
+            (guard, outcome)
+        });
+        let (guard, outcome) = timeout_at(deadline, publishing)
+            .await
+            .map_err(|_| transfer_timeout())?
+            .map_err(|_| local_copy_failure())?;
         guard.complete(outcome).await
     }
 
@@ -2244,9 +2260,17 @@ mod temporary_tests {
 
     const WATCHDOG: Duration = Duration::from_secs(10);
 
-    // The protocol tests run on separate current-thread runtimes.
+    // These tests run on separate current-thread runtimes.
     thread_local! {
         pub(super) static UNCONFIRMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn local_archive(path: &Path) -> PathBuf {
+        if cfg!(unix) {
+            path.join("archive")
+        } else {
+            path.to_owned()
+        }
     }
 
     #[tokio::test]
@@ -2270,7 +2294,7 @@ mod temporary_tests {
                 Instant::now() + Duration::from_millis(500),
                 |output| {
                     entered = true;
-                    assert!(path.is_file());
+                    assert!(local_archive(&path).is_file());
                     async move {
                         let _output = output;
                         pending().await
@@ -2318,7 +2342,7 @@ mod temporary_tests {
                 result = ready => result.unwrap(),
                 _ = &mut upload => panic!("copy did not reach the write barrier"),
             }
-            assert!(path.is_file());
+            assert!(local_archive(&path).is_file());
         }
         timeout_at(deadline, async {
             while path.exists() {
@@ -2344,6 +2368,168 @@ mod temporary_tests {
         );
         assert_eq!(fs::read(dest.copy_path("item")).unwrap(), b"data");
         assert_eq!(sent.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_replacement_survives_timeout_cancellation_and_publication() {
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum End {
+            Timeout,
+            Cancel,
+            Publish,
+        }
+        for end in [End::Timeout, End::Cancel, End::Publish] {
+            let directory = tempfile::tempdir().unwrap();
+            let dest = LocalDest {
+                destination_id: "local".into(),
+                directory: directory.path().into(),
+            };
+            let previous = dest.copy_path("item");
+            fs::write(&previous, b"previous").unwrap();
+            let name = temporary_name("item");
+            let stage = directory.path().join(&name);
+            let path = local_archive(&stage);
+            let saved = directory.path().join("saved");
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let limit = if end == End::Timeout {
+                Duration::from_millis(500)
+            } else {
+                WATCHDOG
+            };
+            let before = UNCONFIRMED.get();
+            let mut upload = Box::pin(dest.publish_until(
+                "item",
+                name,
+                Instant::now() + limit,
+                |output| async {
+                    let owned = output.metadata().await.unwrap();
+                    let identity = (owned.dev(), owned.ino());
+                    assert_eq!(fs::metadata(&stage).unwrap().mode() & 0o777, 0o700);
+                    fs::rename(&path, &saved).unwrap();
+                    fs::write(&path, b"replacement").unwrap();
+                    let replaced = fs::symlink_metadata(&path).unwrap();
+                    assert_ne!(identity, (replaced.dev(), replaced.ino()));
+                    let moved = fs::metadata(&saved).unwrap();
+                    assert_eq!(identity, (moved.dev(), moved.ino()));
+                    if end != End::Publish {
+                        started.send(()).unwrap();
+                        pending::<()>().await;
+                    }
+                    drop(output);
+                    Ok(())
+                },
+            ));
+            if end == End::Cancel {
+                tokio::select! {
+                    result = ready => result.unwrap(),
+                    _ = &mut upload => panic!("copy did not reach the replacement barrier"),
+                }
+                drop(upload);
+            } else {
+                let failure = upload.await.unwrap_err();
+                let expected = if end == End::Timeout {
+                    RemoteFailureCode::Timeout
+                } else {
+                    RemoteFailureCode::LocalUnavailable
+                };
+                assert!(failure.code == expected);
+            }
+            timeout(WATCHDOG, async {
+                while UNCONFIRMED.get() == before {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"replacement");
+            assert!(saved.is_file());
+            assert_eq!(fs::read(&previous).unwrap(), b"previous");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_replaced_staging_directory_is_never_followed() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = LocalDest {
+            destination_id: "local".into(),
+            directory: directory.path().into(),
+        };
+        let name = temporary_name("item");
+        let stage = directory.path().join(&name);
+        let moved = directory.path().join("moved");
+        let outcome = dest
+            .publish_until("item", name, Instant::now() + WATCHDOG, |_output| {
+                fs::rename(&stage, &moved).unwrap();
+                fs::create_dir(&stage).unwrap();
+                fs::write(local_archive(&stage), b"replacement").unwrap();
+                async { Ok(()) }
+            })
+            .await;
+        assert!(outcome.unwrap_err().code == RemoteFailureCode::LocalUnavailable);
+        assert_eq!(fs::read(local_archive(&stage)).unwrap(), b"replacement");
+        assert!(local_archive(&moved).is_file());
+        assert!(!dest.copy_path("item").exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_cleanup_retains_exclusive_handle_after_writer_drops() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = LocalDest {
+            destination_id: "local".into(),
+            directory: directory.path().into(),
+        };
+        let name = temporary_name("item");
+        let path = directory.path().join(&name);
+        let previous = dest.copy_path("item");
+        fs::write(&previous, b"previous").unwrap();
+        let mut entered = false;
+        let result = dest
+            .publish_until("item", name, Instant::now() + WATCHDOG, |output| {
+                drop(output);
+                entered = true;
+                assert!(fs::rename(&path, directory.path().join("moved")).is_err());
+                assert!(fs::remove_file(&path).is_err());
+                async { Err(io::ErrorKind::Interrupted.into()) }
+            })
+            .await;
+        assert!(entered && result.is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(previous).unwrap(), b"previous");
+    }
+
+    #[tokio::test]
+    async fn concurrent_local_uploads_publish_their_own_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = LocalDest {
+            destination_id: "local".into(),
+            directory: directory.path().into(),
+        };
+        let barrier = tokio::sync::Barrier::new(2);
+        let publish = |id: &'static str| {
+            let barrier = &barrier;
+            dest.publish_until(
+                id,
+                temporary_name(id),
+                Instant::now() + WATCHDOG,
+                move |mut output| async move {
+                    output.write_all(id.as_bytes()).await?;
+                    output.flush().await?;
+                    barrier.wait().await;
+                    Ok(())
+                },
+            )
+        };
+        let (first, second) = tokio::join!(publish("first"), publish("second"));
+        assert!(first.is_ok() && second.is_ok());
+        for id in ["first", "second"] {
+            assert_eq!(fs::read(dest.copy_path(id)).unwrap(), id.as_bytes());
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
     }
 
     type Store = Arc<tokio::sync::Mutex<SftpStore>>;
