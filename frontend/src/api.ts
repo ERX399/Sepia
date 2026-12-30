@@ -28,7 +28,7 @@ export type ApiAttempt = { id: number; request_id: string; provider_id: number |
 export type ApiClientKey = { id: number; name: string; token_hint?: string | null; copyable?: boolean; models: string[]; token_limit: number; max_amount_micros: number; rpm: number; tpm: number; expires_at: string | null; enabled: boolean; mcp_enabled?: boolean; mcp_write?: boolean; model_groups?: number[]; ip_whitelist?: string[]; model_quotas?: Record<string, { rpm: number; tpm: number }>; allowed_groups?: string[]; excluded_providers?: number[] }
 export type ApiGroup = { id: string; name: string; description: string }
 export type ApiModelGroup = { id: number; name: string; description: string; members: string[]; created_at: string; updated_at: string }
-export type ApiPlugin = { id: string; name: string; version: string; enabled: boolean; status: string; description: string; events: string[]; permissions: string[]; priority: number; has_ui: boolean; ui_title: string; config_schema: Record<string, unknown>; config: Record<string, unknown>; sha256: string; installed_at: string; updated_at: string }
+export type ApiPlugin = { id: string; name: string; version: string; enabled: boolean; status: string; description: string; events: string[]; permissions: string[]; http_origins?: string[]; http_origins_invalid?: boolean; priority: number; has_ui: boolean; ui_title: string; config_schema: Record<string, unknown>; config: Record<string, unknown>; sha256: string; installed_at: string; updated_at: string }
 /** The console theme the gateway shares with every browser, answered by the public status endpoint. */
 export type ApiSharedTheme = {
   skin: ThemeSkin
@@ -294,8 +294,32 @@ export function mapRequest(request: ApiRequest): RequestRecord {
 export function mapAttempt(attempt: ApiAttempt): AttemptRecord {
   return { id: attempt.id, requestId: attempt.request_id, providerId: attempt.provider_id, providerKeyId: attempt.provider_key_id, model: attempt.model, status: attempt.status, error: attempt.error, inputTokens: attempt.input_tokens, outputTokens: attempt.output_tokens, latencyMs: attempt.latency_ms, createdAt: attempt.created_at }
 }
+export type ApiPluginPreview = Pick<ApiPlugin, 'id' | 'name' | 'version' | 'sha256' | 'permissions' | 'http_origins' | 'http_origins_invalid'>
+
+export function mapPluginPreview(plugin: ApiPluginPreview) {
+  const { id, name, version, sha256, permissions } = plugin
+  const declared = plugin.http_origins
+  const origins = new Set<string>()
+  let invalid = plugin.http_origins_invalid === true
+  if (Array.isArray(declared)) {
+    for (const raw of declared) {
+      try {
+        const url = new URL(raw)
+        // The gateway compares the exact origin after trimming trailing slashes.
+        if ((url.protocol === 'http:' || url.protocol === 'https:') &&
+            raw.startsWith(url.origin) && /^\/*$/.test(raw.slice(url.origin.length))) {
+          origins.add(url.origin)
+          continue
+        }
+      } catch { /* Malformed declarations must not be displayed verbatim. */ }
+      invalid = true
+    }
+  }
+  return { id, name, version, sha256, permissions, httpOrigins: Array.isArray(declared) ? [...origins] : undefined, httpOriginsInvalid: invalid }
+}
+
 export function mapPlugin(plugin: ApiPlugin): Plugin {
-  return { id: plugin.id, name: plugin.name, description: plugin.description, version: plugin.version, enabled: plugin.enabled, status: plugin.status, events: plugin.events, permissions: plugin.permissions, priority: plugin.priority, hasUi: plugin.has_ui, uiTitle: plugin.ui_title, configSchema: plugin.config_schema || {}, config: plugin.config || {}, sha256: plugin.sha256, installedAt: plugin.installed_at, updatedAt: plugin.updated_at }
+  return { ...mapPluginPreview(plugin), description: plugin.description, enabled: plugin.enabled, status: plugin.status, events: plugin.events, priority: plugin.priority, hasUi: plugin.has_ui, uiTitle: plugin.ui_title, configSchema: plugin.config_schema || {}, config: plugin.config || {}, installedAt: plugin.installed_at, updatedAt: plugin.updated_at }
 }
 export type ProviderKeyDraft = { value: string; models: string[] | null; endpointId?: number; storedId?: number | null }
 type RewriteSource = { headers?: HeaderRule[]; paramReplace?: ParamReplaceRule[]; promptReplace?: PromptReplaceRule[]; paramDefaults?: ParamDefaultRule[] }

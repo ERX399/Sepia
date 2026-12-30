@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Bot, LoaderCircle, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { useDeleteConfirmation } from './DeleteConfirmation'
 import { api } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, Modal, Toggle } from './UI'
@@ -93,10 +94,12 @@ export function AiPoolSection() {
       await load()
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
-  const remove = async (service: AiPoolService) => {
-    try { await api(`/api/v1/ai/pool/${service.id}`, { method: 'DELETE' }); await load(); notify(t('aiServiceRemoved')) }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
+  const deletion = useDeleteConfirmation()
+  const remove = (id: number, name: string) => deletion.request(name, 'aiServiceDeleteWarning', async () => {
+    await api(`/api/v1/ai/pool/${id}`, { method: 'DELETE' })
+    await load()
+    notify(t('aiServiceRemoved'))
+  })
   return <section className="settings-card glass-panel">
     <div className="settings-card-title"><div><h3>{t('aiPoolServices')}</h3><p>{t('aiPoolServicesDescription')}</p></div><button type="button" className="button secondary" onClick={() => { setEditing(null); setFormOpen(true) }}><Plus size={14} />{t('aiServiceAdd')}</button></div>
     {services.map((service) => <div className="api-key-row" key={service.id}>
@@ -104,9 +107,10 @@ export function AiPoolSection() {
       <div><strong>{service.name}</strong><span>{service.model} · {service.providerId !== null ? t('aiServiceFromProvider', { name: providers.find((provider) => provider.id === service.providerId)?.name || String(service.providerId) }) : service.endpoint} · {t('aiServiceLimits', { timeout: service.timeoutSeconds, concurrency: service.concurrency })}</span></div>
       <Toggle checked={service.enabled} onChange={() => void toggle(service)} label={t('toggleNamed', { name: service.name })} />
       <button type="button" className="icon-button" onClick={() => { setEditing(service); setFormOpen(true) }} aria-label={t('editNamed', { name: service.name })}><Pencil size={15} /></button>
-      <button type="button" className="icon-button danger-icon" onClick={() => void remove(service)} aria-label={t('deleteNamed', { name: service.name })}><Trash2 size={15} /></button>
+      <button type="button" className="icon-button danger-icon" disabled={deletion.busy} onClick={() => remove(service.id, service.name)} aria-label={t('deleteNamed', { name: service.name })}><Trash2 size={15} /></button>
     </div>)}
     {services.length === 0 && <div className="empty-state">{t('aiPoolEmpty')}</div>}
+    {deletion.dialog}
     <Modal open={formOpen} onClose={() => setFormOpen(false)} title={t(editing ? 'aiServiceEdit' : 'aiServiceAdd')} description={t('aiServiceDialogSubtitle')}>
       <ServiceForm key={editing?.id || 'new'} service={editing} onClose={() => setFormOpen(false)} onSaved={load} />
     </Modal>

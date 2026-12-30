@@ -3922,11 +3922,34 @@ impl Store {
             .find(|record| record.id == id))
     }
     pub async fn insert_plugin(&self, record: &PluginRecord, replace: bool) -> Result<(), String> {
+        self.insert_plugin_checked(record, replace, None).await
+    }
+    pub(crate) async fn reviewed_plugin_is_enabled(
+        &self,
+        id: &str,
+        sha256: &str,
+    ) -> Result<bool, String> {
+        Ok(sqlx::query("SELECT 1 FROM plugins WHERE id = ? AND sha256 = ? AND enabled = 1 AND status <> 'uninstalling'")
+            .bind(id)
+            .bind(sha256)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some())
+    }
+    pub(crate) async fn insert_plugin_checked(
+        &self,
+        record: &PluginRecord,
+        replace: bool,
+        reviewed_sha256: Option<&str>,
+    ) -> Result<(), String> {
         let manifest = serde_json::to_string(&record.manifest).map_err(|e| e.to_string())?;
         let config = serde_json::to_string(&record.config).map_err(|e| e.to_string())?;
         let ui_bundle = serde_json::to_string(&record.ui_bundle).map_err(|e| e.to_string())?;
         if replace {
-            sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ?")
+            // A concurrent enable during validation must not activate an upgrade
+            // reviewed as disabled. The replacement inherits record.enabled.
+            let result = sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND (? OR (sha256 = ? AND enabled = ? AND status <> 'uninstalling'))")
                 .bind(&record.name)
                 .bind(&record.version)
                 .bind(&record.status)
@@ -3936,9 +3959,15 @@ impl Store {
                 .bind(&record.sha256)
                 .bind(&record.updated_at)
                 .bind(&record.id)
+                .bind(reviewed_sha256.is_none())
+                .bind(reviewed_sha256.unwrap_or_default())
+                .bind(record.enabled)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
+            if reviewed_sha256.is_some() && result.rows_affected() == 0 {
+                return Err("plugin changed during installation, review it again".into());
+            }
         } else {
             sqlx::query("INSERT INTO plugins (id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(&record.id)
@@ -3958,6 +3987,22 @@ impl Store {
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+    // An upgrade can replace the package between the review check and this write.
+    pub(crate) async fn enable_reviewed_plugin(
+        &self,
+        id: &str,
+        sha256: &str,
+    ) -> Result<bool, String> {
+        let result = sqlx::query("UPDATE plugins SET enabled = ?, status = 'enabled', updated_at = ? WHERE id = ? AND sha256 = ? AND status <> 'uninstalling'")
+            .bind(true)
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .bind(sha256)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected() > 0)
     }
     pub async fn set_plugin_enabled(
         &self,

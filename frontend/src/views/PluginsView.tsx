@@ -11,7 +11,7 @@ import {
 } from 'lucide-react'
 import { useWorkspace, useTranslation, type Plugin } from '../workspace'
 import type { TranslationKey } from '../i18n'
-import { ApiError, api } from '../api'
+import { ApiError, api, mapPluginPreview, type ApiPluginPreview } from '../api'
 import { pluginConfigRequest, type ConfigSchema } from '../plugin-config'
 import { nextInstallPoll, type InstallJob } from '../plugin-install'
 import { pluginRpcPath } from '../plugin-rpc'
@@ -196,13 +196,40 @@ function PluginUi({ plugin, onClose }: { plugin: Plugin; onClose: () => void }) 
   )
 }
 
+type Preview = ReturnType<typeof mapPluginPreview>
+type Review =
+  | { action: 'install'; file: File; preview?: Preview & { current?: Plugin } }
+  | { action: 'enable'; plugin: Plugin }
+
+function reviewQuery(plugin: Pick<Plugin, 'version' | 'sha256'>, current?: Plugin) {
+  const query = new URLSearchParams({ reviewed_version: plugin.version, reviewed_sha256: plugin.sha256 })
+  if (current) {
+    query.set('reviewed_installed_sha256', current.sha256)
+    query.set('reviewed_installed_enabled', String(current.enabled))
+  }
+  return query.toString()
+}
+
 export function PluginsView() {
   const { plugins, notify, refresh, run, session } = useWorkspace()
   const canManage = session?.role === 'admin' && session.can_edit
   const t = useTranslation()
   const [query, setQuery] = useState('')
   const [installOpen, setInstallOpen] = useState(false)
-  const [packageFile, setPackageFile] = useState<File | null>(null)
+  const [review, setReview] = useState<Review | null>(null)
+  const activeReview = useRef<Review | null>(null)
+  const changeReview = useCallback((next: Review | null) => {
+    activeReview.current = next
+    setReview(next)
+  }, [])
+  const selection = review?.action === 'install' ? review : null
+  const preview = selection?.preview
+  const current = preview?.current
+  const enableTarget = review?.action === 'enable' ? review.plugin : null
+  const enableChanged = enableTarget && !plugins.some(plugin => plugin.id === enableTarget.id &&
+    !plugin.enabled && plugin.version === enableTarget.version && plugin.sha256 === enableTarget.sha256)
+  const canEnable = !!enableTarget?.httpOrigins && !!enableTarget.sha256 && !enableChanged
+  const toggling = useRef(false)
   const [installing, setInstalling] = useState(false)
   // The running install's phase, shown as the button's label and status line.
   const [installPhase, setInstallPhase] = useState<TranslationKey | ''>('')
@@ -229,6 +256,22 @@ export function PluginsView() {
     }
   }, [configEditors])
 
+  useEffect(() => {
+    if (canManage) return
+    changeReview(null)
+    setInstallOpen(false)
+    setInstallFailure('')
+  }, [canManage, changeReview])
+
+  // A list refresh must not silently change what the open dialog authorizes.
+  useEffect(() => {
+    if (!selection || !preview || installing || activeReview.current !== selection) return
+    const latest = plugins.find(plugin => plugin.id === preview.id)
+    if (latest?.sha256 === current?.sha256 && latest?.enabled === current?.enabled) return
+    changeReview({ action: 'install', file: selection.file })
+    setInstallFailure(t('pluginReviewChanged'))
+  }, [selection, preview, current, installing, plugins, changeReview, t])
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
     return plugins.filter(
@@ -240,8 +283,14 @@ export function PluginsView() {
     )
   }, [plugins, query])
 
+  const closeInstall = () => {
+    changeReview(null)
+    setInstallFailure('')
+    setInstallOpen(false)
+  }
   const install = useCallback(async () => {
-    if (!packageFile) {
+    if (!canManage || !installOpen || activeReview.current !== selection) return
+    if (!selection) {
       notify(t('pluginChoosePackage'))
       return
     }
@@ -250,10 +299,32 @@ export function PluginsView() {
     setInstalling(true)
     setInstallPhase('')
     setInstallFailure('')
+    const requireNewPreview = async (message: string) => {
+      if (activeReview.current !== selection) return
+      changeReview({ action: 'install', file: selection.file })
+      setInstallFailure(message)
+      await refresh(undefined, ['plugins'], { background: true }).catch(cause =>
+        notify(cause instanceof Error ? cause.message : String(cause)))
+    }
     try {
       const form = new FormData()
-      form.append('package', packageFile)
-      let job = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { method: 'POST', body: form }))
+      form.append('package', selection.file)
+      if (!preview) {
+        // A distinct read-only endpoint prevents an older gateway from installing on preview.
+        const raw = await api<ApiPluginPreview>('/api/v1/plugins/install/preview', { method: 'POST', body: form })
+        if (!alive.current || activeReview.current !== selection) return
+        const next = mapPluginPreview(raw)
+        const installed = plugins.find(plugin => plugin.id === next.id)
+        if (![next.id, next.name, next.version, next.sha256].every(value => typeof value === 'string' && value) ||
+            (installed && (!installed.sha256 || typeof installed.enabled !== 'boolean')) ||
+            !next.httpOrigins || !Array.isArray(next.permissions) || !next.permissions.every(value => typeof value === 'string')) {
+          setInstallFailure(t('pluginPreviewFailed'))
+          return
+        }
+        changeReview({ ...selection, preview: { ...next, current: installed } })
+        return
+      }
+      let job = parseInstallJob(await api<unknown>(`/api/v1/plugins/install?${reviewQuery(preview, current)}`, { method: 'POST', body: form }))
       let emptyPolls = 0
       // The gateway validates, migrates, stores and reloads the plugin as a
       // job; follow it to its end.
@@ -282,15 +353,25 @@ export function PluginsView() {
         emptyPolls = poll.emptyPolls
       }
       if (job?.phase === 'failed') {
-        // A failed migration stored nothing: the installed version is unchanged.
-        setInstallFailure(`${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`)
+        // An accepted upgrade can still fail if the installed state changes during validation.
+        const message = `${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`
+        if (current) await requireNewPreview(message)
+        else setInstallFailure(message)
         return
       }
       await refresh(undefined, ['plugins'])
-      notify(t('pluginInstalled'))
+      notify(t(current ? 'pluginUpgraded' : 'pluginInstalled'))
       setInstallOpen(false)
-      setPackageFile(null)
+      changeReview(null)
     } catch (cause) {
+      if (!preview) {
+        if (activeReview.current === selection) setInstallFailure(t('pluginPreviewFailed'))
+        return
+      }
+      if (cause instanceof ApiError && cause.code === 'plugin_review_changed') {
+        await requireNewPreview(t('pluginReviewChanged'))
+        return
+      }
       // The gateway installs one version of a plugin at a time and refuses
       // a second package of it while the first is still running.
       notify(
@@ -304,26 +385,35 @@ export function PluginsView() {
       polling.current = false
       setInstalling(false)
     }
-  }, [packageFile, notify, refresh, t])
+  }, [canManage, installOpen, selection, preview, current, plugins, changeReview, notify, refresh, t])
 
   const toggle = useCallback(
     async (plugin: Plugin) => {
+      if (!canManage || toggling.current) return
+      if (!plugin.enabled && (activeReview.current !== review || plugin !== enableTarget || !canEnable)) return
+      toggling.current = true
       setBusyId(plugin.id)
       try {
+        const query = plugin.enabled ? '' : `?${reviewQuery(plugin)}`
         await run(() =>
-          api(`/api/v1/plugins/${plugin.id}/enabled`, {
+          api(`/api/v1/plugins/${plugin.id}/enabled${query}`, {
             method: 'POST',
             body: JSON.stringify({ enabled: !plugin.enabled }),
           }), ['plugins'],
         )
+        changeReview(null)
         notify(plugin.enabled ? t('pluginDisabled') : t('pluginEnabled'))
       } catch (cause) {
-        notify(cause instanceof Error ? cause.message : String(cause))
+        if (cause instanceof ApiError && cause.code === 'plugin_review_changed') {
+          changeReview(null)
+          notify(t('pluginReviewChanged'))
+        } else notify(cause instanceof Error ? cause.message : String(cause))
       } finally {
+        toggling.current = false
         setBusyId('')
       }
     },
-    [notify, run, t],
+    [canManage, review, enableTarget, canEnable, changeReview, notify, run, t],
   )
 
   const uninstall = useCallback(async () => {
@@ -340,6 +430,26 @@ export function PluginsView() {
     }
   }, [uninstallTarget, notify, run, t])
 
+  const closeEnable = () => { if (!toggling.current) changeReview(null) }
+  const origins = ({ permissions, httpOrigins, httpOriginsInvalid }: Plugin | Preview) => (
+    <div className="plugin-permissions">
+      <strong>{t('pluginHttpOrigins')}</strong>
+      {httpOrigins?.map(origin => <div key={origin} className="mono">{origin}</div>)}
+      {!httpOrigins && <div>{t('pluginOriginsUnknown')}</div>}
+      {httpOrigins?.length === 0 && !httpOriginsInvalid && <div>{t('pluginOriginsEmpty')}</div>}
+      {httpOriginsInvalid && <div className="plugin-danger">{t('pluginOriginsInvalid')}</div>}
+      {!permissions.includes('http') && <div>{t('pluginOriginsInactive')}</div>}
+    </div>
+  )
+  const reviewDetails = (plugin: Plugin | Preview) => (
+    <div className="plugin-package-hint">
+      <strong>{plugin.name} · {plugin.id} · v{plugin.version}</strong>
+      {plugin.permissions.length > 0 && <div>{t('permissions')} · {plugin.permissions.join(' · ')}</div>}
+      {origins(plugin)}
+    </div>
+  )
+  const installLabel = preview ? t(current ? 'pluginConfirmUpgrade' : 'installLocally') : t('pluginPreview')
+
   return (
     <>
       <SectionHeading
@@ -350,7 +460,7 @@ export function PluginsView() {
           <button
             type="button"
             className="button primary"
-            disabled={!canManage}
+            disabled={!canManage || installing || !!busyId}
             onClick={() => setInstallOpen(true)}
           >
             <PackagePlus size={16} />
@@ -416,11 +526,17 @@ export function PluginsView() {
                 </div>
               )}
 
+              {session?.role === 'admin' && origins(plugin)}
+
               <footer className="plugin-card-actions">
                 <Toggle
-                  disabled={!canManage || busyId === plugin.id}
+                  disabled={!canManage || !!busyId || installing}
                   checked={plugin.enabled}
-                  onChange={() => void toggle(plugin)}
+                  onChange={() => {
+                    if (!canManage || busyId || installing) return
+                    if (plugin.enabled) void toggle(plugin)
+                    else changeReview({ action: 'enable', plugin })
+                  }}
                   label={plugin.enabled ? t('disablePlugin') : t('enablePlugin')}
                 />
                 <div className="plugin-card-buttons">
@@ -464,8 +580,27 @@ export function PluginsView() {
       )}
 
       <Modal
+        open={canManage && !!enableTarget}
+        onClose={closeEnable}
+        title={t('enablePlugin')}
+        description={t('pluginReviewEnable')}
+      >
+        {enableTarget && (
+          <form onSubmit={(event) => { event.preventDefault(); void toggle(enableTarget) }}>
+            {reviewDetails(enableTarget)}
+            {enableChanged && <p role="alert" className="setting-note database-error">{t('pluginReviewChanged')}</p>}
+            <DialogActions
+              onClose={closeEnable}
+              label={busyId ? t('loading') : t('enablePlugin')}
+              disabled={!!busyId || !canEnable}
+            />
+          </form>
+        )}
+      </Modal>
+
+      <Modal
         open={canManage && installOpen}
-        onClose={() => setInstallOpen(false)}
+        onClose={closeInstall}
         title={t('installPlugin')}
         description={t('installDescription')}
       >
@@ -480,17 +615,26 @@ export function PluginsView() {
             type="file"
             accept=".zip"
             className="plugin-file-input"
-            onChange={(event) => setPackageFile(event.target.files?.[0] || null)}
+            disabled={installing}
+            onChange={(event) => {
+              const file = event.target.files?.[0]
+              changeReview(file ? { action: 'install', file } : null)
+              setInstallFailure('')
+            }}
           />
           <button
             type="button"
             className="button secondary plugin-choose"
+            disabled={installing}
             onClick={() => fileInput.current?.click()}
           >
             <Download size={15} />
-            {packageFile ? packageFile.name : t('choosePackage')}
+            {selection ? selection.file.name : t('choosePackage')}
           </button>
-          <p className="plugin-package-hint">{t('pluginPackageHint')}</p>
+          {!preview && <p className="plugin-package-hint">{t('pluginPackageHint')}</p>}
+          {current && <><strong>{t('pluginCurrentVersion')}</strong>{reviewDetails(current)}</>}
+          {preview && <><strong>{t('pluginPackage')}</strong>{reviewDetails(preview)}</>}
+          {current?.enabled && <p className="setting-note plugin-danger">{t('pluginUpgradeEnabled')}</p>}
           {installing && installPhase && (
             <p className="plugin-package-hint" role="status" aria-live="polite">
               {t(installPhase)}
@@ -498,9 +642,9 @@ export function PluginsView() {
           )}
           {installFailure && <p className="setting-note database-error" role="alert">{installFailure}</p>}
           <DialogActions
-            onClose={() => setInstallOpen(false)}
-            label={installing ? (installPhase ? t(installPhase) : t('installing')) : t('installLocally')}
-            disabled={installing || !packageFile}
+            onClose={closeInstall}
+            label={installing ? t(installPhase || (preview ? 'installing' : 'loading')) : installLabel}
+            disabled={installing || !selection}
           />
         </form>
       </Modal>
