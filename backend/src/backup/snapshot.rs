@@ -159,9 +159,15 @@ pub(super) async fn export(
     let snapshot = OwnedSnapshot::reserve(destination)?;
     // A cancelled waiter must not unlink while a SQLx worker still owns the file.
     // Only the waiter can accept delivery of a completed public export.
-    let snapshot = tokio::spawn(snapshot.build(source, include_bodies))
-        .await.map_err(|_| "snapshot task did not finish")??;
+    let snapshot = finish_owned(snapshot.build(source, include_bodies)).await?;
     snapshot.check_complete()?;
     snapshot.release();
     Ok(())
+}
+
+/// Detach the owner, never the SQL work from its cleanup responsibility.
+pub(super) async fn finish_owned<T: Send + 'static>(
+    work: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    tokio::spawn(work).await.map_err(|_| "backup task did not finish")?
 }

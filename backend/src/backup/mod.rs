@@ -1577,12 +1577,12 @@ async fn fill_sqlite(
         let target = sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
-            SqliteConnectOptions::new()
-                .filename(destination.path())
-                .create_if_missing(false),
-        )
-        .await
-        .map_err(|_| "snapshot database could not be opened")?;
+                SqliteConnectOptions::new()
+                    .filename(destination.path())
+                    .create_if_missing(false),
+            )
+            .await
+            .map_err(|_| "snapshot database could not be opened")?;
         let migration = async {
             #[cfg(test)]
             destination.checkpoint("migration")?;
@@ -1771,6 +1771,53 @@ pub async fn create_scheduled_backup(
     }
 }
 
+/// Dropping a manual or scheduled waiter must not cancel a running database
+/// operation, skip the local record, or release the maintenance guards early.
+async fn run_backup(
+    state: &crate::server::AppState,
+    include_bodies: bool,
+    guards: BackupGuards,
+    progress: Option<&Arc<CreateJob>>,
+) -> Result<(BackupRecord, Option<JoinHandle<BackupRecord>>), String> {
+    let state = state.clone();
+    let progress = progress.cloned();
+    snapshot::finish_owned(async move {
+        run_local_backup(&state, include_bodies, guards, progress.as_deref()).await
+    }).await
+}
+
+/// Both guards travel with the blocking reader. Only a published archive
+/// can return a cleanup warning instead of failing before record creation.
+async fn archive_snapshot<T: Send + 'static>(
+    snapshot: OwnedSnapshot,
+    guards: BackupGuards,
+    write: impl FnOnce(&Path) -> Result<T, String> + Send + 'static,
+) -> Result<(T, BackupGuards, Option<String>), String> {
+    blocking(move || {
+        let result = snapshot.check_complete().and_then(|()| write(snapshot.path()));
+        let cleanup = snapshot.remove();
+        match (result, cleanup) {
+            (Ok(value), cleanup) => Ok((value, guards, cleanup.err())),
+            (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup)) => Err(format!("{error}, {cleanup}")),
+        }
+    }).await
+}
+
+fn record_local_archive(
+    directory: &Path,
+    record: &mut BackupRecord,
+    warning: Option<String>,
+) -> Result<(), String> {
+    if let Some(warning) = warning {
+        record.error = format!("archive {} published, {warning}", record.id);
+        eprintln!("{}", record.error);
+        write_record(directory, record)?;
+        return Err(record.error.clone());
+    }
+    write_record(directory, record)
+}
+
 /// Runs one backup in two stages with the guards its caller took (see
 /// [`acquire_backup_guards`]). The first — recovery read, snapshot,
 /// encryption and the record — is what the caller waits for, and a manual
@@ -1779,16 +1826,12 @@ pub async fn create_scheduled_backup(
 /// retention — is returned as a task the caller may keep waiting for or
 /// leave running: `None` when there is nothing to upload. A local-only
 /// backup (no enabled destination) applies retention before returning.
-async fn run_backup(
+async fn run_local_backup(
     state: &crate::server::AppState,
     include_bodies: bool,
     guards: BackupGuards,
     progress: Option<&CreateJob>,
 ) -> Result<(BackupRecord, Option<JoinHandle<BackupRecord>>), String> {
-    let BackupGuards {
-        activity,
-        operation,
-    } = guards;
     let recovery = {
         let (directory, keys) = (state.data_directory.clone(), state.keys.clone());
         blocking(move || saved_recovery(&directory, &keys)).await?
@@ -1801,7 +1844,6 @@ async fn run_backup(
         hex::encode(rand::random::<[u8; 6]>())
     );
     let archive = dir.join(format!("{id}.sepia"));
-    let snapshot = OwnedSnapshot::reserve(&dir.join(format!(".{id}.snapshot.tmp")))?;
     let source = if state.store.pool.kind() == crate::database::DatabaseKind::Sqlite {
         let db_config = crate::db_settings::effective_config(&state.data_directory)?.0;
         let url = crate::db_settings::resolve_url(&db_config, &state.data_directory)?;
@@ -1809,6 +1851,7 @@ async fn run_backup(
     } else {
         SnapshotSource::Store(state.store.clone())
     };
+    let snapshot = OwnedSnapshot::reserve(&dir.join(format!(".{id}.snapshot.tmp")))?;
     let snapshot = snapshot.build(source, include_bodies).await?;
     if let Some(progress) = progress {
         progress.set_phase(CreatePhase::Archiving);
@@ -1820,16 +1863,13 @@ async fn run_backup(
         config: fs::read(config_path(&state.data_directory)).ok(),
         remote: fs::read(remote_path(&state.data_directory)).ok(),
     };
-    let metadata = {
-        let (snapshot, archive, master_key) = (
-            snapshot.path().to_owned(),
-            archive.clone(),
-            state.keys.backup_master_key(),
-        );
-        blocking(move || encrypt_with_key(&snapshot, &archive, &key, &salt, &master_key, &settings))
-            .await?
+    let (metadata, guards, warning) = {
+        let archive = archive.clone();
+        let master_key = state.keys.backup_master_key();
+        archive_snapshot(snapshot, guards, move |path| {
+            encrypt_with_key(path, &archive, &key, &salt, &master_key, &settings)
+        }).await?
     };
-    snapshot.remove()?;
     let mut record = BackupRecord {
         id: id.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -1845,7 +1885,7 @@ async fn run_backup(
         error: String::new(),
     };
     let directory = &state.data_directory;
-    write_record(directory, &record)?;
+    record_local_archive(directory, &mut record, warning)?;
     let Ok(destinations) = plan_remote_copies(directory, &mut record) else {
         record.remote = "failed".into();
         record.error = "backup status could not be saved".into();
@@ -1859,6 +1899,7 @@ async fn run_backup(
     // follows the uploads through the status endpoint. The guards move into
     // the task, so a backup still never overlaps a database switch or an
     // update until its last copy has landed.
+    let BackupGuards { activity, operation } = guards;
     let uploads = tokio::spawn(upload_remote_copies(
         state.data_directory.clone(),
         state.keys.clone(),

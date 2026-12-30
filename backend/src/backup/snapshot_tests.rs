@@ -3,7 +3,7 @@ use crate::{KeyStore, restore, store::Store};
 use tempfile::tempdir;
 
 async fn source(directory: &Path) -> (Store, PathBuf) {
-    let path = directory.join("source.db");
+    let path = directory.join("sepia.db");
     let store = Store::connect(&path).await.unwrap();
     for query in [
         "INSERT INTO requests(id,protocol,model,status,created_at) VALUES ('page','text','draft','ok','today')",
@@ -211,4 +211,149 @@ async fn s3_s4_s5_exported_main_file_alone_restores_rows_and_sequences() {
         assert_restore(&restored, route % 2 == 0).await;
     }
     store.pool.raw().close().await;
+}
+
+fn guards(maintenance: &crate::maintenance::Maintenance) -> BackupGuards {
+    BackupGuards {
+        activity: maintenance.try_activity().unwrap(),
+        operation: maintenance.try_operation().unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s7_cancelled_waiter_leaves_sql_and_archive_owners_in_charge() {
+    for phase in ["migration", "archive"] {
+        let dir = tempdir().unwrap();
+        let (store, source) = source(dir.path()).await;
+        let destination = dir.path().join("copy");
+        let mut snapshot = OwnedSnapshot::reserve(&destination).unwrap();
+        let maintenance = store.maintenance();
+        let guards = guards(&maintenance);
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let pause = {
+            let reached = reached.clone();
+            let resume = resume.clone();
+            Arc::new(move |point: &str| {
+                if point == phase {
+                    reached.notify_one();
+                    resume.wait();
+                }
+                Ok::<(), String>(())
+            })
+        };
+        snapshot.hook = Some(pause.clone());
+        let (done, completed) = tokio::sync::oneshot::channel();
+        let waiter = tokio::spawn(snapshot::finish_owned(async move {
+            let built = snapshot.build(SnapshotSource::Sqlite(source), false).await?;
+            let (_, guards, warning) = archive_snapshot(built, guards, move |path| {
+                pause("archive")?;
+                assert!(path.is_file());
+                Ok(())
+            }).await?;
+            assert!(warning.is_none());
+            drop(guards);
+            let _ = done.send(());
+            Ok(())
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(30), reached.notified()).await.unwrap();
+        waiter.abort();
+        let cancelled = waiter.await.is_err();
+        let present = destination.exists();
+        let held = maintenance.try_operation().is_err();
+        resume.wait();
+        assert!(cancelled && held && present);
+        completed.await.unwrap();
+        assert!(!destination.exists());
+        assert!(maintenance.try_operation().is_ok());
+        store.pool.raw().close().await;
+    }
+}
+
+#[tokio::test]
+async fn s7_archive_failure_cleans_only_our_file_and_cleanup_failure_keeps_the_record() {
+    let dir = tempdir().unwrap();
+    let (store, source) = source(dir.path()).await;
+    let destination = dir.path().join("copy");
+    let maintenance = store.maintenance();
+    let build = || {
+        OwnedSnapshot::reserve(&destination).unwrap()
+            .build(SnapshotSource::Sqlite(source.clone()), true)
+    };
+    let failed = archive_snapshot(build().await.unwrap(), guards(&maintenance), |_| {
+        Err::<(), _>("archive interrupted".to_string())
+    }).await;
+    assert!(failed.is_err());
+    assert!(!destination.exists());
+    let directory = dir.path().join("backups");
+    crate::private_file::ensure_directory(&directory).unwrap();
+    let id = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), hex::encode(b"report"));
+    let archive = directory.join(format!("{id}.sepia"));
+    let output = archive.clone();
+    let (_, held, warning) = archive_snapshot(build().await.unwrap(), guards(&maintenance), move |path| {
+        fs::write(output, b"report").unwrap();
+        fs::rename(path, path.with_extension("moved")).unwrap();
+        fs::write(path, b"replacement").unwrap();
+        Ok(())
+    }).await.unwrap();
+    assert!(warning.is_some());
+    let mut record = BackupRecord { id: id.clone(), ..BackupRecord::default() };
+    assert!(record_local_archive(dir.path(), &mut record, warning).is_err());
+    assert!(read_record(dir.path(), &id).unwrap().error.contains("cleanup"));
+    assert_eq!(fs::read(&archive).unwrap(), b"report");
+    assert_eq!(fs::read(&destination).unwrap(), b"replacement");
+    drop(held);
+    assert!(maintenance.try_operation().is_ok());
+    store.pool.raw().close().await;
+}
+
+#[tokio::test]
+async fn s8_manual_background_and_scheduled_archives_restore_and_release_maintenance() {
+    let dir = tempdir().unwrap();
+    let (store, _) = source(dir.path()).await;
+    let mut state = crate::server::AppState::for_testing(store).await;
+    state.data_directory = dir.path().to_owned();
+    let marker = module_path!();
+    configure_recovery(dir.path(), &state.keys, marker).unwrap();
+    let manual = create_backup(&state, true).await.unwrap();
+    let job = start_create(&state, false).unwrap();
+    let background = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let status = job.snapshot();
+            match status["phase"].as_str() {
+                Some("failed") => panic!("background backup failed"),
+                Some("done") => break read_record(dir.path(), status["record_id"].as_str().unwrap()).unwrap(),
+                _ => tokio::task::yield_now().await,
+            }
+        }
+    }).await.unwrap();
+    let remote_dir = tempdir().unwrap();
+    create_remote(dir.path(), &state.keys, &RemoteInput {
+        name: "folder".into(),
+        enabled: true,
+        target: remote::RemoteTargetInput::Local(remote::LocalInput {
+            directory: remote_dir.path().to_str().unwrap().into(),
+        }),
+    }).unwrap();
+    let scheduled = create_scheduled_backup(&state).await.unwrap();
+    assert_eq!(scheduled.remote, "uploaded");
+    assert!(!scheduled.remotes.is_empty());
+    assert!(fs::read_dir(remote_dir.path()).unwrap().next().is_some());
+    assert!(state.maintenance().try_operation().is_ok());
+    let backups = dir.path().join("backups");
+    for record in [manual, background, scheduled] {
+        let verified = verify_archive(dir.path(), &record.id, marker).await.unwrap();
+        assert!(verified.verified);
+        let archive = backups.join(format!("{}.sepia", record.id));
+        let isolated = tempdir().unwrap();
+        let plain = isolated.path().join("copy.db");
+        decrypt_archive(&archive, &plain, marker).unwrap();
+        assert_restore(&plain, record.include_bodies).await;
+    }
+    for entry in fs::read_dir(backups).unwrap() {
+        let name = entry.unwrap().file_name();
+        let name = name.to_str().unwrap();
+        assert!(!name.ends_with(".snapshot.tmp") && !name.ends_with(".verify.db"));
+    }
+    state.store.pool.raw().close().await;
 }
