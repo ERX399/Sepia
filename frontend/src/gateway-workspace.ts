@@ -327,16 +327,16 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     setKeySession(panel)
   }, [])
 
-  // Subscribe to gateway change hints once a session exists; EventSource
-  // reconnects on its own, and a re-open means events may have been missed, so
-  // it asks for one full refresh.
+  // Keep missed hints across reconnects, but never across login epochs.
   const liveSession = session !== null && status !== 'login'
   useEffect(() => {
     if (!liveSession) return
     const dirty = new Set<WorkspaceDomain>()
     let dirtyAll = false
-    const source = new EventSource('/api/v1/events')
+    let disposed = false
+    const active = () => !disposed && capturedEpoch === authEpoch.current
     const request = (domains: LiveRefreshDomains) => {
+      if (!active()) return
       if (document.hidden) {
         if (domains === 'all') dirtyAll = true
         else for (const domain of domains) dirty.add(domain)
@@ -347,14 +347,45 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         // reconnect retries. A 401 has already moved the console to login.
       })
     }
-    // Every open, including the first one, asks for one full refresh: events
-    // may have been missed before the stream connected. The coalescer merges
-    // it with the login refresh, so it costs at most one extra read.
-    source.onopen = () => request('all')
-    source.onmessage = (message) => {
-      const domains = parseLiveEvent(message.data)
-      if (domains !== null) request(domains)
+    let source: EventSource | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let probe: AbortController | undefined
+    let delay = 1000
+    const connect = () => {
+      probe?.abort()
+      if (!active()) return
+      const stream = new EventSource('/api/v1/events')
+      source = stream
+      stream.onopen = () => {
+        if (source !== stream) return
+        delay = 1000
+        request('all')
+      }
+      stream.onmessage = (message) => {
+        if (source !== stream) return
+        const domains = parseLiveEvent(message.data)
+        if (domains !== null) request(domains)
+      }
+      stream.onerror = () => {
+        // CONNECTING already has a native retry. Only replace a terminal stream.
+        if (!active() || source !== stream || stream.readyState !== EventSource.CLOSED) return
+        source = undefined
+        stream.close()
+        retry = setTimeout(connect, delay)
+        delay = Math.min(delay * 2, 30000)
+
+        // SSE exposes no HTTP status. Check for expiry during the backoff
+        // without letting a slow probe block recovery or a 5xx close the gate.
+        probe = new AbortController()
+        const { signal } = probe
+        void api('/api/v1/auth/session', { signal }).catch((cause) => {
+          if (!signal.aborted && active() && cause instanceof ApiError && cause.status === 401) {
+            void checkGateway().catch(() => {})
+          }
+        })
+      }
     }
+    connect()
     const onVisibility = () => {
       if (document.hidden) return
       if (!dirtyAll && dirty.size === 0) return
@@ -365,11 +396,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
+      disposed = true
+      clearTimeout(retry)
+      probe?.abort()
       document.removeEventListener('visibilitychange', onVisibility)
-      source.close()
+      source?.close()
       live.cancel()
     }
-  }, [live, liveSession])
+  }, [capturedEpoch, checkGateway, live, liveSession])
 
   const setSettings = useCallback((update: React.SetStateAction<Settings>) => {
     setData((current) => {
