@@ -510,11 +510,7 @@ async fn plugin_preview_is_read_only_and_binds_the_package() {
     let base = format!("http://{address}/api/v1/plugins");
     let (client, cookie) = admin(address, &state).await;
     let mut manifest = manifest_json();
-    manifest["http_origins"] = json!([
-        "https://one.example/",
-        "http://two.example:8080",
-        "https://other.example/path"
-    ]);
+    manifest["http_origins"] = json!(["https://one.example/", "http://two.example:8080"]);
     let upload = |path: &str, bytes| {
         client
             .post(format!("{base}/install{path}"))
@@ -525,6 +521,20 @@ async fn plugin_preview_is_read_only_and_binds_the_package() {
             ))
     };
     let version = store.config_version().await.unwrap();
+    // Preview applies the same manifest validation as install: an origin
+    // install rejects is reported instead of offering a package that can
+    // never be installed.
+    let mut rejected = manifest.clone();
+    rejected["http_origins"] = json!(["https://one.example/", "https://other.example/path"]);
+    assert_eq!(
+        upload("/preview", package_bytes(&rejected, Some("ok")))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(state.plugin_install_jobs.get().is_none());
     let package = package_bytes(&manifest, Some("ok"));
     let preview: Value = upload("/preview", package.clone())
         .send()
@@ -537,7 +547,7 @@ async fn plugin_preview_is_read_only_and_binds_the_package() {
         preview["http_origins"],
         json!(["https://one.example", "http://two.example:8080"])
     );
-    assert_eq!(preview["http_origins_invalid"], true);
+    assert_eq!(preview["http_origins_invalid"], false);
     assert!(preview.get("config").is_none());
     assert_eq!(store.config_version().await.unwrap(), version);
     let digest = preview["sha256"].as_str().unwrap();

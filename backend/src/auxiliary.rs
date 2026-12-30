@@ -1449,7 +1449,7 @@ async fn forward_inner(
                             let error = crate::relay::http_attempt_error(
                                 status,
                                 &prepared.path,
-                                snapshot.log_bodies.then_some(bytes.as_slice()),
+                                (log_bodies && !redact).then_some(bytes.as_slice()),
                                 [&secret, &token],
                             );
                             record_attempt(
