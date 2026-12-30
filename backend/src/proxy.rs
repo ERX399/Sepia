@@ -593,16 +593,20 @@ impl Store {
     }
 
     pub async fn delete_proxy_entry(&self, pool_id: i64, entry_id: i64) -> Result<(), String> {
+        // Take the same writer lock as the subscription merge before touching
+        // entries. InnoDB can lock primary and secondary indexes in opposite
+        // orders for a single DELETE and the merge's locking read.
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
         let result = sqlx::query("DELETE FROM proxy_entries WHERE id = ? AND pool_id = ?")
             .bind(entry_id)
             .bind(pool_id)
-            .execute(&self.pool)
+            .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
         if result.rows_affected() == 0 {
             return Err("proxy entry not found".into());
         }
-        Ok(())
+        tx.commit().await.map_err(|e| e.to_string())
     }
 
     /// Assign an inlet with database uniqueness and OS bindability checks.
@@ -1298,9 +1302,9 @@ impl Store {
         if exists.is_none() {
             return Err("proxy subscription not found".into());
         }
-        // Single-entry edits and deletes bypass the shared writer lock. Keep
-        // the rows we compare locked through the merge. SQLite already holds
-        // the writer lock from the subscription update above.
+        // Single-entry edits bypass the shared writer lock. Keep the rows we
+        // compare locked through the merge. SQLite already holds the writer
+        // lock from the subscription update above.
         let lock = if self.pool.kind() == crate::database::DatabaseKind::Sqlite {
             ""
         } else {

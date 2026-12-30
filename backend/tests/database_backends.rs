@@ -420,11 +420,12 @@ async fn assert_enable_endpoints_reject_a_missing_resource(
     }
 }
 
-async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState) {
-    use axum::{Router, routing::get};
+async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState, session: &str) {
+    use axum::{Router, body::Body, http::Request, routing::get};
     use sepia_gateway::proxy_refresh::refresh_scheduled_subscription;
     use std::sync::{Arc, Mutex};
     use tokio::{sync::broadcast::error::TryRecvError, time::Duration};
+    use tower::ServiceExt;
 
     let Backend::Server(url) = backend else {
         return; // SQLite already holds the writer lock before reading entries.
@@ -470,13 +471,8 @@ async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState) {
     );
     let delete = format!("DELETE FROM proxy_entries WHERE id = {mark}");
 
-    let race = async |sql: &str, target: i64, input: String, expected: bool| {
-        *body.lock().unwrap() = input;
-        let before = store.config_version().await.unwrap();
-        let mut events = state.events.subscribe();
-        // Hold the second row just as a single-entry admin write would. The
-        // first row becomes locked by the merge's ordered read (or by its
-        // first UPDATE with the old unlocked read). Only then commit the edit.
+    // Hold the second row with a direct write outside the shared lock.
+    let hold_entry = async |sql: &str, target: i64| {
         let mut edit = side.begin().await.unwrap();
         let result = sqlx::query(sql)
             .bind(target)
@@ -484,6 +480,14 @@ async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState) {
             .await
             .unwrap();
         assert_eq!(result.rows_affected(), 1);
+        edit
+    };
+    let race = async |sql: &str, target: i64, input: String, expected: bool| {
+        *body.lock().unwrap() = input;
+        let before = store.config_version().await.unwrap();
+        let mut events = state.events.subscribe();
+        // Commit the edit only once the merge has locked the first row.
+        let edit = hold_entry(sql, target).await;
         let (changed, ()) = tokio::join!(refresh(), async {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -532,7 +536,71 @@ async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState) {
     assert_eq!(replaced.len(), 2);
     assert_ne!(replaced[1].id, restored[1].id);
     assert!(replaced[1].has_secret);
-    let remaining = race(&delete, replaced[1].id, first.to_owned(), false).await;
+
+    // Hold an edit on the second entry, queue the admin DELETE behind it,
+    // then queue the merge behind the DELETE. Observe only this test database's
+    // statements so the edit cannot commit before both writers are waiting.
+    let active = if url.starts_with("postgres") {
+        "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+         AND wait_event_type = 'Lock' AND query LIKE $1"
+    } else {
+        "SELECT 1 FROM information_schema.processlist WHERE db = DATABASE() \
+         AND id <> CONNECTION_ID() AND info LIKE ?"
+    };
+    let wait_for = async |statement: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sqlx::query(active)
+                .bind(statement)
+                .fetch_optional(&side)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never observed blocked statement {statement}"));
+    };
+    let before = store.config_version().await.unwrap();
+    let mut events = state.events.subscribe();
+    let target = replaced[1].id;
+    let mut edit = hold_entry(&clear, target).await;
+    let request = Request::delete(format!("/api/v1/proxy-pools/{}/entries/{target}", pool.id))
+        .header("cookie", format!("sepia_session={session}"))
+        .body(Body::empty())
+        .unwrap();
+    let remove = sepia_gateway::server::app(state.clone()).oneshot(request);
+    let (deleted, changed) = tokio::join!(remove, async {
+        wait_for("DELETE FROM proxy_entries%").await;
+        let writer =
+            sqlx::query("SELECT id FROM sepia_write_lock WHERE id = 1 FOR UPDATE SKIP LOCKED")
+                .fetch_optional(&mut *edit)
+                .await
+                .unwrap();
+        assert!(writer.is_none(), "DELETE must hold the shared writer lock");
+        let (changed, ()) = tokio::join!(refresh(), async {
+            wait_for("SELECT id FROM sepia_write_lock%").await;
+            edit.commit().await.unwrap();
+        });
+        changed
+    });
+    assert_eq!(deleted.unwrap().status(), 200);
+    assert!(changed.unwrap());
+    let merged = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].id, initial[0].id);
+    assert_ne!(merged[1].id, target);
+    assert!(merged[1].has_secret);
+    assert_eq!(store.config_version().await.unwrap(), before + 2);
+    for _ in 0..2 {
+        assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+    }
+    assert!(!refresh().await.unwrap());
+    assert_eq!(store.config_version().await.unwrap(), before + 2);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+
+    let remaining = race(&delete, merged[1].id, first.to_owned(), false).await;
     assert_eq!(remaining.len(), 1);
     server.abort();
     store.delete_proxy_pool(pool.id).await.unwrap();
@@ -884,7 +952,7 @@ async fn backend_contract(backend: Backend) {
     )
     .await;
     scheduled_proxy::assert_scheduled_merges(&state).await;
-    assert_scheduled_entry_races(&backend, &state).await;
+    assert_scheduled_entry_races(&backend, &state, &session).await;
     assert_model_sync_toggle(state.clone(), &session, provider.id).await;
     assert_enable_endpoints_reject_a_missing_resource(
         state.clone(),
