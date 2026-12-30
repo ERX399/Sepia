@@ -385,6 +385,32 @@ impl Store {
             .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?;
+        Self::finish_pool_update(tx, id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn set_ai_pool_service_enabled(
+        &self,
+        id: i64,
+        enabled: bool,
+    ) -> Result<AiPoolService, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE ai_pool_services SET enabled = ?, updated_at = datetime('now') WHERE id = ?",
+        )
+        .bind(enabled)
+        .bind(id)
+        .execute(&mut tx)
+        .await?;
+        // Use the readback for existence: an unchanged row can count as zero updates.
+        Self::finish_pool_update(tx, id).await
+    }
+
+    async fn finish_pool_update(
+        mut tx: crate::database::DatabaseTransaction<'_>,
+        id: i64,
+    ) -> Result<AiPoolService, sqlx::Error> {
         let readback = sqlx::query("SELECT id, name, endpoint, model, models, timeout_seconds, concurrency, enabled, provider_id, created_at, updated_at FROM ai_pool_services WHERE id = ?")
             .bind(id)
             .fetch_one(&mut tx)
@@ -393,11 +419,11 @@ impl Store {
         let service = match readback {
             Ok(service) => service,
             Err(error) => {
-                tx.rollback().await.map_err(|e| e.to_string())?;
-                return Err(error.to_string());
+                tx.rollback().await?;
+                return Err(error);
             }
         };
-        tx.commit().await.map_err(|e| e.to_string())?;
+        tx.commit().await?;
         Ok(service)
     }
 
@@ -610,13 +636,28 @@ async fn create_pool_service(
         .create_ai_pool_service(body.into_input(), &state.keys)
         .await
     {
-        Ok(service) => {
-            // SQLite can reuse the rowid of a deleted service.
-            state.ai_concurrency.remove(service.id);
-            Json(service).into_response()
-        }
+        Ok(service) => Json(service).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PoolEnabledBody {
+    enabled: bool,
+}
+
+enum PoolEdit {
+    Replace(AiPoolServiceInput),
+    Enabled(bool),
+}
+
+async fn set_pool_service_enabled(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(body): Json<PoolEnabledBody>,
+) -> Response {
+    apply_pool_edit(state, id, PoolEdit::Enabled(body.enabled)).await
 }
 
 async fn update_pool_service(
@@ -624,6 +665,10 @@ async fn update_pool_service(
     Path(id): Path<i64>,
     Json(body): Json<PoolServiceBody>,
 ) -> Response {
+    apply_pool_edit(state, id, PoolEdit::Replace(body.into_input())).await
+}
+
+async fn apply_pool_edit(state: AppState, id: i64, change: PoolEdit) -> Response {
     // Once admitted, the edit owns the lock independently of the HTTP
     // request. Dropping the JoinHandle cannot interrupt commit or publication.
     let edit = state
@@ -634,18 +679,36 @@ async fn update_pool_service(
         .await;
     let update = tokio::spawn(async move {
         let _edit = edit;
-        let service = state
-            .store
-            .update_ai_pool_service(id, body.into_input(), &state.keys)
-            .await?;
+        let service = match change {
+            PoolEdit::Replace(input) => state
+                .store
+                .update_ai_pool_service(id, input, &state.keys)
+                .await
+                .map_err(|message| (StatusCode::BAD_REQUEST, message)),
+            PoolEdit::Enabled(enabled) => state
+                .store
+                .set_ai_pool_service_enabled(id, enabled)
+                .await
+                .map_err(|cause| match cause {
+                    sqlx::Error::RowNotFound => (StatusCode::NOT_FOUND, "service not found".into()),
+                    _ => (StatusCode::INTERNAL_SERVER_ERROR, cause.to_string()),
+                }),
+        }?;
         state
             .ai_concurrency
             .bind_service(service.id, service.concurrency as usize);
-        Ok::<_, String>(service)
+        // The request can be gone by now, so publish here even on cancellation.
+        if let Err(error) = state.store.bump_config_version().await {
+            eprintln!("config version bump failed: {error}");
+        }
+        Ok::<_, (StatusCode, String)>(service)
     });
     match update.await {
         Ok(Ok(service)) => Json(service).into_response(),
-        Ok(Err(message)) => error(StatusCode::BAD_REQUEST, message),
+        Ok(Err((StatusCode::NOT_FOUND, message))) => {
+            crate::admin::coded_error(StatusCode::NOT_FOUND, "ai_pool_service_not_found", message)
+        }
+        Ok(Err((status, message))) => error(status, message),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "pool update task failed"),
     }
 }
@@ -1672,6 +1735,7 @@ pub fn routes() -> axum::Router<AppState> {
             "/ai/pool/{id}",
             axum::routing::put(update_pool_service).delete(delete_pool_service),
         )
+        .route("/ai/pool/{id}/enabled", post(set_pool_service_enabled))
         .route("/ai/pool/{id}/test", post(test_pool_service))
         .route("/ai/routes/generate", post(generate_routes))
 }
@@ -1938,7 +2002,7 @@ mod concurrency_tests {
     }
 
     #[tokio::test]
-    async fn cancelling_admitted_update_still_publishes_limit_to_bound_workers() {
+    async fn cancelling_admitted_update_still_publishes_limit_and_config_version() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::connect(&directory.path().join("ai.db"))
             .await
@@ -1949,6 +2013,7 @@ mod concurrency_tests {
         let id = state.store.ai_pool_services().await.unwrap()[0].id;
         let bound = state.ai_concurrency.bind_service(id, 2);
         let held = bound.acquire().await;
+        let version = state.store.config_version().await.unwrap();
 
         // On this single-threaded runtime the spawned edit cannot run until
         // we yield. Drop the handler as soon as it hands off the write guard.
@@ -1956,6 +2021,7 @@ mod concurrency_tests {
         assert!(update.now_or_never().is_none());
         assert!(bound.acquire().now_or_never().is_none());
         let published = state.ai_concurrency.configuration.read().await;
+        assert_eq!(state.store.config_version().await.unwrap(), version + 1);
         assert_eq!(
             state.store.ai_pool_services().await.unwrap()[0].concurrency,
             1
@@ -1964,10 +2030,88 @@ mod concurrency_tests {
         assert!(bound.acquire().now_or_never().is_none());
         drop(held);
         assert!(bound.acquire().now_or_never().is_some());
+
+        let toggle = set_pool_service_enabled(
+            State(state.clone()),
+            Path(id),
+            Json(PoolEnabledBody { enabled: false }),
+        );
+        assert!(toggle.now_or_never().is_none());
+        let _published = state.ai_concurrency.configuration.read().await;
+        assert!(!state.store.ai_pool_services().await.unwrap()[0].enabled);
+        assert_eq!(state.store.config_version().await.unwrap(), version + 2);
     }
 
     #[tokio::test]
-    async fn sqlite_reused_service_id_gets_independent_permits() {
+    async fn enabled_only_route_preserves_edits_from_another_window() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("ai.db"))
+            .await
+            .unwrap();
+        let state = AppState::for_testing(store).await;
+        let created = create_pool_service(State(state.clone()), service_body("Original", 2)).await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let id = state.store.ai_pool_services().await.unwrap()[0].id;
+        let bound = state.ai_concurrency.bind_service(id, 2);
+        let mut revised = service_body("Revised", 8);
+        revised.0.model = "v2".into();
+        revised.0.models = vec!["v2".into()];
+        revised.0.timeout_seconds = 90;
+        let edited = update_pool_service(State(state.clone()), Path(id), revised).await;
+        assert_eq!(edited.status(), StatusCode::OK);
+
+        let app = routes().with_state(state.clone());
+        let toggle = |body: Value| {
+            app.clone().oneshot(
+                Request::post(format!("/ai/pool/{id}/enabled"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        };
+        for body in [json!({}), json!({"enabled":false,"concurrency":2})] {
+            assert_eq!(
+                toggle(body).await.unwrap().status(),
+                StatusCode::UNPROCESSABLE_ENTITY
+            );
+        }
+        // A same-value retry can affect zero rows on MySQL.
+        for enabled in [false, false, true] {
+            let response = toggle(json!({"enabled":enabled})).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let saved = state.store.ai_pool_services().await.unwrap().pop().unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!(saved)
+            );
+            assert_eq!(saved.enabled, enabled);
+            assert_eq!(saved.name, "Revised");
+            assert_eq!(saved.model, "v2");
+            assert_eq!(saved.models, ["v2"]);
+            assert_eq!(saved.timeout_seconds, 90);
+            assert_eq!(saved.concurrency, 8);
+            assert_eq!(bound.counts.lock().unwrap().1, 8);
+        }
+        state.store.delete_ai_pool_service(id).await.unwrap();
+        let missing = toggle(json!({"enabled":false})).await.unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let bytes = axum::body::to_bytes(missing.into_body(), 4096)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"]["code"],
+            "ai_pool_service_not_found"
+        );
+    }
+
+    #[tokio::test]
+    async fn sqlite_replacement_rejects_stale_toggles_and_gets_independent_permits() {
         let directory = tempfile::tempdir().unwrap();
         let store = Store::connect(&directory.path().join("ai.db"))
             .await
@@ -1986,7 +2130,17 @@ mod concurrency_tests {
         let deleted = delete_pool_service(State(state.clone()), Path(a.id)).await;
         assert_eq!(deleted.status(), StatusCode::OK);
         let b = create("B", 2).await;
-        assert_eq!(b.id, a.id);
+        assert_ne!(b.id, a.id);
+        let version = state.store.config_version().await.unwrap();
+        let stale = set_pool_service_enabled(
+            State(state.clone()),
+            Path(a.id),
+            Json(PoolEnabledBody { enabled: false }),
+        )
+        .await;
+        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        assert!(state.store.ai_pool_services().await.unwrap()[0].enabled);
+        assert_eq!(state.store.config_version().await.unwrap(), version);
 
         let current = pool.bind_service(b.id, b.concurrency as usize);
         let acquire = || current.acquire().now_or_never();

@@ -7,12 +7,19 @@ import { act, component } from './component-test.js'
 const mount = component('./components/AiPoolSection.tsx', 'AiPoolSection')
 const service = (id, enabled) => ({
   id, name: 'Service ' + id, enabled, provider_id: 1, endpoint: '', model: 'model',
-  models: ['model'], timeout_seconds: 30, concurrency: 2,
+  models: ['model'], timeout_seconds: 30, concurrency: 2, updated_at: '2026-01-02 03:04:05',
 })
 const list = (a, b) => ({ services: [service(1, a), service(2, b)] })
 const replacement = { ...service(2, false), name: 'Replacement', concurrency: 9 }
 
-async function setup(t) {
+function assertToggle(write, id, enabled) {
+  assert.equal(write.method, 'POST')
+  assert.equal(write.path, `/api/v1/ai/pool/${id}/enabled`)
+  assert.deepEqual(write.keys, ['enabled'])
+  assert.equal(write.enabled, enabled)
+}
+
+async function setup(t, initialList = list(false, true)) {
   const writes = []
   const deletes = []
   const creates = []
@@ -31,11 +38,11 @@ async function setup(t) {
       },
     },
     api: (path, options) => {
-      if (initial) return Promise.resolve(list(false, true))
+      if (initial) return Promise.resolve(initialList)
       const pending = Promise.withResolvers()
-      if (options?.method === 'PUT') {
-        const { name, enabled, concurrency } = JSON.parse(options.body)
-        writes.push({ ...pending, path, name, enabled, concurrency })
+      if (options?.method === 'PUT' || (options?.method === 'POST' && path.endsWith('/enabled'))) {
+        const body = JSON.parse(options.body)
+        writes.push({ ...pending, path, method: options.method, ...body, keys: Object.keys(body) })
       } else if (options?.method === 'DELETE') {
         deletes.push({ ...pending, path })
       } else if (options?.method === 'POST') {
@@ -47,20 +54,20 @@ async function setup(t) {
     },
   })
   initial = false
-  const toggle = id => view.all('Toggle').find(row => row.label === 'Service ' + id)
-  const edit = id => view.all('button').find(button => button['aria-label'] === 'Service ' + id)
-  const remove = id => view.all('button').find(button => button['aria-label'] === 'Service ' + id && button.className.includes('danger-icon'))
+  const label = row => typeof row === 'number' ? 'Service ' + row : row
+  const toggle = row => view.all('Toggle').find(control => control.label === label(row))
+  const edit = row => view.all('button').find(button => button['aria-label'] === label(row) && !button.className.includes('danger-icon'))
+  const remove = row => view.all('button').find(button => button['aria-label'] === label(row) && button.className.includes('danger-icon'))
   const click = id => act(toggle(id).onChange)
   return { ...view, writes, deletes, creates, reads, notices, toggle, edit, remove, click }
 }
 
-test('same-turn clicks submit one PUT and stay disabled through the list read', async t => {
+test('same-turn clicks submit one enabled-only POST and stay disabled through the list read', async t => {
   const { toggle, writes, reads, click } = await setup(t)
   const change = toggle(1).onChange
   await act(() => { change(); change() })
   assert.equal(writes.length, 1)
-  assert.equal(writes[0].path, '/api/v1/ai/pool/1')
-  assert.equal(writes[0].enabled, true)
+  assertToggle(writes[0], 1, true)
   assert.ok(toggle(1).disabled)
   assert.equal(toggle(2).disabled, false)
   await act(() => writes[0].resolve(service(1, true)))
@@ -100,9 +107,12 @@ test('a delayed toggle blocks editing only its row through failed readback', asy
   assert.equal(writes.length, 2)
   await act(() => writes[1].resolve({ ...service(1, true), concurrency: 6 }))
   await act(() => reads[1].reject(new TypeError('offline')))
+  await act(edit(1).onClick)
+  const reopened = first('Modal').children.props
+  assert.equal(reopened.service.concurrency, 6)
+  await act(reopened.onClose)
   await click(1)
-  assert.equal(writes[2].concurrency, 6)
-  assert.equal(writes[2].enabled, false)
+  assertToggle(writes[2], 1, false)
 })
 
 test('closing a saving form cannot delete its row until the PUT and readback finish', async t => {
@@ -151,24 +161,25 @@ test('DELETE blocks same-row actions and stale handlers cannot write to a reused
   await act(() => creates[0].resolve(replacement))
   await act(() => reads[1].resolve({ services: [service(1, false), replacement] }))
   await act(add.onClose)
-  const current = () => all('Toggle').find(row => row.label === replacement.name)
-  assert.ok(current().disabled)
-  await act(current().onChange)
+  assert.ok(toggle(replacement.name).disabled)
+  await act(toggle(replacement.name).onChange)
   assert.equal(writes.length, 0)
   await act(() => reads[0].reject(new TypeError('offline')))
-  assert.equal(current().disabled, false)
+  assert.equal(toggle(replacement.name).disabled, false)
   await act(() => { form.onSave(serviceDraftFrom(form.service)); change(); drop() })
   assert.equal(writes.length, 0)
   assert.equal(deletes.length, 1)
-  await act(current().onChange)
-  assert.equal(writes[0].path, '/api/v1/ai/pool/2')
-  assert.equal(writes[0].name, replacement.name)
-  assert.equal(writes[0].concurrency, 9)
-  assert.equal(writes[0].enabled, true)
+  await act(edit(replacement.name).onClick)
+  const current = first('Modal').children.props
+  assert.equal(current.service.name, replacement.name)
+  assert.equal(current.service.concurrency, 9)
+  await act(current.onClose)
+  await act(toggle(replacement.name).onChange)
+  assertToggle(writes[0], 2, true)
 })
 
 test('a late DELETE reply cannot remove a replacement already read by another row', async t => {
-  const { remove, click, writes, deletes, reads, all } = await setup(t)
+  const { remove, click, toggle, writes, deletes, reads, all } = await setup(t)
   await act(remove(2).onClick)
   await click(1)
   await act(() => writes[0].resolve(service(1, true)))
@@ -176,11 +187,10 @@ test('a late DELETE reply cannot remove a replacement already read by another ro
   await act(() => reads[0].resolve(latest))
   await act(() => deletes[0].resolve({ deleted: true }))
   await act(() => reads[1].reject(new TypeError('offline')))
-  const current = () => all('Toggle').find(row => row.label === replacement.name)
-  assert.ok(current().disabled)
+  assert.ok(toggle(replacement.name).disabled)
   await act(all('button').find(button => button['aria-label'] === 'refresh').onClick)
   await act(() => reads[2].resolve(latest))
-  assert.equal(current().disabled, false)
+  assert.equal(toggle(replacement.name).disabled, false)
 })
 
 test('an open edit form cannot retry a lost PUT until a refresh succeeds', async t => {
@@ -221,7 +231,7 @@ test('different services toggle concurrently without stale list rollback', async
   assert.equal(toggle(1).disabled, false)
 })
 
-test('successful PUT remains authoritative if the follow-up list is unavailable', async t => {
+test('a successful toggle remains authoritative if the follow-up list is unavailable', async t => {
   const { toggle, writes, reads, click, notices } = await setup(t)
   await click(1)
   await act(() => writes[0].resolve(service(1, true)))
@@ -271,7 +281,7 @@ test('late writes after unmount do not notify or reload', async t => {
   assert.deepEqual(notices, [])
 })
 
-test('a lost write and failed read require a successful refresh before the next PUT', async t => {
+test('a lost write and failed read require a successful refresh before the next toggle', async t => {
   const { writes, reads, all, toggle, edit, click } = await setup(t)
   await click(1)
   await act(() => writes[0].reject(new TypeError('offline')))
@@ -300,4 +310,86 @@ test('a late read failure cannot notify over a newer successful read', async t =
   assert.deepEqual(notices, [])
   assert.equal(toggle(1).disabled, false)
   assert.equal(toggle(2).disabled, false)
+})
+
+test('a missing enabled route disables only the toggle after a fresh list read', async t => {
+  const notices = []
+  const view = await mount(t, {
+    workspace: { providers: [], notify: message => notices.push(message) },
+    modules: {
+      './DeleteConfirmation': {
+        useDeleteConfirmation: () => ({ busy: false, dialog: null, request() {} }),
+      },
+    },
+    api: (path, options) => {
+      if (options?.method === 'POST') {
+        assert.equal(path, '/api/v1/ai/pool/1/enabled')
+        return Promise.reject(new ApiError('missing route', 404))
+      }
+      return Promise.resolve({ services: [service(1, true)] })
+    },
+  })
+  const toggle = () => view.all('Toggle').find(row => row.label === 'Service 1')
+  await act(toggle().onChange)
+  assert.deepEqual(notices, ['missing route'])
+  assert.equal(toggle().disabled, true)
+})
+
+test('a coded missing-service response refreshes without disabling a replacement row', async t => {
+  const notices = []
+  const view = await mount(t, {
+    workspace: { providers: [], notify: message => notices.push(message) },
+    modules: {
+      './DeleteConfirmation': {
+        useDeleteConfirmation: () => ({ busy: false, dialog: null, request() {} }),
+      },
+    },
+    api: (path, options) => {
+      if (options?.method === 'POST') {
+        assert.equal(path, '/api/v1/ai/pool/1/enabled')
+        return Promise.reject(new ApiError('missing service', 404, 'ai_pool_service_not_found'))
+      }
+      return Promise.resolve({ services: [service(1, true)] })
+    },
+  })
+  const toggle = () => view.all('Toggle').find(row => row.label === 'Service 1')
+  await act(toggle().onChange)
+  assert.deepEqual(notices, ['missing service'])
+  assert.equal(toggle().disabled, false)
+})
+
+async function finishLateToggle(t, revised) {
+  const view = await setup(t, list(true, true))
+  const { click, writes, reads, toggle } = view
+  await click(1)
+  await click(2)
+  await act(() => writes[1].resolve(service(2, false)))
+  await act(() => reads[0].resolve({ services: [revised, service(2, false)] }))
+  assert.ok(toggle(revised.name).disabled)
+  await act(() => writes[0].resolve(service(1, false)))
+  await act(() => reads[1].reject(new Error('refresh failed')))
+  return view
+}
+
+test('a late toggle response cannot replace a newer list snapshot when its refresh fails', async t => {
+  const revised = { ...service(1, true), name: 'Revised', model: 'v2', concurrency: 8, updated_at: '2026-01-02 03:04:06' }
+  const { notices, toggle } = await finishLateToggle(t, revised)
+  assert.deepEqual(notices, ['refresh failed'])
+  assert.equal(toggle(revised.name).checked, true)
+  assert.equal(toggle(revised.name).disabled, false)
+  assert.equal(toggle(2).checked, false)
+})
+
+test('a tied timestamp marks a toggle uncertain until an explicit refresh succeeds', async t => {
+  const revised = { ...service(1, true), name: 'Revised' }
+  const { toggle, edit, all, reads } = await finishLateToggle(t, revised)
+  assert.equal(toggle(revised.name).disabled, true)
+  assert.equal(edit(revised.name).disabled, true)
+  const refresh = all('button').find(button => button['aria-label'] === 'refresh')
+  assert.ok(refresh)
+  await act(refresh.onClick)
+  await act(() => reads[2].resolve(list(false, false)))
+  assert.equal(toggle(1).checked, false)
+  assert.equal(toggle(1).disabled, false)
+  assert.equal(edit(1).disabled, false)
 })

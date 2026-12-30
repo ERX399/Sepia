@@ -1457,6 +1457,7 @@ export const translations = {
   aiPoolEmpty: ['No AI services yet. Add one to use AI generation.', '还没有 AI 服务。添加一个即可使用 AI 生成。', 'AI サービスがまだありません。追加すると AI 生成を使用できます。'],
   aiServiceAdd: ['Add service', '添加服务', 'サービスを追加'],
   aiServiceEdit: ['Edit service', '编辑服务', 'サービスを編集'],
+  aiServiceRefreshState: ['Refresh to confirm status', '刷新以确认状态', '更新して状態を確認'],
   aiServiceDialogSubtitle: ['Base URL, API key, timeout and batch concurrency. Detect models to fill the model dropdown.', '填写接口地址、API 密钥、超时与批次并发；检测模型后可在下拉框中选择。', 'ベース URL、API キー、タイムアウト、バッチ同時実行数を設定します。モデル検出でドロップダウンが埋まります。'],
   aiServiceName: ['Service name', '服务名称', 'サービス名'],
   aiServiceModel: ['Model', '模型', 'モデル'],

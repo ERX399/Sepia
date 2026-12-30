@@ -13,7 +13,7 @@ const compiled = new Map()
 
 // Run view hooks with React, retaining the elements and handlers above the UI primitives.
 export async function mountView(t, path, name, workspace, api) {
-  const ui = new Proxy({}, { get: (_, key) => key })
+  const ui = new Proxy({ useIsDarkSurface: () => false }, { get: (target, key) => target[key] ?? key })
   const modules = {
     '../workspace': {
       useWorkspace: () => workspace,
@@ -21,7 +21,9 @@ export async function mountView(t, path, name, workspace, api) {
       useLocale: () => 'en',
     },
     '../api': { ...gateway, api },
-    './UI': ui, '../components/UI': ui, './Dropdown': ui,
+    './UI': ui, '../components/UI': ui, './Dropdown': ui, '../components/Dropdown': ui,
+    '../components/Provider': ui, '../components/PlazaReference': ui,
+    '../components/PlazaPriceEditor': ui, '../components/ModelFingerprintDialog': ui,
   }
   function load(file) {
     if (!compiled.has(file)) {
@@ -36,7 +38,9 @@ export async function mountView(t, path, name, workspace, api) {
     compiled.get(file)(exports, id => {
       if (modules[id]) return modules[id]
       if (id.startsWith('./')) return load('./components/' + id.slice(2) + '.tsx')
-      return require(id.startsWith('../') ? id.slice(1) + '.ts' : id)
+      if (id === '../model-brand') return load('./model-brand.tsx')
+      if (id.startsWith('../')) return require(id.endsWith('.ts') ? id.slice(1) : id.slice(1) + '.ts')
+      return require(id)
     })
     return exports
   }

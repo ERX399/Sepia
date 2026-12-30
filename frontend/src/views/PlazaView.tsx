@@ -57,6 +57,13 @@ import { formatRequestDateTime } from '../analytics'
 import { currencyCode } from '../display-format.ts'
 
 const METADATA_SYNC_PATH = '/api/v1/models/metadata/sync'
+const DEFAULT_FILTERS = {
+  query: '', kind: 'all' as const, groupId: 'all', providerId: 'all',
+  availableOnly: true, routableOnly: false,
+}
+const ALL_MODEL_FILTERS = { ...DEFAULT_FILTERS, availableOnly: false }
+const filterKeys = Object.keys(DEFAULT_FILTERS) as (keyof PlazaFilters)[]
+
 const metadataSyncRunning = (job: MetadataSyncJob) => job.phase === 'fetching' || job.phase === 'writing'
 type SyncState = {
   id: number
@@ -222,12 +229,12 @@ export function PlazaView() {
   const reporter = useRef({ t, notify })
   useLayoutEffect(() => { reporter.current = { t, notify } }, [t, notify])
   useLayoutEffect(() => () => { ++syncId.current }, [])
-  const [query, setQuery] = useState('')
-  const [kind, setKind] = useState<'all' | PlazaKind>('all')
-  const [groupId, setGroupId] = useState('all')
-  const [providerId, setProviderId] = useState('all')
-  const [availableOnly, setAvailableOnly] = useState(true)
-  const [routableOnly, setRoutableOnly] = useState(false)
+  const [query, setQuery] = useState(DEFAULT_FILTERS.query)
+  const [kind, setKind] = useState<'all' | PlazaKind>(DEFAULT_FILTERS.kind)
+  const [groupId, setGroupId] = useState(DEFAULT_FILTERS.groupId)
+  const [providerId, setProviderId] = useState(DEFAULT_FILTERS.providerId)
+  const [availableOnly, setAvailableOnly] = useState(DEFAULT_FILTERS.availableOnly)
+  const [routableOnly, setRoutableOnly] = useState(DEFAULT_FILTERS.routableOnly)
   const [layout, setLayout] = useState<'grid' | 'list'>('grid')
   const [groupBy, setGroupBy] = useState<'family' | 'vendor'>('family')
   const [page, setPage] = useState(1)
@@ -414,10 +421,7 @@ export function PlazaView() {
   const matchedRoute = variant && routeForModel(routes, variant.model)
   const currentChannel = readChannelPriceTarget(variant?.channels ?? [], priceTarget?.channel ?? null)
   const visibleDetailChannels = variant?.channels ?? []
-  const hasCustomFilters = Boolean(
-    query || kind !== 'all' || groupId !== 'all' || providerId !== 'all'
-      || routableOnly || availableOnly,
-  )
+  const hasCustomFilters = filterKeys.some(key => filters[key] !== DEFAULT_FILTERS[key])
   const resetPage = useCallback(<Value,>(setter: (value: Value) => void) => (value: Value) => {
     setter(value)
     setPage(1)
@@ -441,13 +445,13 @@ export function PlazaView() {
 
   const kindLabel = (value: PlazaKind) => t(kindKeys[value])
 
-  const resetFilters = (nextProviderId = 'all') => {
-    setQuery('')
-    setKind('all')
-    setGroupId('all')
-    setProviderId(nextProviderId)
-    setAvailableOnly(false)
-    setRoutableOnly(false)
+  const resetFilters = (next = DEFAULT_FILTERS) => {
+    setQuery(next.query)
+    setKind(next.kind)
+    setGroupId(next.groupId)
+    setProviderId(next.providerId)
+    setAvailableOnly(next.availableOnly)
+    setRoutableOnly(next.routableOnly)
     setPage(1)
   }
 
@@ -713,11 +717,19 @@ export function PlazaView() {
             <div className="empty-state glass-panel">
               <Wand2 size={22} />
               <strong>{t(models.length ? 'plazaEmpty' : 'noProvidersYet')}</strong>
-              <p>{t(models.length ? 'plazaEmptyFilteredHint' : 'plazaNoChannelModels')}</p>
-              {models.length > 0 && hasCustomFilters && (
-                <button type="button" className="button secondary" onClick={() => resetFilters()}>
-                  <X size={14} />
-                  {t('clearFilters')}
+              {!models.length ? (
+                <p>{t('plazaNoChannelModels')}</p>
+              ) : hasCustomFilters ? (
+                <>
+                  <p>{t('plazaEmptyFilteredHint')}</p>
+                  <button type="button" className="button secondary" onClick={() => resetFilters()}>
+                    <X size={14} />
+                    {t('clearFilters')}
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="button secondary" onClick={() => resetFilters(ALL_MODEL_FILTERS)}>
+                  {t('allModels')}
                 </button>
               )}
             </div>
@@ -818,7 +830,7 @@ export function PlazaView() {
                   className="button text-button"
                   disabled={!provider.modelsList.length}
                   onClick={() => {
-                    resetFilters(String(provider.id))
+                    resetFilters({ ...ALL_MODEL_FILTERS, providerId: String(provider.id) })
                     setTab('models')
                   }}
                 >
