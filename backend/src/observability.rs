@@ -1,5 +1,5 @@
 use crate::{ProviderProtocol, Store, database::DatabaseKind};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::Row;
 use uuid::Uuid;
@@ -166,6 +166,14 @@ fn database_tokens(value: u64) -> Result<i64, String> {
     i64::try_from(value).map_err(|_| "token usage exceeds the database limit".into())
 }
 
+fn request_now() -> DateTime<Utc> {
+    #[cfg(test)]
+    if let Ok(now) = usage_rollup_tests::NOW.try_with(std::cell::Cell::get) {
+        return now;
+    }
+    Utc::now()
+}
+
 impl Store {
     /// Startup recovery: a gateway restart drops every in-flight realtime
     /// session's guard without its terminal write. Mark the orphans
@@ -283,8 +291,9 @@ impl Store {
         protocol: ProviderProtocol,
         model: &str,
     ) -> Result<String, String> {
-        sqlx::query("INSERT INTO requests (id, client_key_id, protocol, model, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)").bind(id).bind(client_key_id).bind(protocol.as_str()).bind(model).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(id.to_string())
+        let created_at = request_now();
+        self.insert_pending_at(id, client_key_id, protocol, model, created_at)
+            .await
     }
     pub async fn begin_request(
         &self,
@@ -293,9 +302,55 @@ impl Store {
         model: &str,
     ) -> Result<String, String> {
         let id = Uuid::new_v4().to_string();
-        sqlx::query("INSERT INTO requests (id, client_key_id, protocol, model, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)").bind(&id).bind(client_key_id).bind(protocol.as_str()).bind(model).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
-        Ok(id)
+        let created_at = request_now();
+        self.insert_pending_at(&id, client_key_id, protocol, model, created_at)
+            .await
     }
+    async fn insert_pending_at(
+        &self,
+        id: &str,
+        client_key_id: i64,
+        protocol: ProviderProtocol,
+        model: &str,
+        created_at: DateTime<Utc>,
+    ) -> Result<String, String> {
+        use crate::rollup::{hour_key, remember_dirty_hours};
+
+        let original_hour = hour_key(created_at);
+        #[cfg(test)]
+        if usage_rollup_tests::NOW.try_with(|_| ()).is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO requests (id, client_key_id, protocol, model, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)")
+            .bind(id)
+            .bind(client_key_id)
+            .bind(protocol.as_str())
+            .bind(model)
+            .bind(created_at.to_rfc3339())
+            .execute(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        if usage_rollup_tests::INSERTED
+            .try_with(|signal| signal.notify_one())
+            .is_ok()
+        {
+            tokio::task::yield_now().await;
+        }
+        // The rollup may have covered this hour while we waited for the writer.
+        // Its lock precedes the write transaction, so never take it here.
+        if original_hour < hour_key(request_now()) {
+            remember_dirty_hours(&mut tx, self.pool.kind(), [original_hour]).await?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(id.to_owned())
+    }
+
     pub async fn set_request_route(&self, request_id: &str, route: &str) -> Result<(), String> {
         sqlx::query("UPDATE requests SET route = ? WHERE id = ?")
             .bind(route)
@@ -1132,5 +1187,194 @@ fn audit_row(row: sqlx::any::AnyRow) -> McpAuditRecord {
         args_summary: row.get("args_summary"),
         client_ip: row.get("client_ip"),
         created_at: row.get("created_at"),
+    }
+}
+
+#[cfg(test)]
+mod usage_rollup_tests {
+    use super::*;
+    use crate::rollup::hour_key;
+    use chrono::{Duration, DurationRound};
+    use std::cell::Cell;
+
+    tokio::task_local! {
+        pub(super) static NOW: Cell<DateTime<Utc>>;
+    }
+
+    tokio::task_local! {
+        pub(super) static INSERTED: std::sync::Arc<tokio::sync::Notify>;
+    }
+
+    async fn fixture() -> (tempfile::TempDir, Store, DateTime<Utc>) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&dir.path().join("usage.db")).await.unwrap();
+        let hour = Utc::now().duration_trunc(Duration::hours(1)).unwrap() - Duration::hours(2);
+        sqlx::query("INSERT INTO client_keys (id, token_hash, name, models, token_limit, max_amount_micros, rpm, tpm) VALUES (1, '', 'client', '[]', 0, 0, 0, 0)")
+            .execute(&store.pool).await.unwrap();
+        sqlx::query("INSERT INTO requests (id, client_key_id, protocol, model, status, created_at, input_tokens, output_tokens, cost_micros, priced) VALUES ('control', 1, 'openai', 'm', 'success', ?, 10, 5, 7, 1)")
+            .bind((hour + Duration::minutes(1)).to_rfc3339())
+            .execute(&store.pool).await.unwrap();
+        (dir, store, hour)
+    }
+
+    async fn dirty(store: &Store, hour: DateTime<Utc>) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly_dirty WHERE hour = ?")
+            .bind(hour_key(hour))
+            .fetch_one(&store.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn cover_hour(store: &Store, hour: DateTime<Utc>) {
+        while store.maintain_usage_rollup_step().await.unwrap() {}
+        let start: String =
+            sqlx::query_scalar("SELECT value FROM usage_rollup_meta WHERE key = 'history_through'")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(start, hour_key(hour));
+        assert_eq!(dirty(store, hour).await, 0);
+        let count: i64 = sqlx::query_scalar(
+            "SELECT requests FROM usage_hourly WHERE dimension = 'model' AND hour = ?",
+        )
+        .bind(hour_key(hour))
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    async fn check_totals(store: &Store, hour: DateTime<Utc>, pending: i64) {
+        let from = hour.to_rfc3339();
+        let to = (hour + Duration::hours(1)).to_rfc3339();
+        let (count, input, output, cost): (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), SUM(input_tokens), SUM(output_tokens), SUM(cost_micros) FROM requests WHERE created_at >= ? AND created_at < ?",
+        ).bind(&from).bind(&to).fetch_one(&store.pool).await.unwrap();
+        assert_eq!(count, 2);
+        let usage = store
+            .usage_for("custom", "model", Some(&from), Some(&to), None)
+            .await
+            .unwrap();
+        assert_eq!(usage["totals"]["requests"], count);
+        assert_eq!(usage["totals"]["cost_micros"], cost);
+        let totals = store
+            .analytics_for("custom", Some(&from), Some(&to), None)
+            .await
+            .unwrap();
+        assert_eq!(totals["requests"], count);
+        assert_eq!(totals["in_flight"], pending);
+        assert_eq!(totals["input_tokens"], input);
+        assert_eq!(totals["output_tokens"], output);
+        assert_eq!(totals["cost_micros"], cost);
+        assert_eq!(dirty(store, hour).await, pending);
+    }
+
+    #[tokio::test]
+    async fn both_request_entries_repair_an_hour_rolled_while_waiting() {
+        for supplied in [true, false] {
+            let (_dir, store, hour) = fixture().await;
+            let end = hour + Duration::hours(1);
+            NOW.scope(Cell::new(end - Duration::milliseconds(1)), async {
+                let request = async {
+                    if supplied {
+                        store
+                            .begin_request_with_id("late", 1, ProviderProtocol::OpenAI, "m")
+                            .await
+                    } else {
+                        store.begin_request(1, ProviderProtocol::OpenAI, "m").await
+                    }
+                };
+                tokio::pin!(request);
+                // Stop after capturing created_at, before acquiring a connection.
+                assert!(futures_util::poll!(&mut request).is_pending());
+                cover_hour(&store, hour).await;
+                NOW.with(|now| now.set(end));
+                let id = request.await.unwrap();
+                if supplied {
+                    assert_eq!(id, "late");
+                } else {
+                    assert!(Uuid::parse_str(&id).is_ok());
+                }
+                assert_eq!(dirty(&store, hour).await, 1);
+                check_totals(&store, hour, 1).await;
+                store
+                    .finish_request_with_cost(&id, "success", 3, 2, Some(11), 1)
+                    .await
+                    .unwrap();
+                check_totals(&store, hour, 0).await;
+                check_totals(&store, hour, 0).await;
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_late_marker_rolls_back_the_pending_request() {
+        let (_dir, store, hour) = fixture().await;
+        cover_hour(&store, hour).await;
+        sqlx::query("CREATE TRIGGER fail_marker BEFORE INSERT ON usage_hourly_dirty BEGIN SELECT RAISE(ABORT, 'marker failed'); END")
+            .execute(&store.pool).await.unwrap();
+        let error = store
+            .insert_pending_at("late", 1, ProviderProtocol::OpenAI, "m", hour)
+            .await
+            .unwrap_err();
+        assert!(error.contains("marker failed"));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM requests WHERE id = 'late'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        cover_hour(&store, hour).await;
+    }
+
+    #[tokio::test]
+    async fn rollup_started_during_insert_sees_the_pending_row() {
+        let (_dir, store, hour) = fixture().await;
+        let inserted = std::sync::Arc::new(tokio::sync::Notify::new());
+        let request = INSERTED.scope(
+            inserted.clone(),
+            NOW.scope(
+                Cell::new(hour),
+                store.begin_request(1, ProviderProtocol::OpenAI, "m"),
+            ),
+        );
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            _ = &mut request => panic!("insert did not pause"),
+            () = inserted.notified() => {}
+        }
+        let step = store.maintain_usage_rollup_step();
+        tokio::pin!(step);
+        assert!(futures_util::poll!(&mut step).is_pending());
+        assert!(store.rollup_lock.try_lock().is_err());
+        // The writer must be able to finish even with the rollup lock held.
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut request)
+            .await
+            .unwrap()
+            .unwrap();
+        step.await.unwrap();
+        while store.maintain_usage_rollup_step().await.unwrap() {}
+        assert_eq!(dirty(&store, hour).await, 1);
+        check_totals(&store, hour, 1).await;
+    }
+
+    #[tokio::test]
+    async fn same_hour_needs_no_marker_and_late_writes_share_one_across_midnight() {
+        let (_dir, store, _) = fixture().await;
+        let midnight = Utc::now().duration_trunc(Duration::days(1)).unwrap();
+        let before = midnight - Duration::seconds(1);
+        NOW.scope(Cell::new(midnight), async {
+            let insert = |id: &'static str, at| {
+                store.insert_pending_at(id, 1, ProviderProtocol::OpenAI, "m", at)
+            };
+            insert("current", midnight).await.unwrap();
+            assert_eq!(dirty(&store, midnight).await, 0);
+            insert("first", before).await.unwrap();
+            insert("second", before).await.unwrap();
+            assert!(insert("first", before).await.is_err());
+            assert_eq!(dirty(&store, before).await, 1);
+        })
+        .await;
     }
 }
