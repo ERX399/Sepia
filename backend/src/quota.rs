@@ -27,6 +27,34 @@ pub(crate) fn is_quota_denial(message: &str) -> bool {
     )
 }
 
+#[derive(Debug)]
+pub(crate) enum BindError {
+    Denied(&'static str),
+    Internal(String),
+}
+
+impl From<String> for BindError {
+    fn from(message: String) -> Self {
+        Self::Internal(message)
+    }
+}
+
+impl BindError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Denied(message) => message.into(),
+            Self::Internal(message) => message,
+        }
+    }
+}
+
+pub(crate) enum Binding {
+    Estimated,
+    UnboundedRealtime,
+}
+
+// Return the matching policy from this same transaction so an unbounded
+// session cannot slip through on the strength of an earlier policy read.
 async fn check_model_quota(
     connection: &mut crate::database::DatabaseTransaction<'_>,
     key_id: i64,
@@ -34,7 +62,7 @@ async fn check_model_quota(
     period: &str,
     tokens: i64,
     own_tokens: Option<i64>,
-) -> Result<(), String> {
+) -> Result<Option<crate::policy::ModelQuota>, BindError> {
     let policy = sqlx::query_scalar::<_, String>(
         "SELECT model_quotas FROM client_key_policies WHERE client_key_id = ?",
     )
@@ -58,16 +86,17 @@ async fn check_model_quota(
     let (requests, used) = usage.unwrap_or_default();
     let requests = requests - i64::from(own_tokens.is_some());
     let used = used - own_tokens.unwrap_or(0);
+    let quota = quotas.get(model).copied();
     if requests.checked_add(1).is_none()
         || used.checked_add(tokens).is_none()
-        || quotas.get(model).is_some_and(|quota| {
+        || quota.is_some_and(|quota| {
             quota.rpm > 0 && requests >= quota.rpm
                 || quota.tpm > 0 && used as i128 + tokens as i128 > quota.tpm as i128
         })
     {
-        return Err("model quota exceeded".into());
+        return Err(BindError::Denied("model quota exceeded"));
     }
-    Ok(())
+    Ok(quota)
 }
 
 /// Billing terms captured atomically when an upstream attempt is admitted.
@@ -319,7 +348,9 @@ impl Store {
             return Err("quota exceeded".into());
         }
         if let Some(model) = model {
-            check_model_quota(&mut tx, key_id, model, &period, tokens, None).await?;
+            check_model_quota(&mut tx, key_id, model, &period, tokens, None)
+                .await
+                .map_err(BindError::into_message)?;
         }
         let day = now.format("%Y%m%d").to_string();
         sqlx::query(
@@ -366,6 +397,18 @@ impl Store {
         provider_id: i64,
         model: &str,
     ) -> Result<ModelPricing, String> {
+        self.bind_quota_model(reservation, provider_id, model, Binding::Estimated)
+            .await
+            .map_err(BindError::into_message)
+    }
+
+    pub(crate) async fn bind_quota_model(
+        &self,
+        reservation: &str,
+        provider_id: i64,
+        model: &str,
+        binding: Binding,
+    ) -> Result<ModelPricing, BindError> {
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -381,7 +424,7 @@ impl Store {
         let created = chrono::DateTime::parse_from_rfc3339(&row.get::<String, _>("created_at"))
             .map_err(|e| e.to_string())?;
         let period = created.format("%Y%m%d%H%M").to_string();
-        check_model_quota(
+        let quota = check_model_quota(
             &mut tx,
             key_id,
             model,
@@ -394,6 +437,15 @@ impl Store {
         let old_cost: i64 = row.get("amount_micros");
         let mut cost = 0;
         let limit: i64 = row.get("max_amount_micros");
+        // A generic socket has no enforceable upper bound on future usage.
+        // Its initial placeholder is only for key-wide admission.
+        if matches!(binding, Binding::UnboundedRealtime)
+            && (limit > 0 || quota.is_some_and(|q| q.tpm > 0))
+        {
+            return Err(BindError::Denied(
+                "realtime usage cannot be bounded by quota",
+            ));
+        }
         let pricing = model_pricing(&mut tx, Some(provider_id), model).await?;
         if limit > 0 {
             cost = pricing.estimate(row.get("input_estimate"), row.get("output_estimate"))?;
@@ -406,7 +458,7 @@ impl Store {
             .await
             .map_err(|e| e.to_string())?;
             if spent as i128 - old_cost as i128 + cost as i128 > limit as i128 {
-                return Err("amount quota exceeded".into());
+                return Err(BindError::Denied("amount quota exceeded"));
             }
         }
         if !same_model {

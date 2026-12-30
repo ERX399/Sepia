@@ -19,16 +19,17 @@ use heartbeat::{Heartbeat, RealtimeLimits};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{sync::Mutex, time::timeout};
+use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Message};
 
 use crate::{
     ProviderProtocol,
+    quota::{BindError, Binding, ModelPricing},
     rewrite::{self, RewriteConfig},
     server::{
         AppState, ProtocolCredential, error, extract_credential, model_allowed, route_for_model,
@@ -39,6 +40,86 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HANDSHAKE_FRAMES: usize = 1024;
 const STORE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
+const MAX_METERED_RESPONSES: usize = 4096;
+const METERING_LIMIT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+const MAX_RESPONSE_ID_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Usage {
+    input: u64,
+    output: u64,
+    cached: u64,
+}
+
+impl Usage {
+    fn parse(usage: &Value) -> Option<Self> {
+        let input = usage.get("input_tokens")?.as_u64()?;
+        let output = usage.get("output_tokens")?.as_u64()?;
+        let cached = match usage
+            .get("input_token_details")
+            .or_else(|| usage.get("input_tokens_details"))
+        {
+            None => 0,
+            Some(details) => match details.as_object()?.get("cached_tokens") {
+                None => 0,
+                Some(count) => count.as_u64()?,
+            },
+        };
+        (cached <= input).then_some(Self {
+            input,
+            output,
+            cached,
+        })
+    }
+}
+
+#[derive(Debug, Default)]
+struct SessionUsage {
+    responses: HashMap<String, Usage>,
+    total: Usage,
+    incomplete: bool,
+}
+
+impl SessionUsage {
+    // Only upstream response.done events carry a final, per-response count.
+    // Never evict an ID and risk charging a replay a second time.
+    fn record(&mut self, response: &Value) {
+        let id = response
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| id.len() <= MAX_RESPONSE_ID_BYTES && !id.trim().is_empty());
+        let (Some(id), Some(usage)) = (id, Usage::parse(&response["usage"])) else {
+            self.incomplete = true;
+            return;
+        };
+        if let Some(previous) = self.responses.get(id) {
+            self.incomplete |= previous != &usage;
+            return;
+        }
+        // The lifecycle stores input + output as one signed database count.
+        let remaining = i64::MAX as u64 - self.total.input - self.total.output;
+        if self.at_capacity() || usage.input > remaining || usage.output > remaining - usage.input {
+            self.incomplete = true;
+            return;
+        }
+        self.total.input += usage.input;
+        self.total.output += usage.output;
+        self.total.cached += usage.cached;
+        self.responses.insert(id.to_owned(), usage);
+    }
+
+    fn at_capacity(&self) -> bool {
+        self.responses.len() >= MAX_METERED_RESPONSES
+    }
+
+    fn charge(&self, pricing: ModelPricing) -> Option<i64> {
+        // Incomplete coverage never erases the price of confirmed responses.
+        if self.responses.is_empty() {
+            return None;
+        }
+        pricing.charge(self.total.input, self.total.output, self.total.cached, 0)
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct RealtimeQuery {
@@ -54,13 +135,19 @@ enum SessionState {
     Closed,
 }
 
-#[derive(Clone, Debug)]
-struct SessionSummary {
+// The guard and both forwarding directions share one meter. No lock spans
+// an await, and cancellation can snapshot it synchronously.
+pub(crate) type SharedSession = Arc<std::sync::Mutex<SessionSummary>>;
+
+#[derive(Debug)]
+pub(crate) struct SessionSummary {
     session_id: String,
     request_id: String,
     protocol: String,
     model: String,
     provider_id: i64,
+    pricing: ModelPricing,
+    usage: SessionUsage,
     started: Instant,
     state: SessionState,
     client_to_upstream_frames: u64,
@@ -78,6 +165,7 @@ impl SessionSummary {
         protocol: String,
         model: String,
         provider_id: i64,
+        pricing: ModelPricing,
     ) -> Self {
         Self {
             session_id,
@@ -85,6 +173,8 @@ impl SessionSummary {
             protocol,
             model,
             provider_id,
+            pricing,
+            usage: SessionUsage::default(),
             started: Instant::now(),
             state: SessionState::Handshaking,
             client_to_upstream_frames: 0,
@@ -92,7 +182,7 @@ impl SessionSummary {
             client_to_upstream_bytes: 0,
             upstream_to_client_bytes: 0,
             sent_side_effect: false,
-            close_reason: "closed",
+            close_reason: "cancelled",
         }
     }
 
@@ -112,6 +202,73 @@ impl SessionSummary {
     fn finish(&mut self, reason: &'static str) {
         self.state = SessionState::Closed;
         self.close_reason = reason;
+    }
+
+    fn status(&self) -> &'static str {
+        match self.state {
+            SessionState::Closed if self.close_reason == "closed" => "success",
+            SessionState::Closed => "failed",
+            _ => "cancelled",
+        }
+    }
+
+    pub(crate) fn settlement(&self) -> Settlement {
+        Settlement {
+            status: self.status(),
+            reason: self.close_reason,
+            session_id: self.session_id.clone(),
+            counters: crate::observability::RealtimeCounters {
+                client_to_upstream_frames: self.client_to_upstream_frames,
+                upstream_to_client_frames: self.upstream_to_client_frames,
+                client_to_upstream_bytes: self.client_to_upstream_bytes,
+                upstream_to_client_bytes: self.upstream_to_client_bytes,
+            },
+            input_tokens: self.usage.total.input,
+            output_tokens: self.usage.total.output,
+            cached_tokens: self.usage.total.cached,
+            cost_micros: self.usage.charge(self.pricing),
+            incomplete: self.usage.incomplete,
+        }
+    }
+}
+
+pub(crate) struct Settlement {
+    pub status: &'static str,
+    reason: &'static str,
+    session_id: String,
+    counters: crate::observability::RealtimeCounters,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    cached_tokens: u64,
+    pub cost_micros: Option<i64>,
+    incomplete: bool,
+}
+
+impl Settlement {
+    pub(crate) async fn finish_on(
+        &self,
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        request_id: &str,
+    ) -> Result<(), String> {
+        if self.cached_tokens > 0 || self.incomplete {
+            // Keep the confirmed amount, but don't report full pricing coverage
+            // for a partially metered session.
+            sqlx::query("UPDATE requests SET cached_tokens = ?, priced = ? WHERE id = ?")
+                .bind(i64::try_from(self.cached_tokens).map_err(|_| "invalid cache usage")?)
+                .bind(i64::from(self.cost_micros.is_some() && !self.incomplete))
+                .bind(request_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        crate::Store::finish_realtime_session_on(
+            tx,
+            &self.session_id,
+            self.status,
+            self.reason,
+            self.counters,
+        )
+        .await
     }
 }
 
@@ -294,31 +451,20 @@ pub async fn realtime_upgrade(
         guard.reject("failed").await;
         return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
     }
-    let session_id = uuid::Uuid::new_v4().to_string();
-    if state
-        .store
-        .begin_realtime_session(
-            &session_id,
-            &request_id,
-            "websocket",
-            "generic",
-            &model,
-            provider.id,
-        )
-        .await
-        .is_err()
+    let summary = match begin_session(
+        &state.store,
+        &guard,
+        request_id,
+        model,
+        provider.id,
+        &upstream_model,
+    )
+    .await
     {
-        // The reservation was taken; the request ends like any failure after
-        // admission (`failed`), with the stored status the console and the
-        // replica backfill know.
-        let _ = guard.complete("failed", 0, 0, Some(0)).await;
-        return error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "realtime observability unavailable",
-        );
-    }
-    let summary = SessionSummary::new(session_id, request_id, "generic".into(), model, provider.id);
-    let summary = Arc::new(Mutex::new(summary));
+        Ok(summary) => summary,
+        Err(response) => return *response,
+    };
+    let summary = guard.track_realtime(summary);
     let activity = state.maintenance().track();
     let handshake_timeout =
         std::time::Duration::from_secs(snapshot.connect_timeout_seconds.clamp(1, 120));
@@ -383,6 +529,74 @@ fn prepare_realtime_rewrite(
     Ok((model, headers))
 }
 
+async fn finish_admission(guard: &crate::lifecycle::RequestGuard, status: &str) {
+    if let Err(cause) = guard.complete(status, 0, 0, None).await {
+        eprintln!(
+            "realtime admission settlement failed for {}: {cause}",
+            guard.reservation()
+        );
+    }
+}
+
+async fn begin_session(
+    store: &crate::Store,
+    guard: &crate::lifecycle::RequestGuard,
+    request_id: String,
+    model: String,
+    provider_id: i64,
+    upstream_model: &str,
+) -> Result<SessionSummary, Box<Response>> {
+    let pricing = match store
+        .bind_quota_model(
+            guard.reservation(),
+            provider_id,
+            upstream_model,
+            Binding::UnboundedRealtime,
+        )
+        .await
+    {
+        Ok(pricing) => pricing,
+        Err(BindError::Denied(message)) => {
+            finish_admission(guard, "quota_denied").await;
+            return Err(Box::new(error(StatusCode::TOO_MANY_REQUESTS, message)));
+        }
+        Err(BindError::Internal(_)) => {
+            finish_admission(guard, "failed").await;
+            return Err(Box::new(error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "quota unavailable",
+            )));
+        }
+    };
+    let session_id = uuid::Uuid::new_v4().to_string();
+    if store
+        .begin_realtime_session(
+            &session_id,
+            &request_id,
+            "websocket",
+            "generic",
+            &model,
+            provider_id,
+        )
+        .await
+        .is_err()
+    {
+        finish_admission(guard, "failed").await;
+        return Err(Box::new(error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "realtime observability unavailable",
+        )));
+    }
+    Ok(SessionSummary::new(
+        session_id,
+        request_id,
+        "generic".into(),
+        model,
+        provider_id,
+        pricing,
+    ))
+}
+
 fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, String> {
     let endpoint = endpoint.trim_end_matches('/');
     let path = path.trim();
@@ -435,7 +649,7 @@ async fn run_session(
     state: AppState,
     client: (axum::extract::ws::WebSocket, ReadProgress),
     plan: RealtimeHandshakePlan,
-    summary: Arc<Mutex<SessionSummary>>,
+    summary: SharedSession,
     guard: crate::lifecycle::RequestGuard,
     _activity: crate::maintenance::Activity,
     handshake_timeout: std::time::Duration,
@@ -452,14 +666,14 @@ async fn run_session(
         limits,
     )
     .await;
-    finish_session(&state.store, &summary, guard, reason).await;
+    finish_session(&summary, guard, reason).await;
 }
 
 async fn drive_session(
     store: &crate::Store,
     (client_socket, client_reads): (axum::extract::ws::WebSocket, ReadProgress),
     plan: RealtimeHandshakePlan,
-    summary: &Mutex<SessionSummary>,
+    summary: &SharedSession,
     handshake_timeout: Duration,
     limits: RealtimeLimits,
 ) -> &'static str {
@@ -526,7 +740,7 @@ async fn drive_session(
         }
     };
     let session_id = {
-        let mut summary = summary.lock().await;
+        let mut summary = summary.lock().unwrap();
         summary.state = SessionState::Open;
         summary.session_id.clone()
     };
@@ -565,6 +779,7 @@ enum ForwardEnd {
     UpstreamReadError,
     ClientWriteError,
     UpstreamEof,
+    MeteringLimit,
 }
 
 impl ForwardEnd {
@@ -581,6 +796,7 @@ impl ForwardEnd {
             Self::UpstreamReadError => "upstream_read_error",
             Self::ClientWriteError => "client_write_error",
             Self::UpstreamEof => "upstream_eof",
+            Self::MeteringLimit => "metering_limit",
         }
     }
 }
@@ -620,18 +836,14 @@ enum Direction {
 
 struct Forwarding<'a> {
     store: &'a crate::Store,
-    summary: &'a Mutex<SessionSummary>,
+    summary: &'a SharedSession,
     client: Heartbeat,
     upstream: Heartbeat,
     limits: RealtimeLimits,
 }
 
 impl<'a> Forwarding<'a> {
-    fn new(
-        store: &'a crate::Store,
-        summary: &'a Mutex<SessionSummary>,
-        limits: RealtimeLimits,
-    ) -> Self {
+    fn new(store: &'a crate::Store, summary: &'a SharedSession, limits: RealtimeLimits) -> Self {
         Self {
             store,
             summary,
@@ -639,6 +851,14 @@ impl<'a> Forwarding<'a> {
             upstream: Heartbeat::new(limits),
             limits,
         }
+    }
+
+    fn at_capacity(&self) -> bool {
+        self.summary
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .usage
+            .at_capacity()
     }
 
     // Each direction has exclusive access to its destination sink, including probes.
@@ -671,6 +891,7 @@ impl<'a> Forwarding<'a> {
                 ClientWriteTimeout,
             ),
         };
+        let metering = matches!(direction, Direction::ToClient);
         loop {
             tokio::task::consume_budget().await;
             // Recheck before reading so sustained one-way traffic cannot starve a probe.
@@ -683,6 +904,9 @@ impl<'a> Forwarding<'a> {
                     _ = target.probe_due() => continue,
                 };
                 let message = match frame {
+                    None if matches!(direction, Direction::ToUpstream) && self.at_capacity() => {
+                        return MeteringLimit;
+                    }
                     None => return eof,
                     Some(Err(_)) => return read_error,
                     Some(Ok(Message::Close(_))) => return closed,
@@ -699,7 +923,14 @@ impl<'a> Forwarding<'a> {
                 (message, false)
             };
             let bytes = message.len();
-            let metadata = (!probe).then(|| frame_metadata(&message));
+            // Only upstream frames carry metered `response.done` usage.
+            let metadata =
+                (!probe).then(|| frame_metadata(&message, metering.then_some(self.summary)));
+            let at_capacity = self.at_capacity();
+            if at_capacity && !metering && !probe {
+                // The meter is full: keep listening for Close, forward nothing.
+                continue;
+            }
             source.pause();
             if !probe && let Message::Ping(payload) = &message {
                 // Keep the source paused while waiting for space. Register
@@ -707,7 +938,18 @@ impl<'a> Forwarding<'a> {
                 target.forwarding_ping(payload).await;
             }
             *writing = true;
-            match timeout(self.limits.write, sink.send(message)).await {
+            let send = timeout(self.limits.write, sink.send(message));
+            // Confirmed usage is already metered: a stalled client cannot hold
+            // the reservation open or make us read another upstream frame.
+            let sent = if at_capacity {
+                match timeout(METERING_LIMIT_SEND_TIMEOUT, send).await {
+                    Ok(sent) => sent,
+                    Err(_) => return MeteringLimit,
+                }
+            } else {
+                send.await
+            };
+            match sent {
                 Ok(Ok(())) => *writing = false,
                 Ok(Err(_)) => return write_error,
                 Err(_) => {
@@ -718,7 +960,7 @@ impl<'a> Forwarding<'a> {
             }
             if let Some((frame_type, event_type, preview)) = metadata {
                 let (sequence, session_id, direction) = {
-                    let mut summary = self.summary.lock().await;
+                    let mut summary = self.summary.lock().unwrap();
                     let (sequence, label) = match direction {
                         Direction::ToUpstream => {
                             (summary.note_client_frame(bytes), "client_to_upstream")
@@ -749,6 +991,9 @@ impl<'a> Forwarding<'a> {
                 target.flushed();
             }
             source.resume();
+            if at_capacity {
+                return MeteringLimit;
+            }
         }
     }
 }
@@ -816,66 +1061,56 @@ async fn forward_session<C, U, S: futures_util::Sink<ClientMessage> + Unpin>(
 }
 
 async fn finish_session(
-    store: &crate::Store,
-    summary: &Arc<Mutex<SessionSummary>>,
+    shared: &SharedSession,
     guard: crate::lifecycle::RequestGuard,
     reason: &'static str,
 ) {
-    let summary = {
-        let mut summary = summary.lock().await;
+    let report = {
+        let mut summary = shared.lock().unwrap();
         summary.finish(reason);
-        summary.clone()
-    };
-    let status = if reason == "closed" {
-        "success"
-    } else {
-        "failed"
-    };
-    eprintln!(
-        "realtime session {} protocol={} model={} provider={} status={} reason={} duration_ms={} c2u_frames={} u2c_frames={} c2u_bytes={} u2c_bytes={} side_effect={}",
-        summary.request_id,
-        summary.protocol,
-        summary.model,
-        summary.provider_id,
-        status,
-        summary.close_reason,
-        summary.started.elapsed().as_millis(),
-        summary.client_to_upstream_frames,
-        summary.upstream_to_client_frames,
-        summary.client_to_upstream_bytes,
-        summary.upstream_to_client_bytes,
-        summary.sent_side_effect,
-    );
-    if store
-        .finish_realtime_session(
-            &summary.session_id,
-            status,
+        format!(
+            "realtime session {} protocol={} model={} provider={} status={} reason={} duration_ms={} c2u_frames={} u2c_frames={} c2u_bytes={} u2c_bytes={} side_effect={} usage_incomplete={}",
+            summary.request_id,
+            summary.protocol,
+            summary.model,
+            summary.provider_id,
+            summary.status(),
             summary.close_reason,
-            crate::observability::RealtimeCounters {
-                client_to_upstream_frames: summary.client_to_upstream_frames,
-                upstream_to_client_frames: summary.upstream_to_client_frames,
-                client_to_upstream_bytes: summary.client_to_upstream_bytes,
-                upstream_to_client_bytes: summary.upstream_to_client_bytes,
-            },
+            summary.started.elapsed().as_millis(),
+            summary.client_to_upstream_frames,
+            summary.upstream_to_client_frames,
+            summary.client_to_upstream_bytes,
+            summary.upstream_to_client_bytes,
+            summary.sent_side_effect,
+            summary.usage.incomplete,
         )
-        .await
-        .is_err()
-    {
-        eprintln!("realtime_session_finish_failed");
-    }
-    if guard.complete(status, 0, 0, Some(0)).await.is_err() {
-        eprintln!("realtime_request_finish_failed");
+    };
+    let result = guard.complete_realtime().await;
+    // Schedule the retry on the same reservation before diagnostic I/O.
+    drop(guard);
+    match result {
+        Ok(()) => eprintln!("{report}"),
+        Err(cause) => eprintln!("{report} settlement failed: {cause}"),
     }
 }
 
-fn frame_metadata(message: &Message) -> (&'static str, Option<String>, Option<String>) {
+fn frame_metadata(
+    message: &Message,
+    session: Option<&SharedSession>,
+) -> (&'static str, Option<String>, Option<String>) {
     match message {
         Message::Text(text) => {
-            let value = text.to_string();
-            let event_type = serde_json::from_str::<Value>(&value)
-                .ok()
-                .and_then(|value| value.get("type").and_then(Value::as_str).map(str::to_owned));
-            let preview = value.chars().take(512).collect();
+            let event = serde_json::from_str::<Value>(text).ok();
+            let event_type = event
+                .as_ref()
+                .and_then(|v| v.get("type")?.as_str())
+                .map(str::to_owned);
+            if let (Some(session), Some("response.done"), Some(event)) =
+                (session, event_type.as_deref(), event)
+            {
+                session.lock().unwrap().usage.record(&event["response"]);
+            }
+            let preview = text.chars().take(512).collect();
             ("text", event_type, Some(preview))
         }
         Message::Binary(_) => ("binary", None, None),
@@ -889,6 +1124,11 @@ fn frame_metadata(message: &Message) -> (&'static str, Option<String>, Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        Store,
+        lifecycle::RequestGuard,
+        policy::{ClientPolicy, ModelQuota},
+    };
     use futures_util::{sink, stream};
     use tokio_tungstenite::connect_async;
 
@@ -906,10 +1146,525 @@ mod tests {
         }
     }
 
+    struct Admission {
+        store: Store,
+        client: i64,
+        provider: i64,
+    }
+
+    impl Admission {
+        async fn new(path: &std::path::Path) -> Self {
+            let store = Store::connect(&path.join("admission.db")).await.unwrap();
+            let client = store
+                .create_client_key(crate::UpsertClientKey {
+                    name: "listener".into(),
+                    models: vec!["alias".into()],
+                    token_limit: 0,
+                    max_amount_micros: 0,
+                    rpm: 0,
+                    tpm: 0,
+                    expires_at: None,
+                    secret: None,
+                })
+                .await
+                .unwrap()
+                .id;
+            let mut provider = 0;
+            for name in ["first", "selected"] {
+                provider = store
+                    .create_provider_without_keys(crate::NewProvider {
+                        name: name.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: format!("https://{name}.example.com"),
+                        models: vec!["audio".into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    })
+                    .await
+                    .unwrap()
+                    .id;
+                if name == "first" {
+                    store
+                        .set_model_price(provider, "audio", 9_000_000, 9_000_000, 0, 0)
+                        .await
+                        .unwrap();
+                }
+            }
+            Self {
+                store,
+                client,
+                provider,
+            }
+        }
+
+        async fn reserve(&self) -> RequestGuard {
+            let id = self
+                .store
+                .begin_request(self.client, ProviderProtocol::OpenAI, "alias")
+                .await
+                .unwrap();
+            let mut guard = RequestGuard::pending(self.store.clone(), id, Default::default());
+            guard.reserve(self.client, 1, 1).await.unwrap();
+            guard
+        }
+
+        async fn admit(&self, guard: &RequestGuard) -> Result<SessionSummary, Box<Response>> {
+            begin_session(
+                &self.store,
+                guard,
+                guard.reservation().into(),
+                "alias".into(),
+                self.provider,
+                "audio",
+            )
+            .await
+        }
+
+        async fn priced_session(&self) -> (SharedSession, RequestGuard) {
+            self.store
+                .set_model_price(self.provider, "audio", 2_000_000, 4_000_000, 1_000_000, 0)
+                .await
+                .unwrap();
+            let mut guard = self.reserve().await;
+            let summary = self.admit(&guard).await.unwrap();
+            (guard.track_realtime(summary), guard)
+        }
+
+        async fn assert_metered(&self, responses: i64, priced: bool) {
+            // Wait for any settlement scheduled by RequestGuard::drop.
+            let _drained = self
+                .store
+                .maintenance()
+                .enter(std::time::Duration::from_secs(3))
+                .await
+                .unwrap();
+            let row: (i64, i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT input_tokens, output_tokens, cached_tokens, cost_micros, priced FROM requests",
+            )
+            .fetch_one(&self.store.pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                row,
+                (
+                    7 * responses,
+                    3 * responses,
+                    2 * responses,
+                    24 * responses,
+                    i64::from(priced)
+                )
+            );
+            let bucket: (i64, i64) =
+                sqlx::query_as("SELECT requests, tokens FROM quota_model_usage")
+                    .fetch_one(&self.store.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(bucket, (1, 10 * responses));
+            self.assert_cleanup(1, 24 * responses).await;
+        }
+
+        async fn limits(&self, model: &str, rpm: i64, tpm: i64) {
+            let mut policy = ClientPolicy::default();
+            policy
+                .model_quotas
+                .insert(model.into(), ModelQuota { rpm, tpm });
+            self.store
+                .set_client_policy(self.client, &policy)
+                .await
+                .unwrap();
+        }
+
+        async fn assert_cleanup(&self, sessions: i64, amount: i64) {
+            let counts: (i64, i64, i64) = sqlx::query_as(
+                "SELECT (SELECT COUNT(*) FROM quota_reservations), (SELECT COUNT(*) FROM realtime_sessions),
+                 (SELECT SUM(amount_micros) FROM quota_usage)"
+            ).fetch_one(&self.store.pool).await.unwrap();
+            assert_eq!(counts, (0, sessions, amount));
+        }
+    }
+
+    #[tokio::test]
+    async fn realtime_binds_selected_model_before_session_creation() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = Admission::new(directory.path()).await;
+        let first = app.reserve().await;
+        let second = app.reserve().await;
+        // Both reservations must compete in the same minute, even across a clock boundary.
+        sqlx::query("UPDATE quota_reservations SET created_at = (SELECT MIN(created_at) FROM quota_reservations)")
+            .execute(&app.store.pool).await.unwrap();
+        app.limits("audio", 1, 0).await;
+        let (a, b) = tokio::join!(app.admit(&first), app.admit(&second));
+        let (summary, mut winner, rejected) = match (a, b) {
+            (Ok(s), Err(r)) => (s, first, r),
+            (Err(r), Ok(s)) => (s, second, r),
+            _ => panic!("expected exactly one admission"),
+        };
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(summary.model, "alias");
+        assert_eq!(summary.provider_id, app.provider);
+        assert_eq!(summary.pricing.charge(1, 1, 0, 0), None);
+        finish_session(
+            &winner.track_realtime(summary),
+            winner,
+            "upstream_handshake_failed",
+        )
+        .await;
+        let row: (String, i64, i64) =
+            sqlx::query_as("SELECT model, requests, tokens FROM quota_model_usage")
+                .fetch_one(&app.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, ("audio".into(), 1, 0));
+        app.assert_cleanup(1, 0).await;
+    }
+
+    #[tokio::test]
+    async fn unbounded_limits_and_admission_failures_release_reservations() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = Admission::new(directory.path()).await;
+        for (tpm, amount) in [(1, 0_i64), (100, 0), (0, 100), (0, 1)] {
+            let guard = app.reserve().await;
+            app.limits("audio", 0, tpm).await;
+            if amount == 1 {
+                app.store
+                    .set_model_price(app.provider, "audio", 1, 1, 0, 0)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query("UPDATE client_keys SET max_amount_micros = ?")
+                .bind(amount)
+                .execute(&app.store.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                app.admit(&guard).await.unwrap_err().status(),
+                StatusCode::TOO_MANY_REQUESTS
+            );
+            app.assert_cleanup(0, 0).await;
+        }
+        sqlx::query("UPDATE client_keys SET max_amount_micros = 0")
+            .execute(&app.store.pool)
+            .await
+            .unwrap();
+        for table in ["quota_model_usage", "realtime_sessions"] {
+            let guard = app.reserve().await;
+            sqlx::query(&format!("CREATE TRIGGER stop_insert BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'unavailable'); END"))
+                .execute(&app.store.pool).await.unwrap();
+            assert_eq!(
+                app.admit(&guard).await.unwrap_err().status(),
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+            sqlx::query("DROP TRIGGER stop_insert")
+                .execute(&app.store.pool)
+                .await
+                .unwrap();
+            app.assert_cleanup(0, 0).await;
+        }
+        let rows: Vec<(String, i64)> =
+            sqlx::query_as("SELECT status, COUNT(*) FROM requests GROUP BY status ORDER BY status")
+                .fetch_all(&app.store.pool)
+                .await
+                .unwrap();
+        assert_eq!(rows, vec![("failed".into(), 2), ("quota_denied".into(), 4)]);
+    }
+
+    fn done(id: &str) -> String {
+        serde_json::json!({"type":"response.done","response":{"id":id,"usage":{
+            "input_tokens":7,"output_tokens":3,"input_token_details":{"cached_tokens":2}
+        }}})
+        .to_string()
+    }
+
+    #[test]
+    fn incomplete_usage_preserves_confirmed_counts_without_recounting() {
+        let response = |id: &str, count: u64| {
+            serde_json::json!({
+                "id": id, "usage": {"input_tokens": count, "output_tokens": 0}
+            })
+        };
+        for invalid in [
+            response("one", 2),
+            response("", 1),
+            response("overflow", i64::MAX as u64),
+            serde_json::json!({"id":"missing"}),
+            serde_json::json!({"id":"negative","usage":{"input_tokens":1,"output_tokens":-1}}),
+            serde_json::json!({"id":"cache","usage":{"input_tokens":0,"output_tokens":1,"input_token_details":{"cached_tokens":1}}}),
+        ] {
+            let mut usage = SessionUsage::default();
+            usage.record(&response("one", 1));
+            usage.record(&invalid);
+            assert!(usage.incomplete);
+            assert_eq!(usage.total.input, 1);
+        }
+        let mut usage = SessionUsage::default();
+        for index in 0..=MAX_METERED_RESPONSES {
+            usage.record(&response(&index.to_string(), 1));
+        }
+        usage.record(&response("0", 1));
+        assert!(usage.incomplete);
+        assert_eq!(usage.responses.len(), MAX_METERED_RESPONSES);
+        assert_eq!(usage.total.input, MAX_METERED_RESPONSES as u64);
+    }
+
+    #[tokio::test]
+    async fn usage_once_before_sink_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = Admission::new(directory.path()).await;
+        app.limits("alias", 0, 1).await;
+        let store = &app.store;
+        let (summary, guard) = app.priced_session().await;
+        let (id, pricing) = {
+            let summary = summary.lock().unwrap();
+            (summary.session_id.clone(), summary.pricing)
+        };
+        let mut zero = SessionUsage::default();
+        assert_eq!(zero.charge(pricing), None);
+        zero.record(&serde_json::json!({"id":"zero","usage":{"input_tokens":0,"output_tokens":0}}));
+        assert_eq!(zero.charge(pricing), Some(0));
+        zero.record(&Value::Null);
+        assert!(zero.incomplete);
+        assert_eq!(zero.charge(pricing), Some(0));
+        store
+            .set_model_price(app.provider, "audio", 1, 1, 0, 0)
+            .await
+            .unwrap();
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let mut client = stream::iter([Ok::<_, ()>(ClientMessage::Text(done("client").into()))])
+            .chain(stream::pending());
+        let mut upstream = stream::once(async {
+            received.await.unwrap();
+            Ok::<_, ()>(Message::Text(done("one").into()))
+        })
+        .chain(stream::iter(
+            ["one", "two"].map(|id| Ok(Message::Text(done(id).into()))),
+        ))
+        .boxed();
+        let forwarding = Forwarding::new(store, &summary, LIMITS);
+        let end = forward_session(
+            &forwarding,
+            &mut client,
+            &mut sink::unfold(Some(sent), |sent, _| {
+                sent.unwrap().send(()).unwrap();
+                std::future::ready(Ok::<_, ()>(None))
+            }),
+            &mut upstream,
+            &mut sink::unfold(0, |count, _| {
+                std::future::ready(if count == 2 { Err(()) } else { Ok(count + 1) })
+            }),
+        )
+        .await;
+        finish_session(&summary, guard, end.reason()).await;
+        assert_finished(store, &id, "failed", "client_write_error").await;
+        app.assert_metered(2, true).await;
+    }
+
+    #[tokio::test]
+    async fn missing_usage_keeps_confirmed_cost_without_full_coverage() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = Admission::new(directory.path()).await;
+        let (summary, guard) = app.priced_session().await;
+        let missing = serde_json::json!({"type":"response.done","response":{"id":"missing"}});
+        let mut upstream = stream::iter(
+            [done("one"), missing.to_string(), done("one"), done("two")]
+                .map(|text| Ok::<_, ()>(Message::Text(text.into()))),
+        )
+        .chain(stream::iter([Ok(Message::Close(None))]));
+        let forwarding = Forwarding::new(&app.store, &summary, LIMITS);
+        let end = forward_session(
+            &forwarding,
+            &mut stream::pending::<Result<ClientMessage, ()>>(),
+            &mut sink::drain(),
+            &mut upstream,
+            &mut sink::drain(),
+        )
+        .await;
+        finish_session(&summary, guard, end.reason()).await;
+        app.assert_metered(2, false).await;
+    }
+
+    fn seed_near_limit(summary: &SharedSession) {
+        // Seed the deduplication table without thousands of event writes.
+        for i in 1..MAX_METERED_RESPONSES {
+            frame_metadata(&Message::Text(done(&i.to_string()).into()), Some(summary));
+        }
+    }
+
+    #[tokio::test]
+    async fn metering_limit_delivers_last_response_then_settles_without_reading_more() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = Admission::new(directory.path()).await;
+        let (summary, guard) = app.priced_session().await;
+        seed_near_limit(&summary);
+        let mut upstream =
+            stream::iter(["last", "extra"].map(|id| Ok::<_, ()>(Message::Text(done(id).into()))));
+        // Try to submit more work while the final send is being recorded.
+        let (sent, received) = tokio::sync::oneshot::channel();
+        let mut client = stream::once(async {
+            received.await.unwrap();
+            Ok::<_, ()>(ClientMessage::Text("next".into()))
+        })
+        .boxed();
+        let forwarding = Forwarding::new(&app.store, &summary, LIMITS);
+        let end = forward_session(
+            &forwarding,
+            &mut client,
+            &mut sink::unfold((), |(), _| std::future::ready(Err(()))),
+            &mut upstream,
+            &mut sink::unfold(Some(sent), |sent, _| {
+                sent.unwrap().send(()).unwrap();
+                std::future::ready(Ok::<_, ()>(None))
+            }),
+        )
+        .await;
+        finish_session(&summary, guard, end.reason()).await;
+        assert!(upstream.next().await.is_some());
+        let id = {
+            let summary = summary.lock().unwrap();
+            assert_eq!(summary.upstream_to_client_frames, 1);
+            summary.session_id.clone()
+        };
+        assert_finished(&app.store, &id, "failed", "metering_limit").await;
+        app.assert_metered(MAX_METERED_RESPONSES as i64, true).await;
+    }
+
+    #[tokio::test]
+    async fn stalled_last_response_settles_on_client_close_or_send_timeout() {
+        for (close, status, reason) in [
+            (true, "success", "closed"),
+            (false, "failed", "metering_limit"),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let app = Admission::new(directory.path()).await;
+            let (summary, guard) = app.priced_session().await;
+            seed_near_limit(&summary);
+            let (sending, started) = tokio::sync::oneshot::channel();
+            let mut client = stream::once(async {
+                started.await.unwrap();
+                if !close {
+                    std::future::pending::<()>().await;
+                }
+                Ok::<_, ()>(ClientMessage::Close(None))
+            })
+            .boxed();
+            let mut upstream = stream::iter(
+                ["last", "extra"].map(|id| Ok::<_, ()>(Message::Text(done(id).into()))),
+            );
+            let mut stalled = sink::unfold(Some(sending), |sending, _| {
+                sending.unwrap().send(()).unwrap();
+                std::future::pending::<Result<_, ()>>()
+            });
+            tokio::time::timeout(
+                METERING_LIMIT_SEND_TIMEOUT + std::time::Duration::from_secs(3),
+                async {
+                    let forwarding = Forwarding::new(&app.store, &summary, LIMITS);
+                    let end = forward_session(
+                        &forwarding,
+                        &mut client,
+                        &mut sink::drain(),
+                        &mut upstream,
+                        &mut stalled,
+                    )
+                    .await;
+                    finish_session(&summary, guard, end.reason()).await;
+                },
+            )
+            .await
+            .expect("stalled final send held the session open");
+            assert!(upstream.next().await.is_some());
+            let id = {
+                let summary = summary.lock().unwrap();
+                assert_eq!(summary.upstream_to_client_frames, 0);
+                summary.session_id.clone()
+            };
+            assert_finished(&app.store, &id, status, reason).await;
+            app.assert_metered(MAX_METERED_RESPONSES as i64, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_client_send_settles_confirmed_usage() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = Admission::new(directory.path()).await;
+        // Arm a connection-local trigger for exactly one transaction. Removing
+        // it on the next checkout avoids racing the retry with a test timer.
+        let steps = Arc::new(std::sync::Mutex::new(VecDeque::<&'static str>::new()));
+        let on_checkout = steps.clone();
+        let raw = app.store.pool.raw();
+        let pool = raw
+            .options()
+            .clone()
+            .max_connections(1)
+            .before_acquire(move |connection, _| {
+                let step = on_checkout.lock().unwrap().pop_front();
+                Box::pin(async move {
+                    if let Some(sql) = step {
+                        sqlx::query(sql).execute(connection).await.unwrap();
+                    }
+                    Ok(true)
+                })
+            })
+            .connect_with((*raw.connect_options()).clone())
+            .await
+            .unwrap();
+        app.store.pool = crate::database::DatabasePool::new(pool, app.store.pool.kind());
+        let (summary, guard) = app.priced_session().await;
+        let id = summary.lock().unwrap().session_id.clone();
+        {
+            let mut client = stream::pending::<Result<ClientMessage, ()>>();
+            let mut upstream = stream::iter([Ok::<_, ()>(Message::Text(done("one").into()))]);
+            let mut outgoing = sink::drain();
+            let mut stalled = sink::unfold((), |(), _| std::future::pending::<Result<(), ()>>());
+            let forwarding = Forwarding::new(&app.store, &summary, LIMITS);
+            let forwarding = std::pin::pin!(forward_session(
+                &forwarding,
+                &mut client,
+                &mut outgoing,
+                &mut upstream,
+                &mut stalled,
+            ));
+            assert!(futures_util::poll!(forwarding).is_pending());
+            assert_eq!(summary.lock().unwrap().usage.total.input, 7);
+            // The session task is cancelled while the send is still stalled.
+            drop(guard);
+            steps.lock().unwrap().extend([
+                "CREATE TEMP TRIGGER stop_finish BEFORE UPDATE ON realtime_sessions
+                 BEGIN SELECT RAISE(FAIL, 'unavailable'); END",
+                "DROP TRIGGER stop_finish",
+            ]);
+        }
+        app.assert_metered(1, true).await;
+        assert_finished(&app.store, &id, "cancelled", "cancelled").await;
+    }
+
+    #[tokio::test]
+    async fn failed_terminal_write_rolls_back_then_retries_the_same_charge() {
+        let directory = tempfile::tempdir().unwrap();
+        let app = Admission::new(directory.path()).await;
+        let (summary, guard) = app.priced_session().await;
+        let id = summary.lock().unwrap().session_id.clone();
+        frame_metadata(&Message::Text(done("one").into()), Some(&summary));
+        summary.lock().unwrap().finish("closed");
+        sqlx::query("CREATE TRIGGER stop_finish BEFORE UPDATE ON realtime_sessions BEGIN SELECT RAISE(FAIL, 'unavailable'); END")
+            .execute(&app.store.pool).await.unwrap();
+        assert!(guard.complete_realtime().await.is_err());
+        sqlx::query("DROP TRIGGER stop_finish")
+            .execute(&app.store.pool)
+            .await
+            .unwrap();
+        let pending: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM quota_reservations), (SELECT SUM(amount_micros) FROM quota_usage)"
+        ).fetch_one(&app.store.pool).await.unwrap();
+        assert_eq!(pending, (1, 0));
+        drop(guard);
+        app.assert_metered(1, true).await;
+        assert_finished(&app.store, &id, "success", "closed").await;
+    }
+
     async fn session(
         store: &crate::Store,
         id: &str,
-    ) -> (Arc<Mutex<SessionSummary>>, crate::lifecycle::RequestGuard) {
+    ) -> (SharedSession, crate::lifecycle::RequestGuard) {
         // Nullable foreign keys keep this fixture independent of provider and quota setup.
         sqlx::query(
             "INSERT INTO requests (id, protocol, model, status, created_at)
@@ -929,11 +1684,17 @@ mod tests {
         .execute(&store.pool)
         .await
         .unwrap();
-        let summary =
-            SessionSummary::new(id.into(), id.into(), "generic".into(), "audio".into(), 1);
-        let guard =
+        let summary = SessionSummary::new(
+            id.into(),
+            id.into(),
+            "generic".into(),
+            "audio".into(),
+            1,
+            ModelPricing::default(),
+        );
+        let mut guard =
             crate::lifecycle::RequestGuard::pending(store.clone(), id.into(), Default::default());
-        (Arc::new(Mutex::new(summary)), guard)
+        (guard.track_realtime(summary), guard)
     }
 
     async fn assert_finished(store: &crate::Store, id: &str, status: &str, reason: &str) {
@@ -1026,7 +1787,7 @@ mod tests {
             }
             resume();
             let end = timeout(Duration::from_secs(5), forward).await.unwrap();
-            finish_session(&store, &summary, guard, end.reason()).await;
+            finish_session(&summary, guard, end.reason()).await;
             let status = if reason == "closed" {
                 "success"
             } else {
@@ -1052,7 +1813,7 @@ mod tests {
                     .await
                     .unwrap();
             assert_eq!(events, 0);
-            let summary = summary.lock().await;
+            let summary = summary.lock().unwrap();
             assert!(!summary.sent_side_effect);
             assert_eq!(
                 summary.client_to_upstream_frames + summary.upstream_to_client_frames,
@@ -1132,7 +1893,7 @@ mod tests {
             advance(LIMITS.write - LIMITS.probe_after - LIMITS.grace).await;
             resume();
             let end = timeout(Duration::from_secs(5), forward).await.unwrap();
-            finish_session(&store, &summary, guard, end.reason()).await;
+            finish_session(&summary, guard, end.reason()).await;
             let reason = if to_client {
                 "client_write_timeout"
             } else {
@@ -1147,7 +1908,7 @@ mod tests {
                 },
                 1
             );
-            assert!(!summary.lock().await.sent_side_effect);
+            assert!(!summary.lock().unwrap().sent_side_effect);
         }
     }
 
@@ -1177,7 +1938,7 @@ mod tests {
             &mut sink::drain(),
         )
         .await;
-        finish_session(&store, &summary, guard, end.reason()).await;
+        finish_session(&summary, guard, end.reason()).await;
         assert_finished(&store, "frames", "success", "closed").await;
         assert!(matches!(
             sent.as_slice(),
@@ -1190,26 +1951,40 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(events, 2);
-        let summary = summary.lock().await;
+        let summary = summary.lock().unwrap();
         assert!(summary.sent_side_effect);
         assert_eq!(summary.client_to_upstream_frames, 2);
         assert_eq!(summary.client_to_upstream_bytes, 5);
     }
 
     #[tokio::test]
-    async fn session_finish_failure_still_settles_the_request() {
+    async fn session_finish_failure_rolls_back_the_request_and_retries_with_it() {
         let directory = tempfile::tempdir().unwrap();
         let store = crate::Store::connect(&directory.path().join("finish.db"))
             .await
             .unwrap();
         let (summary, guard) = session(&store, "finish").await;
-        // Force the session counter conversion to fail before its UPDATE.
-        summary.lock().await.client_to_upstream_frames = u64::MAX;
-        finish_session(&store, &summary, guard, "client_heartbeat_timeout").await;
+        {
+            let mut summary = summary.lock().unwrap();
+            summary.finish("client_heartbeat_timeout");
+            // Force the session counter conversion to fail inside the
+            // settlement transaction.
+            summary.client_to_upstream_frames = u64::MAX;
+        }
+        assert!(guard.complete_realtime().await.is_err());
+        // The request and its session row settle together or not at all.
         let status: (String, String) = sqlx::query_as(
             "SELECT r.status, s.status FROM realtime_sessions s JOIN requests r ON s.request_id = r.id WHERE s.id = ?",
         ).bind("finish").fetch_one(&store.pool).await.unwrap();
-        assert_eq!(status, ("failed".into(), "connecting".into()));
+        assert_eq!(status, ("pending".into(), "connecting".into()));
+        summary.lock().unwrap().client_to_upstream_frames = 1;
+        drop(guard);
+        let _drained = store
+            .maintenance()
+            .enter(std::time::Duration::from_secs(3))
+            .await
+            .unwrap();
+        assert_finished(&store, "finish", "failed", "client_heartbeat_timeout").await;
     }
 
     #[tokio::test]
@@ -1272,7 +2047,7 @@ mod tests {
                 &mut sink::unfold((), |(), _| std::future::ready(Err(()))),
             )
             .await;
-            finish_session(&store, &summary, guard, end.reason()).await;
+            finish_session(&summary, guard, end.reason()).await;
             assert_finished(&store, &id, status, reason).await;
         }
     }
@@ -1336,7 +2111,7 @@ mod tests {
             if path == "socket" {
                 let _silent_upstream = timeout(wait, upgrades.recv()).await.unwrap().unwrap();
                 timeout(wait, async {
-                    while summary.lock().await.state == SessionState::Handshaking {
+                    while summary.lock().unwrap().state == SessionState::Handshaking {
                         tokio::task::yield_now().await;
                     }
                 })
@@ -1345,7 +2120,7 @@ mod tests {
                 tokio::time::pause();
                 let budget = STORE_TIMEOUT + LIMITS.probe_after + LIMITS.grace + CLOSE_GRACE;
                 timeout(budget + wait, async {
-                    while summary.lock().await.state != SessionState::Closed {
+                    while summary.lock().unwrap().state != SessionState::Closed {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 })
@@ -1359,7 +2134,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(!task.is_finished());
-            assert_eq!(summary.lock().await.close_reason, reason);
+            assert_eq!(summary.lock().unwrap().close_reason, reason);
             drop(held);
             timeout(wait, task).await.unwrap().unwrap();
             // A late open must not resurrect the session.

@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::time::{Duration, Instant};
 use wasmtime::{Caller, Engine, Extern, Linker, Module, Store as WasmStore, StoreLimits};
 
 mod http_headers;
@@ -30,6 +32,36 @@ pub const DEFAULT_MEMORY_MIB: u64 = 16;
 pub const MAX_MEMORY_MIB: u64 = 64;
 pub const FUEL_PER_MS: u64 = 200_000;
 const EPOCH_TICK_MS: u64 = 10;
+const INVOCATION_TIMEOUT: &str = "plugin invocation timed out";
+
+#[derive(Clone, Copy)]
+struct InvocationDeadline(Instant);
+
+impl InvocationDeadline {
+    fn check(self) -> Result<(), &'static str> {
+        if Instant::now() >= self.0 {
+            return Err(INVOCATION_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    fn epoch_ticks(self, now: Instant) -> u64 {
+        let remaining = self.0.saturating_duration_since(now);
+        // The first tick may arrive immediately, partway through an interval.
+        let tick = Duration::from_millis(EPOCH_TICK_MS);
+        remaining.as_nanos().div_ceil(tick.as_nanos()) as u64 + 1
+    }
+
+    async fn wait<T>(self, work: impl Future<Output = T>) -> Result<T, &'static str> {
+        self.check()?;
+        let result = tokio::time::timeout_at(self.0, work)
+            .await
+            .map_err(|_| INVOCATION_TIMEOUT)?;
+        // A ready future can win the poll even after its deadline.
+        self.check()?;
+        Ok(result)
+    }
+}
 
 pub const EVENTS: &[&str] = &[
     "relay.request.before_route",
@@ -1847,8 +1879,25 @@ fn rewrite_module_specifiers(
     (output, true)
 }
 
+// stderr may block indefinitely. Share one writer across runtimes, outside
+// Tokio's blocking pool. Each queued message is already bounded by MAX_IO_BYTES.
+static PLUGIN_LOGS: std::sync::LazyLock<mpsc::Sender<String>> = std::sync::LazyLock::new(|| {
+    use std::io::Write;
+    let (sender, mut receiver) = mpsc::channel::<String>(16);
+    // A failed spawn disconnects the queue and leaves plugins usable.
+    let _ = std::thread::Builder::new()
+        .name("plugin-logs".into())
+        .spawn(move || {
+            while let Some(line) = receiver.blocking_recv() {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+        });
+    sender
+});
+
 pub struct PluginRuntime {
     engine: Engine,
+    logs: mpsc::Sender<String>,
     modules: HashMap<String, Module>,
     pub(crate) sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
 }
@@ -1861,6 +1910,7 @@ impl PluginRuntime {
         let engine = Engine::new(&config).map_err(|e| e.to_string())?;
         Ok(Self {
             engine,
+            logs: PLUGIN_LOGS.clone(),
             modules: HashMap::new(),
             sessions: HashMap::new(),
         })
@@ -1998,11 +2048,12 @@ impl PluginRuntime {
         connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
     ) -> Result<Value, String> {
+        let timeout_ms = record.manifest.timeout_ms;
+        let deadline = InvocationDeadline(Instant::now() + Duration::from_millis(timeout_ms));
         let manifest = record.manifest.clone();
         let config = record.config.clone();
         let plugin_id = record.id.clone();
         let entry = manifest.entry.clone();
-        let timeout_ms = manifest.timeout_ms;
         let memory_bytes = (manifest.memory_mib as usize) * 1024 * 1024;
         let input = json!({"event": event, "payload": payload, "config": config});
         let input_bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
@@ -2010,6 +2061,7 @@ impl PluginRuntime {
             return Err("plugin input exceeds 1 MiB".into());
         }
         let host = HostState {
+            deadline,
             session: self
                 .sessions
                 .get(&plugin_id)
@@ -2022,7 +2074,7 @@ impl PluginRuntime {
             plugin_id,
             manifest,
             input: input_bytes,
-            logs: Vec::new(),
+            logs: self.logs.clone(),
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             runtime: tokio::runtime::Handle::current(),
             admin,
@@ -2030,7 +2082,9 @@ impl PluginRuntime {
             proxy_health,
         };
         let engine = self.engine.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        deadline.check()?;
+        let mut worker = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            deadline.check()?;
             let mut wasm_store = WasmStore::new(&engine, host);
             wasm_store.limiter(|state| &mut state.limits);
             let limits = wasmtime::StoreLimitsBuilder::new()
@@ -2043,15 +2097,17 @@ impl PluginRuntime {
             wasm_store
                 .set_fuel(timeout_ms * FUEL_PER_MS)
                 .map_err(|e| e.to_string())?;
-            wasm_store.set_epoch_deadline((timeout_ms / EPOCH_TICK_MS).max(1) + 1);
+            wasm_store.set_epoch_deadline(deadline.epoch_ticks(Instant::now()));
             wasm_store.epoch_deadline_trap();
             let mut linker: Linker<HostState> = Linker::new(&engine);
             linker
                 .func_wrap("env", "host_call", host_call)
                 .map_err(|e| e.to_string())?;
+            deadline.check()?;
             let instance = linker
                 .instantiate(&mut wasm_store, &module)
                 .map_err(|e| e.to_string())?;
+            deadline.check()?;
             let memory = instance
                 .get_export(&mut wasm_store, "memory")
                 .and_then(Extern::into_memory)
@@ -2062,6 +2118,7 @@ impl PluginRuntime {
             let grow = instance
                 .get_export(&mut wasm_store, "sepia_grow")
                 .and_then(Extern::into_func);
+            deadline.check()?;
             let input_ptr = write_input(&mut wasm_store, &memory, alloc.as_ref(), grow.as_ref())?;
             let handle = instance
                 .get_export(&mut wasm_store, &entry)
@@ -2071,9 +2128,11 @@ impl PluginRuntime {
                 .typed::<(i32, i32), i64>(&wasm_store)
                 .map_err(|e| format!("handle signature: {e}"))?;
             let input_len = wasm_store.data().input.len() as i32;
+            deadline.check()?;
             let packed = typed
                 .call(&mut wasm_store, (input_ptr, input_len))
                 .map_err(|e| format!("plugin trapped: {e}"))?;
+            deadline.check()?;
             let output_ptr = (packed >> 32) as usize;
             let output_len = (packed & 0xffff_ffff) as usize;
             if output_len > MAX_IO_BYTES {
@@ -2085,18 +2144,19 @@ impl PluginRuntime {
                 .ok_or("plugin output out of bounds")?;
             let value: Value =
                 serde_json::from_slice(slice).map_err(|e| format!("plugin output json: {e}"))?;
-            for line in &wasm_store.data().logs {
-                tracing_log(&wasm_store.data().plugin_id, line);
-            }
+            deadline.check()?;
             Ok(value)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        Ok(result)
+        });
+        match deadline.wait(&mut worker).await {
+            Ok(joined) => joined.map_err(|e| e.to_string())?,
+            Err(timeout) => {
+                // Abort queued work. A running worker stops via the shared
+                // host deadline or Wasmtime's epoch interruption.
+                worker.abort();
+                Err(timeout.into())
+            }
+        }
     }
-}
-fn tracing_log(plugin_id: &str, line: &str) {
-    eprintln!("[plugin {plugin_id}] {line}");
 }
 fn write_input(
     wasm_store: &mut WasmStore<HostState>,
@@ -2141,6 +2201,7 @@ fn write_input(
 }
 
 struct HostState {
+    deadline: InvocationDeadline,
     session: Option<Arc<crate::plugin_session::Hub>>,
     session_write: bool,
     store: Store,
@@ -2149,7 +2210,7 @@ struct HostState {
     plugin_id: String,
     manifest: Manifest,
     input: Vec<u8>,
-    logs: Vec<String>,
+    logs: mpsc::Sender<String>,
     limits: StoreLimits,
     runtime: tokio::runtime::Handle,
     admin: Option<AdminContext>,
@@ -2224,14 +2285,16 @@ impl HostState {
     }
 }
 
-fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
+fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime::Result<i64> {
+    let deadline = caller.data().deadline;
+    deadline.check().map_err(wasmtime::Error::msg)?;
     let request = match HostState::read_guest_string(&mut caller, ptr, len) {
         Ok(text) => text,
-        Err(error) => return error_response(&mut caller, &error),
+        Err(error) => return Ok(error_response(&mut caller, &error)),
     };
     let request: Value = match serde_json::from_str(&request) {
         Ok(value) => value,
-        Err(error) => return error_response(&mut caller, &error.to_string()),
+        Err(error) => return Ok(error_response(&mut caller, &error.to_string())),
     };
     let capability = request
         .get("capability")
@@ -2247,43 +2310,57 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
     let handle = state.runtime.clone();
     let connect_fault = state.connect_fault.clone();
     let proxy_health = state.proxy_health.clone();
-    let outcome = if capability.starts_with("session.") {
-        match &state.session {
-            Some(hub) => handle.block_on(hub.capability(
+    let session = state.session.clone();
+    let session_write = state.session_write;
+    let admin = state.admin.clone();
+    let logs = state.logs.clone();
+    let dispatch = async move {
+        if capability.starts_with("session.") {
+            let hub = session.ok_or("permission session not granted or plugin inactive")?;
+            hub.capability(
                 &store,
                 &keys,
                 &plugin_id,
                 capability,
                 payload,
-                state.session_write,
-            )),
-            None => Err("permission session not granted or plugin inactive".into()),
+                session_write,
+            )
+            .await
+        } else if capability == "admin.request" {
+            host_admin(admin, &manifest, payload).await
+        } else {
+            dispatch_capability(
+                &store,
+                &keys,
+                &http,
+                &plugin_id,
+                &manifest,
+                &logs,
+                capability,
+                payload,
+                connect_fault.as_deref(),
+                proxy_health.as_deref(),
+            )
+            .await
         }
-    } else if capability == "admin.request" {
-        let admin = state.admin.clone();
-        handle.block_on(host_admin(admin, &manifest, payload))
-    } else {
-        handle.block_on(dispatch_capability(
-            &store,
-            &keys,
-            &http,
-            &plugin_id,
-            &manifest,
-            capability,
-            payload,
-            connect_fault.as_deref(),
-            proxy_health.as_deref(),
-        ))
     };
+    // An expired budget traps the guest. Ordinary capability errors still
+    // travel through the ABI as a response the guest can handle.
+    let outcome = handle
+        .block_on(deadline.wait(dispatch))
+        .map_err(wasmtime::Error::msg)?;
     let response = match outcome {
         Ok(value) => json!({"ok": true, "result": value}),
         Err(error) => json!({"ok": false, "error": error}),
     };
     let bytes = serde_json::to_vec(&response).unwrap_or_default();
-    match HostState::write_guest_bytes(&mut caller, &bytes) {
+    deadline.check().map_err(wasmtime::Error::msg)?;
+    let packed = match HostState::write_guest_bytes(&mut caller, &bytes) {
         Ok(packed) => packed,
         Err(error) => error_response(&mut caller, &error),
-    }
+    };
+    deadline.check().map_err(wasmtime::Error::msg)?;
+    Ok(packed)
 }
 fn error_response(caller: &mut Caller<'_, HostState>, error: &str) -> i64 {
     let bytes = serde_json::to_vec(&json!({"ok": false, "error": error})).unwrap_or_default();
@@ -2300,6 +2377,7 @@ async fn dispatch_capability(
     http: &reqwest::Client,
     plugin_id: &str,
     manifest: &Manifest,
+    logs: &mpsc::Sender<String>,
     capability: &str,
     payload: Value,
     connect_fault: Option<&std::sync::atomic::AtomicBool>,
@@ -2366,8 +2444,12 @@ async fn dispatch_capability(
             Ok(json!({}))
         }
         "log.write" => {
-            let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
-            eprintln!("[plugin {plugin_id}] {message}");
+            // Best effort: drop new lines on saturation without waiting or
+            // allocating another copy of the guest message.
+            if let Ok(slot) = logs.try_reserve() {
+                let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
+                slot.send(format!("[plugin {plugin_id}] {message}"));
+            }
             Ok(json!({}))
         }
         "http.request" => host_http(http, manifest, payload, connect_fault, proxy_health).await,
@@ -3395,6 +3477,247 @@ fn protocol_label(protocol: crate::protocol::Protocol) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn single_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn host_deadline_releases_worker_and_does_not_reset_between_calls() {
+        single_worker().block_on(async {
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::runtime::Handle::current();
+            let worker = tokio::task::spawn_blocking(move || {
+                let now = Instant::now();
+                let deadline = InvocationDeadline(now + Duration::from_millis(150));
+                assert_eq!(deadline.epoch_ticks(now + Duration::from_millis(125)), 4);
+                handle
+                    .block_on(deadline.wait(async {
+                        tokio::time::sleep_until(now + Duration::from_millis(75)).await;
+                    }))
+                    .unwrap();
+                let result = handle.block_on(deadline.wait(async {
+                    entered.send(()).unwrap();
+                    let _ = held.await;
+                }));
+                assert_eq!(result, Err(INVOCATION_TIMEOUT));
+                assert_eq!(
+                    handle.block_on(deadline.wait(async {
+                        panic!("dispatched after expiration");
+                    })),
+                    Err::<(), _>(INVOCATION_TIMEOUT)
+                );
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                started.await.unwrap();
+                let sentinel = tokio::task::spawn_blocking(|| ());
+                worker.await.unwrap();
+                assert!(release.is_closed(), "the host future was not dropped");
+                sentinel.await.unwrap();
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    // A guest that ignores the first result and tries the same capability
+    // again. A timeout must trap before the second dispatch.
+    fn calling_guest(runtime: &PluginRuntime, request: Value) -> Module {
+        use std::fmt::Write;
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let mut data = String::new();
+        for byte in &bytes {
+            write!(data, "\\{byte:02x}").unwrap();
+        }
+        let wasm = wat::parse_str(format!(
+            r#"(module
+            (import "env" "host_call" (func $call (param i32 i32) (result i64)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "{data}")
+            (func (export "handle") (param i32 i32) (result i64)
+                (drop (call $call (i32.const 0) (i32.const {len})))
+                (call $call (i32.const 0) (i32.const {len}))))"#,
+            len = bytes.len()
+        ))
+        .unwrap();
+        Module::new(&runtime.engine, wasm).unwrap()
+    }
+
+    #[test]
+    fn stalled_log_receiver_does_not_hold_the_only_worker() {
+        single_worker().block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::connect(&directory.path().join("logs.db"))
+                .await
+                .unwrap();
+            let mut runtime = PluginRuntime::new().unwrap();
+            let (sender, mut receiver) = mpsc::channel(1);
+            runtime.logs = sender;
+            let mut record = ui_record("index.html", &[]);
+            record.manifest.permissions = vec!["log".into()];
+            record.manifest.timeout_ms = 500;
+            // The guest calls twice. Leave the first message queued until a
+            // second blocking job has run on the same worker.
+            let guest = calling_guest(
+                &runtime,
+                json!({
+                    "capability": "log.write", "payload": {"message": "ready"}
+                }),
+            );
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let result = runtime
+                    .invoke_using_module(
+                        &store,
+                        &KeyStore::testing(),
+                        &reqwest::Client::new(),
+                        &record,
+                        guest,
+                        "http.rpc",
+                        Value::Null,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                result
+            })
+            .await;
+            let line = receiver.try_recv();
+            drop(receiver);
+            assert_eq!(result.unwrap().unwrap(), json!({"ok":true, "result":{}}));
+            assert_eq!(line.unwrap(), format!("[plugin {}] ready", record.id));
+        });
+    }
+
+    #[test]
+    fn expired_queue_and_stalled_host_transports_release_the_only_worker() {
+        use axum::{Router, body::Body, routing::any};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        single_worker().block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::connect(&directory.path().join("deadlines.db")).await.unwrap();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let router = Router::new().fallback(any(move |uri: axum::http::Uri| {
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if uri.path() == "/headers" {
+                        std::future::pending::<()>().await;
+                    }
+                    let first = futures_util::stream::once(async { Ok::<_, std::io::Error>(vec![b'x']) });
+                    Body::from_stream(futures_util::StreamExt::chain(first, futures_util::stream::pending()))
+                }
+            }));
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let runtime = PluginRuntime::new().unwrap();
+            let mut record = ui_record("index.html", &[]);
+            record.manifest.permissions = vec!["http".into(), "admin".into()];
+            record.manifest.http_origins = vec![base.clone()];
+            record.manifest.timeout_ms = 300;
+            let keys = KeyStore::testing();
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let headers = calling_guest(&runtime, json!({
+                "capability":"http.request", "payload":{"url":format!("{base}/headers")}
+            }));
+            let body = calling_guest(&runtime, json!({
+                "capability":"http.request", "payload":{"url":format!("{base}/body")}
+            }));
+            let admin = calling_guest(&runtime, json!({
+                "capability":"admin.request", "payload":{"path":"/api/v1/version","method":"GET"}
+            }));
+            let health = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let invoke = |module| runtime.invoke_using_module(
+                &store, &keys, &http, &record, module, "http.rpc", Value::Null,
+                Some(AdminContext { base_url: base.clone(), cookie: String::new() }),
+                None, Some(health.clone()),
+            );
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = held.blocking_recv();
+            });
+            started.await.unwrap();
+            let limit = Duration::from_secs(3);
+            let queued = tokio::time::timeout(limit, invoke(headers.clone())).await;
+            drop(release);
+            blocker.await.unwrap();
+            assert_eq!(queued.unwrap().unwrap_err(), INVOCATION_TIMEOUT);
+            tokio::time::timeout(limit, tokio::task::spawn_blocking(|| ())).await.unwrap().unwrap();
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+            for (i, module) in [headers, body, admin].into_iter().enumerate() {
+                let result = tokio::time::timeout(limit, invoke(module)).await.unwrap();
+                assert_eq!(result.unwrap_err(), INVOCATION_TIMEOUT);
+                tokio::time::timeout(limit, tokio::task::spawn_blocking(|| ())).await.unwrap().unwrap();
+                assert_eq!(requests.load(Ordering::SeqCst), i + 1);
+            }
+            // Only the ordinary HTTP response that reached headers counts.
+            assert_eq!(health.lock().unwrap().as_slice(), &[true]);
+            server.abort();
+        });
+    }
+
+    #[tokio::test]
+    async fn session_wait_uses_the_same_deadline_and_normal_errors_keep_the_abi() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("session.db"))
+            .await
+            .unwrap();
+        let mut runtime = PluginRuntime::new().unwrap();
+        let mut record = ui_record("index.html", &[]);
+        record.manifest.permissions = vec!["session".into(), "rpc:write".into()];
+        record.manifest.timeout_ms = 200;
+        runtime.sessions.insert(
+            record.id.clone(),
+            Arc::new(crate::plugin_session::Hub::new(record.sha256.clone())),
+        );
+        let http = reqwest::Client::new();
+        let keys = KeyStore::testing();
+        let invoke = |module| {
+            runtime.invoke_using_module(
+                &store,
+                &keys,
+                &http,
+                &record,
+                module,
+                "http.rpc",
+                Value::Null,
+                None,
+                None,
+                None,
+            )
+        };
+        let invalid = calling_guest(&runtime, json!({"capability":"unknown"}));
+        assert_eq!(invoke(invalid).await.unwrap()["ok"], false);
+        let list = calling_guest(&runtime, json!({"capability":"session.list"}));
+        assert_eq!(invoke(list).await.unwrap()["ok"], true);
+        let revoke = calling_guest(
+            &runtime,
+            json!({
+                "capability":"session.revoke", "payload":{"id":uuid::Uuid::new_v4().simple().to_string()}
+            }),
+        );
+        // Stall the session operation before it can access the database.
+        let pool = store.pool.raw();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), invoke(revoke)).await;
+        drop(held);
+        assert_eq!(result.unwrap().unwrap_err(), INVOCATION_TIMEOUT);
+    }
+
     #[test]
     fn manifest_validation_rejects_bad_ids_and_permissions() {
         let mut manifest = Manifest {

@@ -262,6 +262,16 @@ impl Store {
         close_reason: &str,
         counters: RealtimeCounters,
     ) -> Result<(), String> {
+        Self::finish_realtime_session_on(&self.pool, id, status, close_reason, counters).await
+    }
+
+    pub(crate) async fn finish_realtime_session_on<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+        id: &str,
+        status: &str,
+        close_reason: &str,
+        counters: RealtimeCounters,
+    ) -> Result<(), String> {
         let values = [
             counters.client_to_upstream_frames,
             counters.upstream_to_client_frames,
@@ -282,7 +292,7 @@ impl Store {
             .bind(values[2])
             .bind(values[3])
             .bind(id)
-            .execute(&self.pool)
+            .execute(db)
             .await
             .map_err(|e| e.to_string())?;
         Ok(())
