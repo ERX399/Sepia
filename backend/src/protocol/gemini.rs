@@ -453,7 +453,9 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             ..
         } => match name {
             Some(name) => function_response_value(call_id, name, content),
-            None => json!({"functionResponse":{"id":call_id,"response":function_response_body(content)}}),
+            None => {
+                json!({"functionResponse":{"id":call_id,"response":function_response_body(content)}})
+            }
         },
         ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => Value::Null,
     }

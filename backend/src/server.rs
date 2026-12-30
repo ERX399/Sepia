@@ -1116,7 +1116,9 @@ pub async fn relay(
                             _ => false,
                         };
                         let encoded = encoded.and_then(|body| {
-                            if projects_request && rewritten_request.needs_native_plugin_body(*protocol) {
+                            if projects_request
+                                && rewritten_request.needs_native_plugin_body(*protocol)
+                            {
                                 Err("unsupported plugin request projection".into())
                             } else {
                                 Ok(body)
@@ -1125,7 +1127,9 @@ pub async fn relay(
                         let mut encoded_body = match encoded {
                             Ok(body) => body,
                             Err(message) => {
-                                if let Some(reason) = crate::protocol::client_conversion_reason(&message) {
+                                if let Some(reason) =
+                                    crate::protocol::client_conversion_reason(&message)
+                                {
                                     conversion.get_or_insert(reason);
                                 } else {
                                     other_local_failure = true;
@@ -1955,7 +1959,10 @@ pub async fn relay(
         let _ = guard.complete("failed", 0, 0, None).await;
         return error(StatusCode::SERVICE_UNAVAILABLE, message);
     }
-    if attempts_used == 0 && !other_local_failure && let Some(reason) = conversion {
+    if attempts_used == 0
+        && !other_local_failure
+        && let Some(reason) = conversion
+    {
         // Quota has already been reserved. Settle it before reporting a client error.
         if guard.complete("invalid", 0, 0, None).await.is_err() {
             return error(

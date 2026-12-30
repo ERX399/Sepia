@@ -11,7 +11,9 @@ use sepia_gateway::{
         ChatRequest, FinishReason, Protocol, SseDecoder, SseEncoder, StreamEvent, ToolChoice,
         decode_request, decode_response, decode_sse, encode_request, encode_response,
     },
-    rewrite::{ParamDefaultRule, ParamReplaceRule, RewriteConfig, apply_params, effective_model_for},
+    rewrite::{
+        ParamDefaultRule, ParamReplaceRule, RewriteConfig, apply_params, effective_model_for,
+    },
     server::{AppState, app},
     store::PluginRecord,
 };
@@ -120,15 +122,29 @@ impl Gateway {
         let upstream = Arc::new(Mutex::new(Upstream::default()));
         let address = serve(Router::new().fallback(capture).with_state(upstream.clone())).await;
         let directory = tempfile::tempdir().unwrap();
-        let store = Store::connect(&directory.path().join("gateway.db")).await.unwrap();
+        let store = Store::connect(&directory.path().join("gateway.db"))
+            .await
+            .unwrap();
         let mut candidates = Vec::new();
         for (index, target) in targets.iter().enumerate() {
             let (protocol, endpoint, plugin_id) = match target {
-                Target::Gemini => (ProviderProtocol::Gemini, format!("http://{address}/v1beta"), None),
-                Target::Chat => (ProviderProtocol::OpenAIChatOnly, format!("http://{address}/v1"), None),
+                Target::Gemini => (
+                    ProviderProtocol::Gemini,
+                    format!("http://{address}/v1beta"),
+                    None,
+                ),
+                Target::Chat => (
+                    ProviderProtocol::OpenAIChatOnly,
+                    format!("http://{address}/v1"),
+                    None,
+                ),
                 Target::Plugin => {
                     install_plugin(&store).await;
-                    (ProviderProtocol::Gemini, "plugin://native".into(), Some("native".into()))
+                    (
+                        ProviderProtocol::Gemini,
+                        "plugin://native".into(),
+                        Some("native".into()),
+                    )
                 }
             };
             let provider = store
@@ -165,8 +181,14 @@ impl Gateway {
             })
             .await
             .unwrap();
-        store.set_route_strategy(route.id, "priority", &[]).await.unwrap();
-        store.set_route_max_attempts(route.id, Some(budget)).await.unwrap();
+        store
+            .set_route_strategy(route.id, "priority", &[])
+            .await
+            .unwrap();
+        store
+            .set_route_max_attempts(route.id, Some(budget))
+            .await
+            .unwrap();
         let access = store
             .create_client_key(UpsertClientKey {
                 name: "gemini".into(),
@@ -188,7 +210,10 @@ impl Gateway {
             directory,
             state,
             address,
-            client: reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap(),
+            client: reqwest::Client::builder()
+                .timeout(Duration::from_secs(15))
+                .build()
+                .unwrap(),
             access,
             upstream,
         }
@@ -204,7 +229,11 @@ impl Gateway {
     }
 
     fn reply(&self, response: impl IntoResponse) {
-        self.upstream.lock().unwrap().replies.push_back(response.into_response());
+        self.upstream
+            .lock()
+            .unwrap()
+            .replies
+            .push_back(response.into_response());
     }
 
     fn hits(&self) -> Vec<(String, Bytes)> {
@@ -216,7 +245,8 @@ impl Gateway {
 // for the result; the host writes its input at offset 1024.
 async fn install_plugin(store: &Store) {
     let payload = json!({"body":answer("plugin")}).to_string();
-    let marker = json!({"capability":"kv.set","payload":{"key":"fetch","value":"called"}}).to_string();
+    let marker =
+        json!({"capability":"kv.set","payload":{"key":"fetch","value":"called"}}).to_string();
     let wasm = wat::parse_str(format!(
         r#"(module
             (import "env" "host_call" (func $host (param i32 i32) (result i64)))
@@ -263,7 +293,10 @@ async fn gemini_empty_rewrite_preserves_candidate_path() {
     for (index, path) in [GENERATE, STREAM].into_iter().enumerate() {
         let reply = answer("ok");
         if path == STREAM {
-            gateway.reply(([("content-type", "text/event-stream")], format!("data: {reply}\n\n")));
+            gateway.reply((
+                [("content-type", "text/event-stream")],
+                format!("data: {reply}\n\n"),
+            ));
         } else {
             gateway.reply(Json(reply));
         }
@@ -278,7 +311,11 @@ async fn gemini_empty_rewrite_preserves_candidate_path() {
     }
     let records = gateway.state.store.requests().await.unwrap();
     assert_eq!(records.len(), 2);
-    assert!(records.iter().all(|row| row.model == CANDIDATE && row.requested_model == "route"));
+    assert!(
+        records
+            .iter()
+            .all(|row| row.model == CANDIDATE && row.requested_model == "route")
+    );
 }
 
 #[tokio::test]
@@ -289,13 +326,23 @@ async fn probe_and_multipart_keep_original_model() {
     assert_eq!(providers.len(), 2);
     for provider in providers {
         let result = probe::probe_route_candidate(
-            &gateway.state, &provider, CANDIDATE, &RewriteConfig::default(),
+            &gateway.state,
+            &provider,
+            CANDIDATE,
+            &RewriteConfig::default(),
         )
         .await
         .unwrap();
         assert!(result.ok, "{:?}", result.error);
         assert_eq!(result.effective_model, CANDIDATE);
-        assert_eq!(result.reply.unwrap(), if provider.plugin_id.is_some() { "plugin" } else { "http" });
+        assert_eq!(
+            result.reply.unwrap(),
+            if provider.plugin_id.is_some() {
+                "plugin"
+            } else {
+                "http"
+            }
+        );
     }
     let hits = gateway.hits();
     assert_eq!(hits.len(), 1);
@@ -305,7 +352,11 @@ async fn probe_and_multipart_keep_original_model() {
     gateway.reply(Json(json!({"text":"ok"})));
     let response = gateway
         .post("/v1/audio/transcriptions")
-        .multipart(reqwest::multipart::Form::new().text("model", "route").text("language", "en"))
+        .multipart(
+            reqwest::multipart::Form::new()
+                .text("model", "route")
+                .text("language", "en"),
+        )
         .send()
         .await
         .unwrap();
@@ -369,16 +420,26 @@ fn generation_override_clear_then_defaults() {
     request.temperature = Some(0.125);
     request.max_tokens = None;
     request.stop.clear();
-    request.passthrough.insert("generationConfig".into(), json!({"seed":42}));
+    request
+        .passthrough
+        .insert("generationConfig".into(), json!({"seed":42}));
     for key in ["maxOutputTokens", "temperature", "topP", "stopSequences"] {
         assert!(!request.gemini_generation_extra.contains_key(key));
-        request.gemini_generation_extra.insert(key.into(), json!("stale"));
+        request
+            .gemini_generation_extra
+            .insert(key.into(), json!("stale"));
     }
     let mut first = gemini(&request);
     let defaults = RewriteConfig {
         param_defaults: vec![
-            ParamDefaultRule { field: "max_tokens".into(), value: json!(128) },
-            ParamDefaultRule { field: "temperature".into(), value: json!(0.9) },
+            ParamDefaultRule {
+                field: "max_tokens".into(),
+                value: json!(128),
+            },
+            ParamDefaultRule {
+                field: "temperature".into(),
+                value: json!(0.9),
+            },
         ],
         ..Default::default()
     };
@@ -395,14 +456,27 @@ fn generation_override_clear_then_defaults() {
 
 #[test]
 fn generation_scope_and_validation() {
-    for body in [prompt(), configured(Value::Null), configured(json!({"candidateCount":null}))] {
-        assert_eq!(gemini(&native(body).unwrap())["generationConfig"], json!({}));
+    for body in [
+        prompt(),
+        configured(Value::Null),
+        configured(json!({"candidateCount":null})),
+    ] {
+        assert_eq!(
+            gemini(&native(body).unwrap())["generationConfig"],
+            json!({})
+        );
     }
     for count in [json!(0), json!(2), json!(-1), json!("1"), json!(1.5)] {
         assert!(native(configured(json!({"candidateCount":count}))).is_err());
     }
-    for invalid in [json!([]), json!({"maxOutputTokens":0}), json!({"maxOutputTokens":"1"}),
-        json!({"temperature":false}), json!({"topP":[]}), json!({"stopSequences":[3]})] {
+    for invalid in [
+        json!([]),
+        json!({"maxOutputTokens":0}),
+        json!({"maxOutputTokens":"1"}),
+        json!({"temperature":false}),
+        json!({"topP":[]}),
+        json!({"stopSequences":[3]}),
+    ] {
         assert!(native(configured(invalid)).is_err());
     }
     let mut request = native(configured(generation())).unwrap();
@@ -410,8 +484,16 @@ fn generation_scope_and_validation() {
     request.stop.clear();
     for protocol in OTHER_PROTOCOLS {
         let wire = encode_request(protocol, &request, CANDIDATE).unwrap();
-        for key in ["generationConfig", "thinkingConfig", "responseSchema", "topK", "seed",
-            "responseMimeType", "candidateCount", "presencePenalty"] {
+        for key in [
+            "generationConfig",
+            "thinkingConfig",
+            "responseSchema",
+            "topK",
+            "seed",
+            "responseMimeType",
+            "candidateCount",
+            "presencePenalty",
+        ] {
             assert!(wire.get(key).is_none(), "{protocol:?}: {key}");
         }
         assert_eq!(wire["temperature"], 0.5);
@@ -436,7 +518,13 @@ async fn plugin_fallback(path: &str, body: Value) -> Value {
     let records = store.requests().await.unwrap();
     let attempts = store.attempts(&records[0].id).await.unwrap();
     assert_eq!(attempts.len(), 2);
-    assert!(attempts[0].error.as_deref().unwrap().ends_with(PROJECTION_ERROR));
+    assert!(
+        attempts[0]
+            .error
+            .as_deref()
+            .unwrap()
+            .ends_with(PROJECTION_ERROR)
+    );
     assert_eq!(attempts[1].status, "success");
     let hits = gateway.hits();
     assert_eq!(hits.len(), 1);
@@ -449,14 +537,29 @@ async fn generation_projection_skips_only_incompatible_plugins() {
     assert_eq!(wire["generationConfig"], generation());
 
     let gateway = Gateway::new(&[Target::Plugin], 1, Default::default()).await;
-    let response = gateway.post(GENERATE).json(&configured(generation())).send().await.unwrap();
+    let response = gateway
+        .post(GENERATE)
+        .json(&configured(generation()))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), 503);
     let store = &gateway.state.store;
     assert_eq!(store.plugin_kv_get("native", "fetch").await.unwrap(), None);
     let response = gateway.post(GENERATE).json(&prompt()).send().await.unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.json::<Value>().await.unwrap()["candidates"][0]["content"]["parts"][0]["text"], "plugin");
-    assert_eq!(store.plugin_kv_get("native", "fetch").await.unwrap().as_deref(), Some("called"));
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["candidates"][0]["content"]["parts"][0]["text"],
+        "plugin"
+    );
+    assert_eq!(
+        store
+            .plugin_kv_get("native", "fetch")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("called")
+    );
 }
 
 const CHAT: &str = "/v1/chat/completions";
@@ -515,11 +618,17 @@ fn function_response_names_by_id() {
         request.passthrough.insert("contents".into(), json!([]));
         let wire = gemini(&request);
         assert_eq!(wire["contents"][0]["role"], "model");
-        assert_eq!(wire["contents"][0]["parts"][0]["functionCall"]["args"]["city"], "NY");
-        assert_eq!(results(&wire), vec![
-            json!({"id":"b","name":"time","response":{"result":"noon"}}),
-            json!({"id":"a","name":"weather","response":{"result":"sunny"}})
-        ]);
+        assert_eq!(
+            wire["contents"][0]["parts"][0]["functionCall"]["args"]["city"],
+            "NY"
+        );
+        assert_eq!(
+            results(&wire),
+            vec![
+                json!({"id":"b","name":"time","response":{"result":"noon"}}),
+                json!({"id":"a","name":"weather","response":{"result":"sunny"}})
+            ]
+        );
         if request.source_protocol == Protocol::Anthropic {
             assert_eq!(wire["contents"][1]["parts"][1]["text"], "between");
         }
@@ -538,46 +647,57 @@ fn function_response_names_by_id() {
 #[test]
 fn function_response_name_rejection_is_target_local() {
     let call = |id: &str, name: &str| json!({"role":"model","parts":[{"functionCall":{"id":id,"name":name}}]});
-    let result = |id: &str, name: Value| json!({"role":"user","parts":[
-        {"functionResponse":{"id":id,"name":name,"response":{"result":{"temp":15}}}}
-    ]});
+    let result = |id: &str, name: Value| {
+        json!({"role":"user","parts":[
+            {"functionResponse":{"id":id,"name":name,"response":{"result":{"temp":15}}}}
+        ]})
+    };
     let valid = call("a", "weather");
     let unnamed = result("a", Value::Null);
     let named = result("a", json!("weather"));
     for contents in [
         json!([unnamed]),
-        json!([unnamed,valid]),
-        json!([valid,valid,unnamed]),
-        json!([valid,call("a","time"),valid,named]),
-        json!([call("a"," "),named]),
-        json!([call("a",""),unnamed]),
-        json!([call(" ","weather"),result(" ",Value::Null)]),
-        json!([call(" a","weather"),unnamed]),
-        json!([valid,result("a",json!("time"))]),
-        json!([result("a",json!(" "))]),
+        json!([unnamed, valid]),
+        json!([valid, valid, unnamed]),
+        json!([valid, call("a", "time"), valid, named]),
+        json!([call("a", " "), named]),
+        json!([call("a", ""), unnamed]),
+        json!([call(" ", "weather"), result(" ", Value::Null)]),
+        json!([call(" a", "weather"), unnamed]),
+        json!([valid, result("a", json!("time"))]),
+        json!([result("a", json!(" "))]),
         json!([{"role":"user","parts":valid["parts"]},unnamed]),
     ] {
         let request = native(json!({"contents":contents})).unwrap();
-        assert_eq!(encode_request(Protocol::Gemini, &request, CANDIDATE).unwrap_err(), UNRESOLVED);
-        assert_eq!(encode_request(Protocol::Gemini, &request, "").unwrap_err(), "upstream model is required");
+        assert_eq!(
+            encode_request(Protocol::Gemini, &request, CANDIDATE).unwrap_err(),
+            UNRESOLVED
+        );
+        assert_eq!(
+            encode_request(Protocol::Gemini, &request, "").unwrap_err(),
+            "upstream model is required"
+        );
     }
     for contents in [
-        json!([valid,named]),
+        json!([valid, named]),
         json!([named]),
-        json!([valid,result("a",json!(" "))]),
-        json!([valid,unnamed,valid]),
+        json!([valid, result("a", json!(" "))]),
+        json!([valid, unnamed, valid]),
     ] {
         let request = native(json!({"contents":contents})).unwrap();
-        assert_eq!(results(&gemini(&request)), vec![
-            json!({"name":"weather","id":"a","response":{"result":{"temp":15}}})
-        ]);
+        assert_eq!(
+            results(&gemini(&request)),
+            vec![json!({"name":"weather","id":"a","response":{"result":{"temp":15}}})]
+        );
     }
     let request = native(json!({"contents":[{"parts":[
         {"functionResponse":{"name":"weather","response":{"result":true}}}
-    ]}]})).unwrap();
-    assert_eq!(results(&gemini(&request)), vec![
-        json!({"name":"weather","id":"","response":{"result":true}})
-    ]);
+    ]}]}))
+    .unwrap();
+    assert_eq!(
+        results(&gemini(&request)),
+        vec![json!({"name":"weather","id":"","response":{"result":true}})]
+    );
     let request = decode_request(Protocol::OpenAI, orphan(), None).unwrap();
     for protocol in OTHER_PROTOCOLS {
         encode_request(protocol, &request, CANDIDATE).unwrap();
@@ -595,7 +715,10 @@ impl Gateway {
         let records = self.state.store.requests().await.unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].status, status);
-        assert_eq!((records[0].input_tokens, records[0].output_tokens), (input, output));
+        assert_eq!(
+            (records[0].input_tokens, records[0].output_tokens),
+            (input, output)
+        );
         let reservations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM quota_reservations")
             .fetch_one(&self.database().await)
             .await
@@ -611,7 +734,10 @@ async fn gemini_name_error_fallback_and_reservation() {
         let mut events = gateway.state.events.subscribe();
         let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
         assert_eq!(response.status(), 400);
-        assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], UNRESOLVED);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["message"],
+            UNRESOLVED
+        );
         assert!(gateway.hits().is_empty());
         gateway.assert_settled("invalid", 0, 0).await;
         let store = &gateway.state.store;
@@ -634,7 +760,10 @@ async fn gemini_name_error_fallback_and_reservation() {
     })));
     let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
     assert_eq!(response.status(), 200);
-    assert_eq!(response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"], "recovered");
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "recovered"
+    );
     let hits = gateway.hits();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].0, CHAT);
@@ -650,7 +779,8 @@ async fn gemini_name_error_fallback_and_reservation() {
 #[tokio::test]
 async fn gemini_conversion_does_not_hide_other_failures() {
     for budget in [1, 2] {
-        let gateway = Gateway::new(&[Target::Chat, Target::Gemini], budget, Default::default()).await;
+        let gateway =
+            Gateway::new(&[Target::Chat, Target::Gemini], budget, Default::default()).await;
         gateway.reply(StatusCode::BAD_GATEWAY);
         let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
         assert_eq!(response.status(), 503);
@@ -661,7 +791,12 @@ async fn gemini_conversion_does_not_hide_other_failures() {
         } else {
             assert_eq!(message, "all 1 upstream attempt(s) failed");
             let records = gateway.state.store.requests().await.unwrap();
-            assert!(records[0].errors.iter().any(|error| error.ends_with(UNRESOLVED)));
+            assert!(
+                records[0]
+                    .errors
+                    .iter()
+                    .any(|error| error.ends_with(UNRESOLVED))
+            );
         }
         assert_eq!(gateway.hits().len(), 1);
         gateway.assert_settled("failed", 0, 0).await;
@@ -687,12 +822,19 @@ async fn gemini_conversion_does_not_hide_other_failures() {
 #[tokio::test]
 async fn gemini_conversion_settlement_failure_is_internal() {
     let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
-    sqlx::query("CREATE TRIGGER fail_settle BEFORE DELETE ON quota_reservations
-                 BEGIN SELECT RAISE(ABORT, 'forced settlement failure'); END")
-        .execute(&gateway.database().await).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER fail_settle BEFORE DELETE ON quota_reservations
+                 BEGIN SELECT RAISE(ABORT, 'forced settlement failure'); END",
+    )
+    .execute(&gateway.database().await)
+    .await
+    .unwrap();
     let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
     assert_eq!(response.status(), 500);
-    assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], "request settlement unavailable");
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["message"],
+        "request settlement unavailable"
+    );
     assert!(gateway.hits().is_empty());
 }
 
@@ -703,18 +845,33 @@ async fn gemini_resolves_names_before_plugin_projection() {
     let gateway = Gateway::new(&[Target::Plugin], 1, Default::default()).await;
     let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
     assert_eq!(response.status(), 400);
-    assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], UNRESOLVED);
-    assert_eq!(gateway.state.store.plugin_kv_get("native", "fetch").await.unwrap(), None);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["message"],
+        UNRESOLVED
+    );
+    assert_eq!(
+        gateway
+            .state
+            .store
+            .plugin_kv_get("native", "fetch")
+            .await
+            .unwrap(),
+        None
+    );
 }
 
 #[tokio::test]
 async fn cancellation_after_local_conversion_still_wins() {
     let gateway = Gateway::new(&[Target::Gemini, Target::Chat], 1, Default::default()).await;
     // Cancel between the first local rejection and the fallback leg.
-    sqlx::query("CREATE TRIGGER cancel_on_rejection AFTER INSERT ON attempts
+    sqlx::query(
+        "CREATE TRIGGER cancel_on_rejection AFTER INSERT ON attempts
                  WHEN NEW.status = 'failed'
-                 BEGIN UPDATE api_responses SET cancel_requested = TRUE; END")
-        .execute(&gateway.database().await).await.unwrap();
+                 BEGIN UPDATE api_responses SET cancel_requested = TRUE; END",
+    )
+    .execute(&gateway.database().await)
+    .await
+    .unwrap();
     let response = gateway
         .post("/v1/responses")
         .json(&json!({"model":"route","store":true,"input":[
@@ -747,7 +904,10 @@ fn declared(wire: &Value, protocol: Protocol) -> Vec<&str> {
         Protocol::OpenAI => (&wire["tools"], "/function/name"),
         _ => (&wire["tools"], "/name"),
     };
-    declarations.as_array().unwrap().iter()
+    declarations
+        .as_array()
+        .unwrap()
+        .iter()
         .map(|tool| tool.pointer(pointer).unwrap().as_str().unwrap())
         .collect()
 }
@@ -763,13 +923,19 @@ fn assert_optional(request: &ChatRequest, expected: &[&str]) {
 
 #[test]
 fn auto_allowlist_native_and_cross_protocol() {
-    for (names, expected) in [(json!(["c","a"]), vec!["a","c"]), (json!(["b"]), vec!["b"])] {
+    for (names, expected) in [
+        (json!(["c", "a"]), vec!["a", "c"]),
+        (json!(["b"]), vec!["b"]),
+    ] {
         let request = native(auto(names.clone())).unwrap();
         let wire = gemini(&request);
         assert_eq!(declared(&wire, Protocol::Gemini), expected);
-        assert_eq!(wire["toolConfig"]["functionCallingConfig"], json!({
-            "mode":"AUTO","allowedFunctionNames":names
-        }));
+        assert_eq!(
+            wire["toolConfig"]["functionCallingConfig"],
+            json!({
+                "mode":"AUTO","allowedFunctionNames":names
+            })
+        );
         assert_optional(&request, &expected);
         assert_eq!(gemini(&native(wire.clone()).unwrap()), wire);
     }
@@ -802,16 +968,29 @@ fn auto_aliases_and_invalid_names() {
     }
     let mut equal = auto(json!(["b"]));
     equal["toolConfig"]["functionCallingConfig"]["allowed_function_names"] = json!(["b"]);
-    equal["toolConfig"]["function_calling_config"] = equal["toolConfig"]["functionCallingConfig"].clone();
+    equal["toolConfig"]["function_calling_config"] =
+        equal["toolConfig"]["functionCallingConfig"].clone();
     equal["tool_config"] = equal["toolConfig"].clone();
     assert_eq!(native(equal).unwrap().allowed_tools, ["b"]);
-    for input in [auto(Value::Null), auto(json!([])), with_tools(json!({"mode":"AUTO"}))] {
+    for input in [
+        auto(Value::Null),
+        auto(json!([])),
+        with_tools(json!({"mode":"AUTO"})),
+    ] {
         let wire = gemini(&native(input).unwrap());
         assert!(wire.get("toolConfig").is_none());
         assert_eq!(declared(&wire, Protocol::Gemini), ["a", "b", "c"]);
     }
-    for invalid in [json!("a"), json!({}), json!([1]), json!(["a",null]), json!([" "]),
-        json!([""]), json!(["unknown"]), json!([" a"])] {
+    for invalid in [
+        json!("a"),
+        json!({}),
+        json!([1]),
+        json!(["a", null]),
+        json!([" "]),
+        json!([""]),
+        json!(["unknown"]),
+        json!([" a"]),
+    ] {
         assert_eq!(native(auto(invalid)).unwrap_err(), INVALID_AUTO);
     }
     let mut duplicate = auto(json!(["a"]));
@@ -861,9 +1040,12 @@ fn validated_and_other_gemini_modes_keep_their_contract() {
     })).unwrap();
     let wire = gemini(&request);
     assert_eq!(declared(&wire, Protocol::Gemini), ["a", "b"]);
-    assert_eq!(wire["toolConfig"]["functionCallingConfig"], json!({
-        "mode":"VALIDATED","allowedFunctionNames":["b"]
-    }));
+    assert_eq!(
+        wire["toolConfig"]["functionCallingConfig"],
+        json!({
+            "mode":"VALIDATED","allowedFunctionNames":["b"]
+        })
+    );
     assert_optional(&request, &["b"]);
 }
 
@@ -871,7 +1053,10 @@ async fn assert_inbound_error(body: Value, expected: &str) {
     let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
     let response = gateway.post(GENERATE).json(&body).send().await.unwrap();
     assert_eq!(response.status(), 400);
-    assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], expected);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["message"],
+        expected
+    );
     assert!(gateway.hits().is_empty());
     gateway.assert_settled("invalid", 0, 0).await;
     let store = &gateway.state.store;
@@ -891,7 +1076,10 @@ async fn auto_http_validation_and_plugin_projection() {
 async fn auto_text_tool_normalization_respects_names() {
     let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
     let store = &gateway.state.store;
-    store.set_setting("normalize_text_tool_calls", &json!(true)).await.unwrap();
+    store
+        .set_setting("normalize_text_tool_calls", &json!(true))
+        .await
+        .unwrap();
     gateway.state.snapshots.refresh(store).await.unwrap();
     let body = auto(json!(["b"]));
     for name in ["a", "b"] {
@@ -908,14 +1096,20 @@ async fn auto_text_tool_normalization_respects_names() {
             assert_eq!(part["text"], text);
             assert!(part.get("functionCall").is_none());
         }
-        gateway.reply(([("content-type", "text/event-stream")], format!("data: {reply}\n\n")));
+        gateway.reply((
+            [("content-type", "text/event-stream")],
+            format!("data: {reply}\n\n"),
+        ));
         let response = gateway.post(STREAM).json(&body).send().await.unwrap();
         assert_eq!(response.status(), 200);
         let events = decode_sse(Protocol::Gemini, &response.text().await.unwrap()).unwrap();
-        let calls = events.iter().filter_map(|event| match event {
-            StreamEvent::ToolCallStart { name, .. } => Some(name.as_str()),
-            _ => None,
-        }).collect::<Vec<_>>();
+        let calls = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::ToolCallStart { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         if name == "b" {
             assert_eq!(calls, ["b"]);
         } else {
@@ -949,7 +1143,10 @@ fn signed_parts_are_rejected_before_projection() {
                 let request = json!({"contents":[{"role":"model","parts":[signed]}]});
                 assert_eq!(native(request).unwrap_err(), SIGNED);
                 let response = candidate(signed);
-                assert_eq!(decode_response(Protocol::Gemini, response.clone()).unwrap_err(), SIGNED);
+                assert_eq!(
+                    decode_response(Protocol::Gemini, response.clone()).unwrap_err(),
+                    SIGNED
+                );
                 let frame = format!("data: {response}\n\n");
                 assert_eq!(decode_sse(Protocol::Gemini, &frame).unwrap_err(), SIGNED);
             }
@@ -957,17 +1154,35 @@ fn signed_parts_are_rejected_before_projection() {
     }
     for (part, reason) in [
         (json!({"text":"note","thought":true}), THINKING),
-        (json!({"text":"note","thought":true,"thoughtSignature":false}), THINKING),
-        (json!({"text":"note","thought":false,"thought_signature":[]}), SIGNED),
-        (json!({"text":"note","thoughtSignature":null,"thought_signature":false}), SIGNED),
+        (
+            json!({"text":"note","thought":true,"thoughtSignature":false}),
+            THINKING,
+        ),
+        (
+            json!({"text":"note","thought":false,"thought_signature":[]}),
+            SIGNED,
+        ),
+        (
+            json!({"text":"note","thoughtSignature":null,"thought_signature":false}),
+            SIGNED,
+        ),
     ] {
         let mut input = prompt();
         input["systemInstruction"] = json!({"parts":[{"text":"first"},part]});
         assert_eq!(native(input).unwrap_err(), reason);
-        assert_eq!(native(json!({"contents":[{"parts":[part]}]})).unwrap_err(), reason);
+        assert_eq!(
+            native(json!({"contents":[{"parts":[part]}]})).unwrap_err(),
+            reason
+        );
         let response = candidate(part);
-        assert_eq!(decode_response(Protocol::Gemini, response.clone()).unwrap_err(), reason);
-        assert_eq!(decode_sse(Protocol::Gemini, &format!("data: {response}\n\n")).unwrap_err(), reason);
+        assert_eq!(
+            decode_response(Protocol::Gemini, response.clone()).unwrap_err(),
+            reason
+        );
+        assert_eq!(
+            decode_sse(Protocol::Gemini, &format!("data: {response}\n\n")).unwrap_err(),
+            reason
+        );
     }
 }
 
@@ -993,13 +1208,16 @@ fn unsigned_parts_keep_existing_behavior() {
         }));
         let events = decoder.decode(&format!("data: {reply}\n\n")).unwrap();
         assert!(events.contains(&StreamEvent::ToolCallStart {
-            index, id: id.into(), name: "weather".into()
+            index,
+            id: id.into(),
+            name: "weather".into()
         }));
         let (end, rest) = events.split_last().unwrap();
         assert_eq!(end, &StreamEvent::ToolCallEnd { index });
         assert!(encoder.encode(rest).is_empty());
         let frame = encoder.encode(std::slice::from_ref(end));
-        let wire: Value = serde_json::from_str(frame.trim().strip_prefix("data: ").unwrap()).unwrap();
+        let wire: Value =
+            serde_json::from_str(frame.trim().strip_prefix("data: ").unwrap()).unwrap();
         let call = &wire["candidates"][0]["content"]["parts"][0]["functionCall"];
         assert_eq!(call["id"], id);
         assert_eq!(call["args"]["index"], index);
@@ -1016,7 +1234,8 @@ async fn signed_input_fails_before_routing() {
     input["systemInstruction"] = json!({"parts":[signed]});
     assert_inbound_error(input, SIGNED).await;
     assert_inbound_error(json!({"contents":[{"parts":[signed]}]}), SIGNED).await;
-    let thinking = json!({"contents":[{"parts":[{"text":"note","thought":true,"thought_signature":false}]}]});
+    let thinking =
+        json!({"contents":[{"parts":[{"text":"note","thought":true,"thought_signature":false}]}]});
     assert_inbound_error(thinking, THINKING).await;
 }
 
@@ -1026,7 +1245,10 @@ async fn signed_upstream_json_and_stream_fail_at_the_correct_stage() {
     for path in [GENERATE, STREAM] {
         let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
         if path == STREAM {
-            gateway.reply(([("content-type", "text/event-stream")], format!("data: {rejected}\n\n")));
+            gateway.reply((
+                [("content-type", "text/event-stream")],
+                format!("data: {rejected}\n\n"),
+            ));
         } else {
             gateway.reply(Json(rejected.clone()));
         }
@@ -1035,7 +1257,12 @@ async fn signed_upstream_json_and_stream_fail_at_the_correct_stage() {
         assert_eq!(gateway.hits().len(), 1);
         gateway.assert_settled("failed", 0, 0).await;
         let records = gateway.state.store.requests().await.unwrap();
-        assert!(records[0].errors.iter().any(|message| message.contains(SIGNED)));
+        assert!(
+            records[0]
+                .errors
+                .iter()
+                .any(|message| message.contains(SIGNED))
+        );
     }
 
     let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
@@ -1089,11 +1316,16 @@ fn gemini_usage_counts_tool_prompts_once_and_splits_thoughts() {
             reasoning_tokens: thoughts,
         }));
         let frame = SseEncoder::new(Protocol::Gemini).encode(&events);
-        let wire: Value = serde_json::from_str(frame.trim().strip_prefix("data: ").unwrap()).unwrap();
-        assert_eq!(wire["usageMetadata"]["totalTokenCount"], input + 2 + thoughts);
+        let wire: Value =
+            serde_json::from_str(frame.trim().strip_prefix("data: ").unwrap()).unwrap();
+        assert_eq!(
+            wire["usageMetadata"]["totalTokenCount"],
+            input + 2 + thoughts
+        );
     }
     for count in [json!(-1), json!("7"), json!(i64::MAX), json!(u64::MAX)] {
-        let reply = json!({"usageMetadata":{"promptTokenCount":16,"toolUsePromptTokenCount":count}});
+        let reply =
+            json!({"usageMetadata":{"promptTokenCount":16,"toolUsePromptTokenCount":count}});
         assert!(decode_response(Protocol::Gemini, reply.clone()).is_err());
         assert!(decode_sse(Protocol::Gemini, &format!("data: {reply}\n\n")).is_err());
     }
@@ -1117,7 +1349,10 @@ fn gemini_file_mime_fallback_preserves_explicit_types_and_data() {
     assert_eq!(parts[0]["fileData"]["mimeType"], "application/octet-stream");
     for (index, data) in [(1, "YQ=="), (2, "Yg==")] {
         assert_eq!(parts[index]["inlineData"]["data"], data);
-        assert_eq!(parts[index]["inlineData"]["mimeType"], "application/octet-stream");
+        assert_eq!(
+            parts[index]["inlineData"]["mimeType"],
+            "application/octet-stream"
+        );
     }
     assert_eq!(parts[3]["fileData"]["mimeType"], "application/pdf");
 }

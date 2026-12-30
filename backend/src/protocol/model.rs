@@ -224,7 +224,9 @@ impl ChatRequest {
     pub(super) fn non_gemini_tool_mode(&self, required: &'static str) -> Option<&'static str> {
         match self.tool_choice {
             ToolChoice::Validated => None,
-            ToolChoice::Auto if self.allowed_tools.is_empty() || self.restricted_gemini_auto() => None,
+            ToolChoice::Auto if self.allowed_tools.is_empty() || self.restricted_gemini_auto() => {
+                None
+            }
             ToolChoice::Auto => Some("auto"),
             ToolChoice::None => Some("none"),
             ToolChoice::Required => Some(required),
