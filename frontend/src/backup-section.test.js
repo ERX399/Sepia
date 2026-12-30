@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { act, component } from './component-test.js'
 import { runInNewContext } from 'node:vm'
 import * as React from 'react'
 import { jsx } from 'react/jsx-runtime'
@@ -607,4 +608,65 @@ test('B12 double click starts one probe, current failure releases it and polling
   await advance(2000)
   assert.equal(reads.length, 3)
   assert.equal(writes.length, 2)
+})
+
+// The same section through the element-tree harness: a newer list read wins
+// over an older one without hiding a record the dialog just imported.
+
+const mountTree = component('./components/BackupSection.tsx', 'BackupSection')
+// The reader schedules through `window`, which the element-tree harness leaves bare.
+const readerClock = { setTimeout, clearTimeout }
+const listing = (...backups) => ({ configured: true, backups })
+
+async function pauseAndClose(t) {
+  const reads = []
+  let initial = true
+  const view = await mountTree(t, {
+    modules: {
+      '../workspace': { useWorkspace: () => ({ notify: assert.fail }), useLocale: () => 'en', useTranslation: () => key => key },
+      './BackupRestoreDialog': { BackupRestoreDialog: 'BackupRestoreDialog' },
+      '../backup-status': { ...status, createBackupStatusReader: ports => status.createBackupStatusReader(ports, readerClock) },
+    },
+    api: (path, options) => {
+      assert.equal(path, '/api/v1/backups')
+      assert.equal(options.method ?? 'GET', 'GET')
+      assert.equal(options.cache, 'no-store')
+      if (initial) return Promise.resolve(listing())
+      const read = Promise.withResolvers()
+      reads.push(read)
+      return read.promise
+    },
+  })
+  initial = false
+  const button = label => view.all('button').find(b => [b.children].flat().includes(label))
+  await act(button('backupImportButton').onClick)
+  const dialog = view.first('BackupRestoreDialog')
+  await act(dialog.onImportUnknown)
+  await act(dialog.onClose)
+  assert.equal(reads.length, 2)
+  const records = () => view.all('span').filter(s => s.className === 'backup-id').map(s => s.children)
+  const hasError = () => view.all('div').some(d => d.role === 'alert')
+  return { reads, records, hasError, button }
+}
+
+for (const outcome of ['resolves', 'rejects']) {
+  test(`the imported backup stays visible when the earlier list ${outcome} after close`, async t => {
+    const { reads: [paused, closed], records, hasError } = await pauseAndClose(t)
+    await act(() => closed.resolve(listing({ id: 'imported' })))
+    assert.deepEqual(records(), ['imported'])
+    await act(() => outcome === 'resolves' ? paused.resolve(listing()) : paused.reject(new Error('offline')))
+    assert.deepEqual(records(), ['imported'])
+    assert.equal(hasError(), false)
+  })
+}
+
+test('older lists cannot end a manual refresh or clear its error', async t => {
+  const { reads, button, hasError } = await pauseAndClose(t)
+  await act(button('refresh').onClick)
+  await act(() => reads[0].resolve(listing()))
+  assert.ok(button('refresh').disabled)
+  await act(() => reads[2].reject(new Error('offline')))
+  assert.equal(button('refresh').disabled, false)
+  await act(() => reads[1].resolve(listing()))
+  assert.ok(hasError())
 })

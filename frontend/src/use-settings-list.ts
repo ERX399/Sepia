@@ -42,5 +42,7 @@ export function useSettingsList<Item>(
   }, [])
   useEffect(() => { void load() }, [])
 
-  return { items, load, isMounted }
+  // Rows this console already holds, such as a write's reply, ahead of its readback.
+  const replace = (next: Item[]) => setItems(next)
+  return { items, load, isMounted, replace }
 }

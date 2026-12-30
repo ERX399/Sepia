@@ -797,6 +797,7 @@ export function BackupSection() {
           open
           mode={restoring.mode}
           backupId={restoring.id}
+          onImportUnknown={() => void loadStatus('mutation')}
           onClose={() => {
             setRestoring(null)
             void loadStatus('mutation')
