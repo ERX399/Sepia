@@ -1769,18 +1769,18 @@ fn acquire_backup_guards(state: &crate::server::AppState) -> Result<BackupGuards
     })
 }
 
-/// The scheduled run: records one attempt per day before it starts and the
-/// success date after it completes, so a failure is retried only tomorrow.
+/// Only admitted runs consume the day's attempt. A busy tick can retry,
+/// while a failure after admission is retried only tomorrow.
 /// It waits for the whole job, the remote copies included: the success date
 /// means the day's backup finished, whatever its copies made of it.
 pub async fn create_scheduled_backup(
     state: &crate::server::AppState,
 ) -> Result<BackupRecord, String> {
+    let guards = acquire_backup_guards(state)?;
     let mut status = schedule_status(&state.data_directory);
     status.last_attempt_date = chrono::Local::now().format("%Y-%m-%d").to_string();
     status.attempts = status.attempts.saturating_add(1);
     save_schedule_status(&state.data_directory, &status)?;
-    let guards = acquire_backup_guards(state)?;
     match run_backup(
         state,
         config(&state.data_directory).include_bodies,
@@ -2396,6 +2396,89 @@ pub fn apply_retention(directory: &Path, cfg: &BackupConfig) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn scheduled_state(path: &Path) -> crate::server::AppState {
+        let store = crate::Store::connect(&path.join("sepia.db")).await.unwrap();
+        let mut state = crate::server::AppState::for_testing(store).await;
+        state.data_directory = path.to_owned();
+        save_config(
+            path,
+            &BackupConfig {
+                enabled: true,
+                daily_time: "00:00".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn busy_tick_preserves_attempt() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let state = scheduled_state(path).await;
+        configure_recovery(path, &state.keys, &uuid::Uuid::new_v4().to_string()).unwrap();
+        let now = chrono::Local::now().naive_local();
+        let operation = state.maintenance().try_operation().unwrap();
+        assert!(create_scheduled_backup(&state).await.is_err());
+        assert!(!schedule_path(path).exists());
+        assert!(scheduler_tick_due(path, now));
+        drop(operation);
+
+        let freeze = state
+            .maintenance()
+            .enter(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        let previous = ScheduleStatus {
+            attempts: 4,
+            last_attempt_date: "2001-01-02".into(),
+            last_success_date: "2001-01-01".into(),
+            last_error: "snapshot failed".into(),
+        };
+        save_schedule_status(path, &previous).unwrap();
+        let before = fs::read(schedule_path(path)).unwrap();
+        assert!(create_scheduled_backup(&state).await.is_err());
+        assert_eq!(fs::read(schedule_path(path)).unwrap(), before);
+        assert!(scheduler_tick_due(path, now));
+        drop(freeze);
+
+        create_scheduled_backup(&state).await.unwrap();
+        let status = schedule_status(path);
+        assert_eq!(status.attempts, 5);
+        assert!(status.last_error.is_empty());
+        assert!(!scheduler_tick_due(
+            path,
+            chrono::Local::now().naive_local()
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_started_failures_consume_attempts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let state = scheduled_state(path).await;
+        fs::write(recovery_path(path), []).unwrap();
+        fs::create_dir(schedule_path(path)).unwrap();
+        assert!(create_scheduled_backup(&state).await.is_err());
+        drop(acquire_backup_guards(&state).unwrap());
+        fs::remove_dir(schedule_path(path)).unwrap();
+        assert!(scheduler_tick_due(path, chrono::Local::now().naive_local()));
+
+        let Err(error) = create_scheduled_backup(&state).await else {
+            panic!("invalid recovery configuration was accepted");
+        };
+        assert_eq!(error, "backup recovery config invalid");
+        let status = schedule_status(path);
+        assert_eq!(status.last_error, error);
+        assert_eq!(status.attempts, 1);
+        let day = chrono::NaiveDate::parse_from_str(&status.last_attempt_date, "%Y-%m-%d").unwrap();
+        assert!(!scheduler_tick_due(
+            path,
+            day.and_hms_opt(23, 59, 59).unwrap()
+        ));
+    }
 
     fn check_record_cleanup(run: impl Fn(&Path, &str, fn(&Path, &str))) {
         fn prune(path: &Path, _: &str) {
