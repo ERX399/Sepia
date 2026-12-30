@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, ClipboardPaste, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
 import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiTunnelStatus } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
@@ -162,15 +162,30 @@ function ImportForm({ poolId, onClose, onSaved }: { poolId: number; onClose: () 
   </form>
 }
 
+type PoolDetails = { entries: ProxyEntry[]; health: Record<string, ProxyHealth> }
+
 export function ProxyPoolSection() {
   const { notify, providersRevision } = useWorkspace()
   const t = useTranslation()
   const [pools, setPools] = useState<ProxyPool[]>([])
   const [expanded, setExpanded] = useState<Set<number>>(new Set())
-  const [entries, setEntries] = useState<Record<number, ProxyEntry[]>>({})
-  const [health, setHealth] = useState<Record<number, Record<string, ProxyHealth>>>({})
+  const [details, setDetails] = useState<Record<number, PoolDetails>>({})
+  // Keys are open pools. Each read gets a unique identity, even after a
+  // collapse and reopen of the same pool while an old request is pending.
+  const entryReads = useRef(new Map<number, symbol | null>())
+  const summaryRead = useRef(0)
+  const mounted = useRef(true)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      ++summaryRead.current
+      entryReads.current.clear()
+    }
+  }, [])
   const [subscriptions, setSubscriptions] = useState<Record<number, ProxySubscription[]>>({})
   const [subscriptionLoader] = useState(() => createProxySubscriptionLoader(api, (poolId, rows) => {
+    if (!entryReads.current.has(poolId)) return
     setSubscriptions((current) => ({ ...current, [poolId]: rows }))
   }))
   const [poolEditing, setPoolEditing] = useState<ProxyPool | null>(null)
@@ -180,38 +195,53 @@ export function ProxyPoolSection() {
   const [importForm, setImportForm] = useState<number | null>(null)
   const [refreshJobs, setRefreshJobs] = useState<ProxyRefreshJobs>({})
   const load = async () => {
+    if (!mounted.current) return
+    const id = ++summaryRead.current
     try {
       const list = await api<ApiProxyPool[]>('/api/v1/proxy-pools')
+      if (id !== summaryRead.current) return
       setPools(list.map(mapProxyPool))
+      const present = new Set(list.map(pool => pool.id))
+      const open = entryReads.current
+      const before = open.size
+      for (const poolId of open.keys()) if (!present.has(poolId)) open.delete(poolId)
+      if (open.size !== before) setExpanded(new Set(open.keys()))
+    } catch (cause) {
+      if (id === summaryRead.current) notify(cause instanceof Error ? cause.message : String(cause))
     }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const loadEntries = async (poolId: number) => {
+    if (!entryReads.current.has(poolId)) return
+    const request = Symbol()
+    entryReads.current.set(poolId, request)
     try {
       const [list, healthMap] = await Promise.all([
         api<ApiProxyEntry[]>(`/api/v1/proxy-pools/${poolId}/entries`),
         api<Record<string, ApiProxyHealth>>(`/api/v1/proxy-pools/${poolId}/health`),
         subscriptionLoader.load(poolId),
       ])
-      setEntries((current) => ({ ...current, [poolId]: list.map(mapProxyEntry) }))
-      setHealth((current) => ({ ...current, [poolId]: Object.fromEntries(Object.entries(healthMap).map(([id, value]) => [id, mapProxyHealth(value)])) }))
-    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+      if (entryReads.current.get(poolId) !== request) return
+      const entries = list.map(mapProxyEntry)
+      const health = Object.fromEntries(Object.entries(healthMap).map(([id, value]) => [id, mapProxyHealth(value)]))
+      setDetails(current => ({ ...current, [poolId]: { entries, health } }))
+    } catch (cause) {
+      if (entryReads.current.get(poolId) === request) notify(cause instanceof Error ? cause.message : String(cause))
+    }
   }
   // Reload when a refresh touched the providers domain (SSE pushes included),
   // not only on mount — pools/entries changed by another browser must appear.
   // Requests/analytics-only refreshes never trigger this (no request storm).
   useEffect(() => {
     void load()
-    for (const poolId of expanded) void loadEntries(poolId)
-    // load/loadEntries/expanded are intentionally read fresh, not dependencies.
+    for (const poolId of entryReads.current.keys()) void loadEntries(poolId)
   }, [providersRevision])
   const toggleExpand = (poolId: number) => {
-    setExpanded((current) => {
-      const next = new Set(current)
-      if (next.has(poolId)) next.delete(poolId)
-      else { next.add(poolId); void loadEntries(poolId) }
-      return next
-    })
+    const open = entryReads.current
+    if (!open.delete(poolId)) {
+      open.set(poolId, null)
+      void loadEntries(poolId)
+    }
+    setExpanded(new Set(open.keys()))
   }
   const togglePool = async (pool: ProxyPool) => {
     try {
@@ -230,6 +260,7 @@ export function ProxyPoolSection() {
   const removePool = async (pool: ProxyPool) => {
     try {
       await api(`/api/v1/proxy-pools/${pool.id}`, { method: 'DELETE' })
+      if (entryReads.current.delete(pool.id)) setExpanded(new Set(entryReads.current.keys()))
       forgetRefreshes(Object.entries(refreshJobs).filter(([, job]) => job !== 'starting' && job.poolId === pool.id).map(([id]) => Number(id)))
       await load()
       notify(t('proxyPoolRemoved'))
@@ -243,8 +274,26 @@ export function ProxyPoolSection() {
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
   const removeEntry = async (poolId: number, entry: ProxyEntry) => {
-    try { await api(`/api/v1/proxy-pools/${poolId}/entries/${entry.id}`, { method: 'DELETE' }); await loadEntries(poolId); await load(); notify(t('proxyEntryRemoved')) }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+    try {
+      await api(`/api/v1/proxy-pools/${poolId}/entries/${entry.id}`, { method: 'DELETE' })
+    } catch (cause) {
+      if (mounted.current) notify(cause instanceof Error ? cause.message : String(cause))
+      return
+    }
+    if (!mounted.current) return
+    // The delete is committed. Retire pre-delete reads and remove both
+    // cached values before either replacement GET can fail.
+    if (entryReads.current.has(poolId)) entryReads.current.set(poolId, null)
+    setDetails(current => {
+      const pool = current[poolId]
+      if (!pool) return current
+      const health = { ...pool.health }
+      delete health[entry.id]
+      const entries = pool.entries.filter(row => row.id !== entry.id)
+      return { ...current, [poolId]: { entries, health } }
+    })
+    notify(t('proxyEntryRemoved'))
+    await Promise.all([loadEntries(poolId), load()])
   }
   const toggleSubscription = async (poolId: number, subscription: ProxySubscription) => {
     try {
@@ -333,8 +382,8 @@ export function ProxyPoolSection() {
           {(subscriptions[pool.id] || []).length === 0 && <div className="empty-state">{t('proxySubscriptionEmpty')}</div>}
         </div>
         <div className="proxy-pool-entries-head"><button type="button" className="button text-button" onClick={() => setEntryForm({ poolId: pool.id, entry: null })}><Plus size={12} />{t('proxyEntryAdd')}</button><button type="button" className="button text-button" onClick={() => setImportForm(pool.id)}><ClipboardPaste size={12} />{t('proxyImportTitle')}</button><button type="button" className="button text-button" onClick={() => void loadEntries(pool.id)}><RefreshCw size={12} />{t('proxyHealthRefresh')}</button></div>
-        {(entries[pool.id] || []).map((entry) => {
-          const entryHealth = health[pool.id]?.[String(entry.id)]
+        {(details[pool.id]?.entries || []).map((entry) => {
+          const entryHealth = details[pool.id].health[entry.id]
           const cooling = proxyCoolingDown(entryHealth, now)
           return <div className={`api-key-row proxy-entry-row ${entry.enabled ? '' : 'is-disabled'}`} key={entry.id}>
             <div><strong><code>{proxyAddress(entry)}</code></strong><span>{entry.isTunnel ? `${entry.scheme} · ${entry.host}:${entry.port} · ` : ''}{entry.source === 'subscription' ? `${t('proxyEntryFromSubscription')} · ` : ''}{entry.hasSecret || entry.isTunnel ? t('proxyEntryHasSecret') : t('proxyEntryNoSecret')} · {entryHealth ? t('proxyHealthSummary', { failures: entryHealth.consecutiveFailures, latency: entryHealth.lastLatencyMs ?? 0 }) : t('proxyHealthNone')}{cooling ? ` · ${t('proxyCooling')}` : ''}</span>{entryHealth?.lastError && <span className="proxy-entry-error">{entryHealth.lastError}</span>}</div>
@@ -343,7 +392,7 @@ export function ProxyPoolSection() {
             <button type="button" className="icon-button danger-icon" onClick={() => void removeEntry(pool.id, entry)} aria-label={t('deleteNamed', { name: proxyAddress(entry) })}><Trash2 size={15} /></button>
           </div>
         })}
-        {(entries[pool.id] || []).length === 0 && <div className="empty-state">{t('proxyPoolEntriesEmpty')}</div>}
+        {(details[pool.id]?.entries || []).length === 0 && <div className="empty-state">{t('proxyPoolEntriesEmpty')}</div>}
       </div>}
     </div>)}
     {pools.length === 0 && <div className="empty-state">{t('proxyPoolEmpty')}</div>}
