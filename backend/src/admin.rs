@@ -4255,14 +4255,26 @@ fn redact_plugin_schema_defaults(value: &Value) -> Value {
 }
 async fn read_plugin_package(
     mut multipart: axum::extract::Multipart,
-) -> Result<crate::plugin::Package, String> {
+) -> Result<crate::plugin::Package, Box<Response>> {
     let mut package = None;
-    while let Some(field) = multipart.next_field().await.map_err(|e| e.to_string())? {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return Err(Box::new(crate::server::multipart_error(err))),
+        };
         if field.name() == Some("package") {
-            package = Some(field.bytes().await.map_err(|e| e.to_string())?);
+            match field.bytes().await {
+                Ok(bytes) => package = Some(bytes),
+                Err(err) => return Err(Box::new(crate::server::multipart_error(err))),
+            }
         }
     }
-    crate::plugin::parse_package(&package.ok_or("package field required")?)
+    crate::plugin::parse_package(
+        &package
+            .ok_or_else(|| Box::new(error(StatusCode::BAD_REQUEST, "package field required")))?,
+    )
+    .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message)))
 }
 
 // Parsing validates the archive and manifest without compiling or invoking the module.
@@ -4319,7 +4331,7 @@ async fn install_plugin(
 ) -> Response {
     let parsed = match read_plugin_package(multipart).await {
         Ok(parsed) => parsed,
-        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        Err(response) => return *response,
     };
     if !review.matches(&parsed.manifest.version, &parsed.sha256) {
         return stale_plugin_review();

@@ -311,6 +311,16 @@ async fn fail_admitted_subscription(
     subscriptions_unavailable(request_id, event)
 }
 
+pub(crate) fn multipart_error(err: axum::extract::multipart::MultipartError) -> Response {
+    let status = err.status();
+    let message = match status {
+        StatusCode::BAD_REQUEST => "invalid multipart form",
+        StatusCode::PAYLOAD_TOO_LARGE => "multipart payload too large",
+        _ => "failed to read multipart form",
+    };
+    error(status, message)
+}
+
 /// Adds the privacy warning header to a reply the policy only warned about.
 pub(crate) fn with_privacy_warning(mut response: Response, warning: Option<&str>) -> Response {
     if let Some(warning) = warning
