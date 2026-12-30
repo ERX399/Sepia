@@ -16,7 +16,7 @@ import {
   type ApiSettings,
 } from './api.ts'
 import type { ChannelGroup, Plugin, Provider, RequestRecord, RouteRule, Settings } from './workspace.tsx'
-import { defaultSettings, showingSharedTheme, type SharedTheme } from './settings.ts'
+import { defaultSettings, pickInterfacePreferences, showingSharedTheme, type SharedTheme } from './settings.ts'
 
 export const workspaceDomains = [
   'providers',
@@ -95,6 +95,14 @@ export function mergeServerSettings(
     host: server.gateway_host ?? defaultSettings.host,
     port: server.gateway_port ?? defaultSettings.port,
   }
+  return mergeSharedTheme(merged, server, storage)
+}
+
+function mergeSharedTheme(
+  current: Settings,
+  server: ApiSettings,
+  storage?: Pick<Storage, 'getItem'>,
+): Settings {
   // While the gateway shares a theme it replaces this browser's own. A part
   // missing from the store takes the gateway's own default.
   const shared: SharedTheme | null = server.shared_theme_enabled
@@ -111,12 +119,7 @@ export function mergeServerSettings(
   // since this browser's settings were read: a browser that was showing the
   // shared theme gets its own back from local storage, never the shared one
   // written over it.
-  const shown = showingSharedTheme(
-    { ...merged, sharedThemeEnabled: current.sharedThemeEnabled === true },
-    shared,
-    storage,
-  )
-  return { ...shown, sharedThemeEnabled: shared !== null }
+  return showingSharedTheme(current, shared, storage)
 }
 
 function enrichProviders(providers: Provider[], analytics: ApiAnalytics): Provider[] {
@@ -160,6 +163,34 @@ export class WorkspaceRefreshQueue {
     const result = this.tail.then(operation)
     this.tail = result.catch(() => undefined)
     return result
+  }
+}
+
+// Distinguish a stale administrator session from unrelated permission failures.
+export class KeysAccessDenied extends ApiError {
+  readonly firstFailure: unknown
+  readonly keysFailedFirst: boolean
+
+  constructor(denial: ApiError, firstFailure: unknown = denial) {
+    super(denial.message, denial.status, denial.code)
+    this.firstFailure = firstFailure
+    this.keysFailedFirst = firstFailure === denial
+  }
+}
+
+/** Keep only data a non-admin can read when reusing a snapshot for the same user. */
+export function nonAdminWorkspace(snapshot: WorkspaceData): WorkspaceData {
+  const { settings } = snapshot
+  return {
+    ...snapshot,
+    clientKeys: [],
+    settings: {
+      ...defaultSettings,
+      ...pickInterfacePreferences(settings),
+      sharedThemeEnabled: settings.sharedThemeEnabled,
+      navLayout: settings.navLayout,
+      sidebarWidth: settings.sidebarWidth,
+    },
   }
 }
 
@@ -228,6 +259,15 @@ export function workspaceFailure(
   domains: readonly WorkspaceDomain[] | 'all' = 'all',
 ): { cause: unknown } | undefined {
   let first: { cause: unknown } | undefined
+  let firstFailure: unknown
+  const keysRequested = domains === 'all' || domains.includes('keys')
+  for (const cause of failed.values()) {
+    firstFailure ??= cause
+  }
+  const keysFailure = keysRequested ? failed.get('keys') : undefined
+  if (keysFailure instanceof KeysAccessDenied) {
+    return { cause: new KeysAccessDenied(keysFailure, firstFailure ?? keysFailure) }
+  }
   for (const part of readParts) {
     if (!failed.has(part) || (domains !== 'all' && (part === 'version' || !domains.includes(part)))) continue
     const cause = failed.get(part)
@@ -251,10 +291,12 @@ export async function readWorkspaceBatch(
   includeVersion: boolean,
   batch = new AbortController(),
   periodIsCurrent: () => boolean = () => true,
+  isAdmin = true,
 ): Promise<ReadReport> {
   const requested = new Set<ReadPart>(domains)
   if (requested.has('providers')) requested.add('routes')
   if (includeVersion) requested.add('version')
+  if (!isAdmin) requested.delete('keys')
   const raw: Partial<RawParts> = {}
   const failed = new Map<ReadPart, unknown>()
   const retry = new Set<WorkspaceDomain>()
@@ -265,12 +307,15 @@ export async function readWorkspaceBatch(
     try {
       raw[part] = await readGatewayResource<RawParts[K]>(fetcher, `/api/v1/${path}`, batch.signal)
     } catch (cause) {
-      if (cause instanceof ApiError && cause.status === 401) {
+      const normalized = part === 'keys' && cause instanceof ApiError && cause.status === 403
+        ? new KeysAccessDenied(cause)
+        : cause
+      if (normalized instanceof ApiError && normalized.status === 401) {
         batch.abort()
-        throw cause
+        throw normalized
       }
-      failed.set(part, cause)
-      if (part !== 'version' && transientReadError(cause)) retry.add(part)
+      failed.set(part, normalized)
+      if (part !== 'version' && transientReadError(normalized)) retry.add(part)
     }
   }
   await Promise.all(readParts.map(read))
@@ -281,7 +326,7 @@ export async function readWorkspaceBatch(
     retry.delete('analytics')
   }
   const snapshot = typeof current === 'function' ? current() : current
-  return mergeWorkspaceParts(snapshot, period, requested, raw, failed, retry)
+  return mergeWorkspaceParts(snapshot, period, requested, raw, failed, retry, isAdmin)
 }
 
 function mergeWorkspaceParts(
@@ -291,8 +336,10 @@ function mergeWorkspaceParts(
   raw: Partial<RawParts>,
   failed: Map<ReadPart, unknown>,
   retry: Set<WorkspaceDomain>,
+  isAdmin: boolean,
 ): ReadReport {
-  const next = { ...snapshot }
+  // Start from a safe snapshot even when the settings read fails or is omitted.
+  const next = isAdmin ? { ...snapshot } : nonAdminWorkspace(snapshot)
   const applied = new Set<ReadPart>()
   // Mapping errors are local data errors, never transient transport failures.
   function apply<K extends ReadPart>(part: K, map: (value: RawParts[K]) => void) {
@@ -341,7 +388,7 @@ function mergeWorkspaceParts(
   })
   apply('settings', settings => {
     if (Array.isArray(settings)) throw new Error('Invalid settings response')
-    next.settings = mergeServerSettings(snapshot.settings, settings)
+    next.settings = isAdmin ? mergeServerSettings(next.settings, settings) : mergeSharedTheme(next.settings, settings)
   })
   apply('requests', requests => { next.requests = requests.map(mapRequest) })
   apply('plugins', plugins => { next.plugins = plugins.map(mapPlugin) })
@@ -371,9 +418,12 @@ export async function loadWorkspaceSnapshot(
   period: string,
   includeVersion: boolean,
   commit?: (next: WorkspaceData) => WorkspaceData | void,
-  batch = new AbortController(),
+  batchOrIsAdmin: AbortController | boolean = new AbortController(),
+  isAdmin = true,
 ): Promise<WorkspaceData> {
-  const report = await readWorkspaceBatch(fetcher, current, domains, period, includeVersion, batch)
+  const batch = typeof batchOrIsAdmin === 'boolean' ? new AbortController() : batchOrIsAdmin
+  if (typeof batchOrIsAdmin === 'boolean') isAdmin = batchOrIsAdmin
+  const report = await readWorkspaceBatch(fetcher, current, domains, period, includeVersion, batch, () => true, isAdmin)
   const next = report.applied.size ? commit?.(report.next) ?? report.next : report.next
   const failure = workspaceFailure(report.failed)
   if (failure) throw failure.cause

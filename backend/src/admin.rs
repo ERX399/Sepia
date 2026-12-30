@@ -571,9 +571,18 @@ async fn session(State(state): State<AppState>, headers: HeaderMap) -> Response 
 }
 async fn auth(
     State(state): State<AppState>,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: Next,
 ) -> Response {
+    // Axum dispatches HEAD to these GET handlers and strips the body on return.
+    // Keep both authorization and the mutation notifier on the read path.
+    let raw = request.uri().path();
+    let path = raw.strip_prefix("/api/v1").unwrap_or(raw);
+    if request.method() == axum::http::Method::HEAD
+        && matches!(path, "/users" | "/keys" | "/settings")
+    {
+        *request.method_mut() = axum::http::Method::GET;
+    }
     if request.method() != axum::http::Method::GET
         && let Some(origin) = request
             .headers()
@@ -640,7 +649,6 @@ async fn auth(
                     return error(StatusCode::FORBIDDEN, "read-only role");
                 }
             }
-            let mut request = request;
             request.extensions_mut().insert(session);
             next.run(request).await
         }
@@ -1514,7 +1522,13 @@ async fn backup_check_cancel(
     }
 }
 
-async fn users(State(state): State<AppState>) -> Response {
+async fn users(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
     match state.store.users().await {
         Ok(users) => Json(json!({
             "users": users.iter().map(|user| json!({
@@ -2747,7 +2761,13 @@ async fn update_route(
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
-async fn keys(State(state): State<AppState>) -> Response {
+async fn keys(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
+    if let Some(response) = admin_only(&session) {
+        return response;
+    }
     match client_keys_value(&state).await {
         Ok(records) => Json(records).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
@@ -3793,9 +3813,33 @@ struct PrivacyDryRunInput {
     settings: std::collections::HashMap<String, Value>,
 }
 
-async fn settings(State(state): State<AppState>) -> Response {
+fn console_settings_for_role(
+    role: UserRole,
+    settings: std::collections::HashMap<String, Value>,
+) -> Value {
+    if role == UserRole::Admin {
+        return json!(settings);
+    }
+    let Some(theme) = crate::Store::shared_theme_value(&settings) else {
+        return json!({"shared_theme_enabled": false});
+    };
+    json!({
+        "shared_theme_enabled": true,
+        "shared_theme_skin": theme["skin"],
+        "shared_theme_mode": theme["mode"],
+        "shared_theme_accent": theme["accent"],
+        "shared_theme_log_style": theme["log_style"],
+        "shared_theme_nav_layout": theme["nav_layout"],
+        "shared_theme_sidebar_width": theme["sidebar_width"],
+    })
+}
+
+async fn settings(
+    State(state): State<AppState>,
+    Extension(session): Extension<AdminSession>,
+) -> Response {
     match state.store.settings().await {
-        Ok(settings) => Json(json!(settings)).into_response(),
+        Ok(settings) => Json(console_settings_for_role(session.role, settings)).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
@@ -5462,6 +5506,30 @@ mod metadata_sync_tests {
             }
             assert!(events.try_recv().is_err());
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn console_settings_exclude_unknown_fields_by_default() {
+    let mut settings = std::collections::HashMap::from([
+        ("future_setting".to_owned(), json!(true)),
+        ("privacy_enabled".to_owned(), json!(true)),
+        ("key_login_max_failed".to_owned(), json!(7)),
+        ("gateway_deployment".to_owned(), json!("local")),
+    ]);
+    for enabled in [true, false] {
+        settings.insert("shared_theme_enabled".to_owned(), json!(enabled));
+        for role in [UserRole::Viewer, UserRole::Editor] {
+            let result = console_settings_for_role(role, settings.clone());
+            assert!(result["shared_theme_enabled"] == enabled);
+            assert!(
+                settings
+                    .keys()
+                    .all(|name| name == "shared_theme_enabled" || result.get(name).is_none())
+            );
+        }
+        assert!(console_settings_for_role(UserRole::Admin, settings.clone()) == json!(settings));
     }
 }
 
