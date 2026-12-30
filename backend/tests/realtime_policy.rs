@@ -1,0 +1,370 @@
+use futures_util::{SinkExt, StreamExt};
+use sepia_gateway::{
+    KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
+    server::{AppState, app},
+};
+use serde_json::json;
+use sqlx::SqlitePool;
+use std::{net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, accept_async, connect_async,
+    tungstenite::{Error, Message, client::IntoClientRequest},
+};
+
+const PATHS: [&str; 2] = ["/v1/realtime", "/v1/live"];
+const LIMIT: Duration = Duration::from_secs(10);
+
+struct Gateway {
+    _dir: tempfile::TempDir,
+    store: Store,
+    db: SqlitePool,
+    pool: i64,
+    addr: SocketAddr,
+    client: String,
+}
+
+impl Gateway {
+    async fn new(target: impl std::fmt::Display, enabled: bool, bound: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("realtime.db");
+        let store = Store::connect(&path).await.unwrap();
+        let db = SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        let pool = store.create_proxy_pool("edge", 1, 60).await.unwrap().id;
+        store
+            .set_setting("proxy_pool_enabled", &json!(enabled))
+            .await
+            .unwrap();
+        let provider = store
+            .create_provider(
+                NewProvider {
+                    name: "upstream".into(),
+                    protocol: ProviderProtocol::OpenAI,
+                    endpoint: format!("http://{target}/v1"),
+                    models: vec!["candidate".into()],
+                    plugin_id: None,
+                    mode: "single".into(),
+                    rewrite: Default::default(),
+                },
+                &uuid::Uuid::new_v4().to_string(),
+                &[],
+                &KeyStore::testing(),
+            )
+            .await
+            .unwrap();
+        if bound {
+            sqlx::query("UPDATE providers SET proxy_pool_id = ? WHERE id = ?")
+                .bind(pool)
+                .bind(provider.id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        store
+            .create_route(NewRoute {
+                slug: "audio".into(),
+                name: "audio".into(),
+                description: String::new(),
+                patterns: vec!["audio".into()],
+                provider_id: provider.id,
+                model: "candidate".into(),
+                candidates: vec![(provider.id, "candidate".into())],
+                is_default: false,
+                list_members: true,
+                rewrite: Default::default(),
+            })
+            .await
+            .unwrap();
+        let client = store
+            .create_client_key(UpsertClientKey {
+                name: "listener".into(),
+                models: vec!["audio".into()],
+                token_limit: 0,
+                max_amount_micros: 0,
+                rpm: 0,
+                tpm: 0,
+                expires_at: None,
+                secret: None,
+            })
+            .await
+            .unwrap()
+            .plaintext;
+        let state = AppState::for_testing(store.clone()).await;
+        let listener = listen().await;
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(
+            axum::serve(
+                listener,
+                app(state).into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .into_future(),
+        );
+        Self {
+            _dir: dir,
+            store,
+            db,
+            pool,
+            addr,
+            client,
+        }
+    }
+
+    async fn add_proxy(&self, listener: &TcpListener, scheme: &str) -> i64 {
+        self.store
+            .add_proxy_entry(
+                self.pool,
+                scheme,
+                "127.0.0.1",
+                listener.local_addr().unwrap().port().into(),
+                "",
+                None,
+                &KeyStore::testing(),
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    async fn open(&self, path: &str) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>, u16> {
+        let mut request = format!("ws://{}{path}?model=audio", self.addr)
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            http::header::AUTHORIZATION,
+            format!("Bearer {}", self.client).parse().unwrap(),
+        );
+        match timeout(LIMIT, connect_async(request)).await.unwrap() {
+            Ok((socket, _)) => Ok(socket),
+            Err(Error::Http(response)) => Err(response.status().as_u16()),
+            Err(_) => panic!("WebSocket transport failed"),
+        }
+    }
+
+    async fn counts(&self) -> (i64, i64, i64) {
+        sqlx::query_as("SELECT (SELECT COUNT(*) FROM requests), (SELECT COUNT(*) FROM realtime_sessions), (SELECT COUNT(*) FROM quota_reservations)")
+            .fetch_one(&self.db).await.unwrap()
+    }
+}
+
+async fn listen() -> TcpListener {
+    TcpListener::bind(("127.0.0.1", 0)).await.unwrap()
+}
+
+async fn tunnel(proxy: &TcpListener, target: SocketAddr, status: u16) -> TcpStream {
+    let (mut socket, _) = proxy.accept().await.unwrap();
+    let mut lines = BufReader::new(&mut socket).lines();
+    let first = lines.next_line().await.unwrap().unwrap();
+    assert!(first == format!("CONNECT {target} HTTP/1.1"));
+    while let Some(line) = lines.next_line().await.unwrap() {
+        if line.is_empty() {
+            break;
+        }
+        assert!(!line.split_once(':').is_some_and(|(name, _)| {
+            name.eq_ignore_ascii_case(http::header::AUTHORIZATION.as_str())
+        }));
+    }
+    socket
+        .write_all(format!("HTTP/1.1 {status} Reply\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    socket
+}
+
+async fn exchange(gateway: &Gateway, path: &str, socket: impl Future<Output = TcpStream>) {
+    let client = async {
+        let mut ws = gateway.open(path).await.unwrap();
+        let frame = Message::text("ping");
+        assert!(ws.send(frame.clone()).await.is_ok());
+        assert!(matches!(ws.next().await, Some(Ok(reply)) if reply == frame));
+        let _ = ws.close(None).await;
+    };
+    let upstream = async {
+        let Ok(mut ws) = accept_async(socket.await).await else {
+            panic!("upstream handshake failed")
+        };
+        let Some(Ok(frame)) = ws.next().await else {
+            panic!("no frame")
+        };
+        assert!(ws.send(frame).await.is_ok());
+    };
+    timeout(LIMIT, async { tokio::join!(client, upstream) })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn both_paths_require_a_healthy_bound_pool_and_rotate_nodes() {
+    let direct = listen().await;
+    let target = direct.local_addr().unwrap();
+    let gateway = Gateway::new(target, true, true).await;
+    for path in PATHS {
+        assert!(matches!(gateway.open(path).await, Err(503)));
+    }
+    assert_eq!(gateway.counts().await, (0, 0, 0));
+    let proxies = [listen().await, listen().await];
+    let first = gateway.add_proxy(&proxies[0], "http").await;
+    let second = gateway.add_proxy(&proxies[1], "http").await;
+    gateway
+        .store
+        .set_proxy_pool_enabled(gateway.pool, false)
+        .await
+        .unwrap();
+    assert!(matches!(gateway.open(PATHS[0]).await, Err(503)));
+    gateway
+        .store
+        .set_proxy_pool_enabled(gateway.pool, true)
+        .await
+        .unwrap();
+    for (path, proxy) in PATHS.into_iter().zip(&proxies) {
+        exchange(&gateway, path, tunnel(proxy, target, 200)).await;
+    }
+    let health = gateway.store.proxy_health(gateway.pool).await.unwrap();
+    for id in [first, second] {
+        assert_eq!(health[&id].consecutive_failures, 0);
+        assert!(health[&id].last_latency_ms.is_some());
+    }
+    assert!(
+        matches!(direct.into_std().unwrap().accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    );
+}
+
+#[tokio::test]
+async fn disabled_or_unbound_pool_preserves_direct_connections() {
+    for (enabled, bound) in [(false, true), (true, false)] {
+        let direct = listen().await;
+        let gateway = Gateway::new(direct.local_addr().unwrap(), enabled, bound).await;
+        exchange(&gateway, PATHS[0], async {
+            direct.accept().await.unwrap().0
+        })
+        .await;
+        assert!(
+            gateway
+                .store
+                .proxy_health(gateway.pool)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_proxy_rejection_cools_the_node_and_never_retries_direct() {
+    let direct = listen().await;
+    let target = direct.local_addr().unwrap();
+    let gateway = Gateway::new(target, true, true).await;
+    let proxy = listen().await;
+    let id = gateway.add_proxy(&proxy, "http").await;
+    for status in [200, 407] {
+        let mut ws = gateway.open(PATHS[1]).await.unwrap();
+        timeout(LIMIT, async {
+            let mut socket = tunnel(&proxy, target, status).await;
+            if status == 200 {
+                socket
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+            drop(socket);
+            let _ = ws.next().await;
+        })
+        .await
+        .unwrap();
+        let health = gateway.store.proxy_health(gateway.pool).await.unwrap();
+        assert_eq!(health[&id].consecutive_failures, i64::from(status == 407));
+    }
+    assert!(matches!(gateway.open(PATHS[0]).await, Err(503)));
+    assert_eq!(gateway.counts().await, (2, 2, 0));
+    assert!(
+        matches!(direct.into_std().unwrap().accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    );
+}
+
+#[tokio::test]
+async fn local_failures_do_not_leave_reservations() {
+    let direct = listen().await;
+    let gateway = Gateway::new(direct.local_addr().unwrap(), true, true).await;
+    gateway.add_proxy(&listen().await, "http").await;
+    sqlx::query("CREATE TRIGGER reject_session BEFORE INSERT ON realtime_sessions BEGIN SELECT RAISE(ABORT, 'unavailable'); END")
+        .execute(&gateway.db).await.unwrap();
+    assert!(matches!(gateway.open(PATHS[0]).await, Err(500)));
+    assert_eq!(gateway.counts().await, (1, 0, 0));
+    sqlx::query("DROP TABLE proxy_health")
+        .execute(&gateway.db)
+        .await
+        .unwrap();
+    assert!(matches!(gateway.open(PATHS[0]).await, Err(503)));
+    assert_eq!(gateway.counts().await, (1, 0, 0));
+}
+
+#[tokio::test]
+async fn socks_resolves_locally_only_for_socks5() {
+    for (scheme, target) in [
+        ("socks5", "localhost:8080"),
+        ("socks5h", "upstream.invalid:8080"),
+    ] {
+        let gateway = Gateway::new(target, true, true).await;
+        let proxy = listen().await;
+        gateway.add_proxy(&proxy, scheme).await;
+        exchange(&gateway, PATHS[1], async {
+            let (mut stream, _) = proxy.accept().await.unwrap();
+            let mut greeting = [0; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+            let mut command = [0; 4];
+            stream.read_exact(&mut command).await.unwrap();
+            match (scheme, command[3]) {
+                ("socks5", 1) => {
+                    stream.read_exact(&mut [0; 4]).await.unwrap();
+                }
+                ("socks5", 4) => {
+                    stream.read_exact(&mut [0; 16]).await.unwrap();
+                }
+                ("socks5h", 3) => {
+                    let mut host = vec![0; stream.read_u8().await.unwrap().into()];
+                    stream.read_exact(&mut host).await.unwrap();
+                    assert!(host == b"upstream.invalid");
+                }
+                _ => panic!("wrong SOCKS address type"),
+            }
+            assert_eq!(stream.read_u16().await.unwrap(), 8080);
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+            stream
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_pending_tunnel_releases_quota_without_penalizing_the_node() {
+    let gateway = Gateway::new("upstream.invalid:8080", true, true).await;
+    let proxy = listen().await;
+    gateway.add_proxy(&proxy, "http").await;
+    let mut ws = gateway.open(PATHS[0]).await.unwrap();
+    timeout(LIMIT, async {
+        let (_pending, _) = proxy.accept().await.unwrap();
+        ws.close(None).await.unwrap();
+        let _ = ws.next().await;
+    })
+    .await
+    .unwrap();
+    assert!(
+        gateway
+            .store
+            .proxy_health(gateway.pool)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(gateway.counts().await, (1, 1, 0));
+}

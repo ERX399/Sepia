@@ -4,6 +4,8 @@
 //! can retry before a response starts, while a realtime session becomes an
 //! external side effect as soon as the first media or protocol frame is sent.
 
+mod egress;
+
 use axum::{
     extract::{ConnectInfo, Query, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
@@ -14,10 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Instant};
 use tokio::sync::Mutex;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, protocol::Message},
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Message};
 
 use crate::{
     ProviderProtocol,
@@ -194,6 +193,30 @@ pub async fn realtime_upgrade(
             );
         }
     };
+    let egress = match state
+        .proxies
+        .pick_candidate(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+        )
+        .await
+        .and_then(|candidate| egress::Egress::prepare(candidate, &upstream_url))
+    {
+        Ok(egress) => egress,
+        Err(()) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "realtime proxy unavailable",
+            );
+        }
+    };
+    let plan = RealtimeHandshakePlan {
+        upstream_url,
+        key,
+        egress,
+    };
     let request_id = match state
         .store
         .begin_request(client.id, ProviderProtocol::OpenAI, &model)
@@ -242,7 +265,7 @@ pub async fn realtime_upgrade(
         // The reservation was taken; the request ends like any failure after
         // admission (`failed`), with the stored status the console and the
         // replica backfill know.
-        guard.reject("failed").await;
+        let _ = guard.complete("failed", 0, 0, Some(0)).await;
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "realtime observability unavailable",
@@ -250,7 +273,6 @@ pub async fn realtime_upgrade(
     }
     let summary = SessionSummary::new(session_id, request_id, "generic".into(), model, provider.id);
     let summary = Arc::new(Mutex::new(summary));
-    let path = upstream_path;
     let activity = state.maintenance().track();
     let handshake_timeout =
         std::time::Duration::from_secs(snapshot.connect_timeout_seconds.clamp(1, 120));
@@ -260,9 +282,7 @@ pub async fn realtime_upgrade(
             run_session(
                 state,
                 socket,
-                upstream_url,
-                key,
-                path,
+                plan,
                 summary,
                 guard,
                 activity,
@@ -310,20 +330,26 @@ fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, Strin
     Ok(url.to_string())
 }
 
-// The upgrade closure hands over the session's own state; a struct would only
-// move the same fields one hop later.
-#[allow(clippy::too_many_arguments)]
+struct RealtimeHandshakePlan {
+    upstream_url: String,
+    key: String,
+    egress: egress::Egress,
+}
+
 async fn run_session(
     state: AppState,
     client_socket: axum::extract::ws::WebSocket,
-    upstream_url: String,
-    key: String,
-    _path: String,
+    plan: RealtimeHandshakePlan,
     summary: Arc<Mutex<SessionSummary>>,
     guard: crate::lifecycle::RequestGuard,
     _activity: crate::maintenance::Activity,
     handshake_timeout: std::time::Duration,
 ) {
+    let RealtimeHandshakePlan {
+        upstream_url,
+        key,
+        egress,
+    } = plan;
     let mut request = match upstream_url.as_str().into_client_request() {
         Ok(request) => request,
         Err(_) => {
@@ -337,7 +363,7 @@ async fn run_session(
     };
     request.headers_mut().insert("authorization", value);
     let (mut client_sink, mut client_stream) = client_socket.split();
-    let handshake = connect_async(request);
+    let handshake = egress.connect_upstream(&state.store, request);
     tokio::pin!(handshake);
     let deadline = tokio::time::sleep(handshake_timeout);
     tokio::pin!(deadline);
@@ -347,7 +373,7 @@ async fn run_session(
         tokio::select! {
             result = &mut handshake => {
                 match result {
-                    Ok((socket, _)) => break socket,
+                    Ok(socket) => break socket,
                     Err(_) => {
                         finish_session(&state.store, &summary, guard, "upstream_handshake_failed").await;
                         return;
@@ -601,6 +627,7 @@ fn frame_metadata(message: &Message) -> (&'static str, Option<String>, Option<St
 mod tests {
     use super::*;
     use futures_util::{sink, stream};
+    use tokio_tungstenite::connect_async;
 
     async fn session(
         store: &crate::Store,
@@ -734,9 +761,11 @@ mod tests {
                     run_session(
                         state,
                         socket,
-                        format!("ws://{address}/reject"),
-                        String::new(),
-                        String::new(),
+                        RealtimeHandshakePlan {
+                            upstream_url: format!("ws://{address}/reject"),
+                            key: String::new(),
+                            egress: egress::Egress::Direct,
+                        },
                         summary,
                         guard,
                         activity,
