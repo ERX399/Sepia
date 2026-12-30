@@ -1232,7 +1232,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn final_write_failure_preserves_old_config_and_prevents_spawn() {
+    async fn final_write_failure_cleans_config_and_prevents_spawn() {
         let directory = tempfile::tempdir().unwrap();
         let store = crate::Store::connect(&directory.path().join("tunnel.db"))
             .await
@@ -1280,8 +1280,7 @@ mod tests {
         assert_eq!(supervisor.status().state, "error");
         assert!(supervisor.status().error.starts_with("sing-box config"));
         assert!(!path.with_extension("json.tmp").exists());
-        assert!(path.symlink_metadata().unwrap().is_file());
-        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+        assert!(path.symlink_metadata().is_err());
     }
 
     /// The core routing contract: every inlet must carry an explicit route rule
