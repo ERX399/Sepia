@@ -141,6 +141,14 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
         _ => Ok(ContentBlock::Text(String::new())),
     }
 }
+fn tool_arguments(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(raw) => Ok(raw.clone()),
+        Value::Object(_) => Ok(value.to_string()),
+        _ => Err("tool arguments must be a string or object".into()),
+    }
+}
+
 fn tool_call(value: &Value) -> Result<ContentBlock, String> {
     let call = object(value)?;
     let function = object(
@@ -151,17 +159,10 @@ fn tool_call(value: &Value) -> Result<ContentBlock, String> {
     Ok(ContentBlock::ToolCall {
         id: call.get("id").and_then(Value::as_str).unwrap_or("").into(),
         name: text(function.get("name"))?,
-        arguments: function
-            .get("arguments")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                function
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}))
-                    .to_string()
-            }),
+        arguments: match function.get("arguments") {
+            Some(value) => tool_arguments(value)?,
+            None => "{}".into(),
+        },
     })
 }
 fn tool(value: &Value) -> Result<Tool, String> {
@@ -758,7 +759,157 @@ mod encoder_tests {
     }
 }
 
-pub fn decode_sse(root: &Map<String, Value>) -> Result<Vec<StreamEvent>, String> {
+// Keep only metadata, pre-start fragments and whole-object snapshots. Ordinary
+// fragments after Start go straight to the consumer and are never deduplicated.
+const MAX_STREAM_CALLS: usize = 1024;
+
+#[derive(Default)]
+enum StreamArguments {
+    #[default]
+    Empty,
+    Fragments(String),
+    Snapshot(String),
+}
+
+#[derive(Default)]
+pub(super) struct StreamCall {
+    id: String,
+    name: String,
+    started: bool,
+    arguments: StreamArguments,
+}
+
+fn reserve_call_bytes(retained: &mut usize, bytes: usize) -> Result<(), String> {
+    if bytes > crate::stream_capture::BODY_LIMIT - *retained {
+        return Err("upstream Chat tool state exceeds 1 MiB limit".into());
+    }
+    *retained += bytes;
+    Ok(())
+}
+
+fn merge_field(field: &mut String, value: &str, retained: &mut usize) -> Result<(), String> {
+    if !value.is_empty() && field.as_str() != value {
+        if !field.is_empty() {
+            return Err("conflicting upstream Chat tool call id or name".into());
+        }
+        reserve_call_bytes(retained, value.len())?;
+        field.push_str(value);
+    }
+    Ok(())
+}
+
+impl StreamCall {
+    fn start(
+        &mut self,
+        index: usize,
+        retained: &mut usize,
+        output: &mut Vec<StreamEvent>,
+    ) -> Result<(), String> {
+        if self.started {
+            return Ok(());
+        }
+        if self.name.is_empty() {
+            return Err("upstream Chat tool call is missing a function name".into());
+        }
+        self.started = true;
+        output.push(StreamEvent::ToolCallStart {
+            index,
+            id: self.id.clone(),
+            name: self.name.clone(),
+        });
+        let arguments = match &mut self.arguments {
+            StreamArguments::Empty => return Ok(()),
+            StreamArguments::Fragments(pending) => {
+                *retained -= pending.len();
+                std::mem::take(pending)
+            }
+            StreamArguments::Snapshot(full) => full.clone(),
+        };
+        output.push(StreamEvent::ToolCallDelta { index, arguments });
+        Ok(())
+    }
+
+    fn push_arguments(
+        &mut self,
+        index: usize,
+        value: &Value,
+        retained: &mut usize,
+        output: &mut Vec<StreamEvent>,
+    ) -> Result<(), String> {
+        let arguments = tool_arguments(value)?;
+        match (&mut self.arguments, value.is_object()) {
+            (StreamArguments::Snapshot(old), true) if *old == arguments => return Ok(()),
+            (StreamArguments::Snapshot(_), true) => {
+                return Err("conflicting upstream Chat tool argument snapshots".into());
+            }
+            (StreamArguments::Snapshot(_), false) | (StreamArguments::Fragments(_), true) => {
+                return Err("mixed upstream Chat tool argument snapshots and fragments".into());
+            }
+            (slot @ StreamArguments::Empty, true) => {
+                reserve_call_bytes(retained, arguments.len())?;
+                *slot = StreamArguments::Snapshot(arguments.clone());
+            }
+            (slot @ StreamArguments::Empty, false) => {
+                *slot = StreamArguments::Fragments(String::new());
+            }
+            (StreamArguments::Fragments(_), false) => {}
+        }
+        if self.started {
+            output.push(StreamEvent::ToolCallDelta { index, arguments });
+        } else if let StreamArguments::Fragments(pending) = &mut self.arguments {
+            reserve_call_bytes(retained, arguments.len())?;
+            pending.push_str(&arguments);
+        }
+        Ok(())
+    }
+}
+
+impl super::OpenAIState {
+    fn tool_delta(&mut self, call: &Value, output: &mut Vec<StreamEvent>) -> Result<(), String> {
+        let call = object(call)?;
+        let index = usize::try_from(optional_u64(call, "index")?.unwrap_or(0))
+            .map_err(|_| "invalid Chat tool call index")?;
+        let function = call
+            .get("function")
+            .filter(|v| !v.is_null())
+            .map(object)
+            .transpose()?;
+        fn field(value: Option<&Value>) -> Result<&str, String> {
+            match value {
+                None | Some(Value::Null) => Ok(""),
+                Some(value) => value
+                    .as_str()
+                    .ok_or_else(|| "Chat tool id and name must be strings".into()),
+            }
+        }
+        let id = field(call.get("id"))?;
+        let name = field(function.and_then(|f| f.get("name")))?;
+        let arguments = function
+            .and_then(|f| f.get("arguments"))
+            .filter(|v| !v.is_null() && v.as_str() != Some(""));
+        if id.is_empty() && name.is_empty() && arguments.is_none() {
+            return Ok(());
+        }
+        if self.calls.len() >= MAX_STREAM_CALLS && !self.calls.contains_key(&index) {
+            return Err("upstream Chat tool call index count exceeds limit".into());
+        }
+        let entry = self.calls.entry(index).or_default();
+        merge_field(&mut entry.id, id, &mut self.retained_bytes)?;
+        merge_field(&mut entry.name, name, &mut self.retained_bytes)?;
+        if !entry.id.is_empty() && !entry.name.is_empty() {
+            entry.start(index, &mut self.retained_bytes, output)?;
+        }
+        if let Some(value) = arguments {
+            entry.push_arguments(index, value, &mut self.retained_bytes, output)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn decode_sse(
+    root: &Map<String, Value>,
+    state: &mut super::OpenAIState,
+) -> Result<Vec<StreamEvent>, String> {
     if root.get("error").is_some_and(|error| !error.is_null()) {
         return Err("upstream stream error".into());
     }
@@ -786,6 +937,10 @@ pub fn decode_sse(root: &Map<String, Value>) -> Result<Vec<StreamEvent>, String>
                 reasoning_tokens,
             });
         }
+    }
+    // Chat may send a usage-only frame after the finish reason.
+    if state.finished {
+        return Ok(output);
     }
     let choices = root.get("choices").and_then(Value::as_array);
     if choices.is_some_and(|choices| choices.len() > 1) {
@@ -826,39 +981,15 @@ pub fn decode_sse(root: &Map<String, Value>) -> Result<Vec<StreamEvent>, String>
                 .into_iter()
                 .flatten()
             {
-                let call = object(call)?;
-                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let function = call
-                    .get("function")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                if call.get("id").and_then(Value::as_str).is_some()
-                    || function.get("name").and_then(Value::as_str).is_some()
-                {
-                    output.push(StreamEvent::ToolCallStart {
-                        index,
-                        id: call.get("id").and_then(Value::as_str).unwrap_or("").into(),
-                        name: function
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .into(),
-                    });
-                }
-                if let Some(arguments) = function
-                    .get("arguments")
-                    .and_then(Value::as_str)
-                    .filter(|arguments| !arguments.is_empty())
-                {
-                    output.push(StreamEvent::ToolCallDelta {
-                        index,
-                        arguments: arguments.into(),
-                    });
-                }
+                state.tool_delta(call, &mut output)?;
             }
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+            for (index, mut call) in std::mem::take(&mut state.calls) {
+                call.start(index, &mut state.retained_bytes, &mut output)?;
+            }
+            state.retained_bytes = 0;
+            state.finished = true;
             output.push(StreamEvent::Stop(finish(Some(reason))));
         }
     }
