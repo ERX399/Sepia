@@ -239,10 +239,10 @@ impl russh_sftp::server::Handler for MemorySftp {
         // CLOSE has already made the temporary visible. Block only this
         // request, without holding the store lock needed by a second session.
         let pause = self.store.lock().await.pause.take();
-        if let Some(gate) = &pause {
-            if !gate.after_move {
-                gate.wait().await;
-            }
+        if let Some(gate) = &pause
+            && !gate.after_move
+        {
+            gate.wait().await;
         }
         let result = {
             let mut store = self.store.lock().await;
