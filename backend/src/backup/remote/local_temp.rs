@@ -1,13 +1,13 @@
 //! Keep the exclusive file handle until the upload has been published or removed.
 use std::{fs::File, io, path::Path};
 
+pub(super) const ANONYMOUS: bool = cfg!(any(target_os = "linux", target_os = "android"));
+
 pub(super) struct LocalTemp {
     pub(super) file: File,
     #[cfg(unix)]
     parent: File,
-    #[cfg(unix)]
-    stage: File,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     name: String,
     #[cfg(windows)]
     _parent: File,
@@ -15,74 +15,107 @@ pub(super) struct LocalTemp {
     directory: std::path::PathBuf,
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod anonymous {
+    use super::*;
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, linkat, open, openat};
+    use rustix::io::Errno;
+    use std::os::fd::AsRawFd;
+
+    impl LocalTemp {
+        pub fn create(directory: &Path, _name: &str) -> io::Result<Self> {
+            let parent = open(
+                directory,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            // No directory entry exists for another writer to replace. Do
+            // not fall back to a checked pathname on unsupported mounts.
+            let file = openat(
+                &parent,
+                ".",
+                OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )?;
+            Ok(Self {
+                file: file.into(),
+                parent: parent.into(),
+            })
+        }
+
+        pub fn finish(&self, publish: Option<&str>) -> io::Result<()> {
+            let Some(target) = publish else {
+                // Closing the last descriptor reclaims the anonymous inode.
+                return Ok(());
+            };
+            // Publish the exact open inode in one operation. An existing
+            // destination wins, including one created during the upload.
+            match linkat(&self.file, "", &self.parent, target, AtFlags::EMPTY_PATH) {
+                // Older kernels restrict AT_EMPTY_PATH to privileged callers.
+                Err(Errno::NOENT | Errno::PERM) => linkat(
+                    CWD,
+                    format!("/proc/self/fd/{}", self.file.as_raw_fd()),
+                    &self.parent,
+                    target,
+                    AtFlags::SYMLINK_FOLLOW,
+                ),
+                result => result,
+            }?;
+            Ok(())
+        }
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 mod unix {
     use super::*;
-    use rustix::fs::{
-        AtFlags, Mode, OFlags, fstat, mkdirat, open, openat, renameat, statat, unlinkat,
-    };
+    use rustix::fs::{AtFlags, Mode, OFlags, fstat, open, openat, renameat, statat, unlinkat};
     use std::os::unix::fs::MetadataExt;
 
-    const DIRECTORY: OFlags = OFlags::RDONLY
-        .union(OFlags::DIRECTORY)
-        .union(OFlags::NOFOLLOW)
-        .union(OFlags::CLOEXEC);
-    const ARCHIVE: &str = "archive";
-
-    fn verify(directory: &File, name: &str, handle: &File) -> io::Result<()> {
-        let entry = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let owned = fstat(handle)?;
-        if (entry.st_dev, entry.st_ino) != (owned.st_dev, owned.st_ino) {
-            return Err(io::ErrorKind::InvalidData.into());
+    // Without anonymous inodes, require a private namespace. The gateway's
+    // service account must be the only writer, including across mounts.
+    fn require_private_parent(parent: &File) -> io::Result<()> {
+        let metadata = parent.metadata()?;
+        if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o022 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
-        Ok(())
-    }
-
-    fn remove_stage(parent: &File, name: &str, stage: &File) -> io::Result<()> {
-        verify(parent, name, stage)?;
-        unlinkat(parent, name, AtFlags::REMOVEDIR)?;
         Ok(())
     }
 
     impl LocalTemp {
         pub fn create(directory: &Path, name: &str) -> io::Result<Self> {
-            // A stat followed by unlink in the shared destination still races
-            // another writer. Only operate on the file inside a pinned 0700
-            // directory, on the same filesystem as the published archive.
-            let parent = File::from(open(directory, DIRECTORY, Mode::empty())?);
-            mkdirat(&parent, name, Mode::RUSR | Mode::WUSR | Mode::XUSR)?;
-            let stage = File::from(openat(&parent, name, DIRECTORY, Mode::empty())?);
-            let metadata = stage.metadata()?;
-            if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0
-            {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
+            let parent = File::from(open(
+                directory,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?);
+            require_private_parent(&parent)?;
             let file = openat(
-                &stage,
-                ARCHIVE,
+                &parent,
+                name,
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC,
                 Mode::RUSR | Mode::WUSR,
-            )
-            .inspect_err(|_| {
-                let _ = remove_stage(&parent, name, &stage);
-            })?;
+            )?;
             Ok(Self {
                 file: file.into(),
                 parent,
-                stage,
                 name: name.into(),
             })
         }
 
         pub fn finish(&self, publish: Option<&str>) -> io::Result<()> {
-            verify(&self.parent, &self.name, &self.stage)?;
-            verify(&self.stage, ARCHIVE, &self.file)?;
-            if let Some(target) = publish {
-                renameat(&self.stage, ARCHIVE, &self.parent, target)?;
-            } else {
-                unlinkat(&self.stage, ARCHIVE, AtFlags::empty())?;
+            require_private_parent(&self.parent)?;
+            let entry = statat(&self.parent, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            let owned = fstat(&self.file)?;
+            if (entry.st_dev, entry.st_ino) != (owned.st_dev, owned.st_ino) {
+                return Err(io::ErrorKind::InvalidData.into());
             }
-            remove_stage(&self.parent, &self.name, &self.stage)
+            if let Some(target) = publish {
+                renameat(&self.parent, self.name.as_str(), &self.parent, target)?;
+            } else {
+                unlinkat(&self.parent, self.name.as_str(), AtFlags::empty())?;
+            }
+            Ok(())
         }
     }
 }

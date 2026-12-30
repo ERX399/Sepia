@@ -8,7 +8,6 @@
 use base64::Engine;
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use russh::keys::HashAlg;
 use sha2::{Digest, Sha256};
 use std::{
@@ -708,12 +707,10 @@ fn validate_local(
             RemoteRejected::new(LOCAL_MISSING, "local copy directory does not exist").into(),
         );
     }
-    let mut random = [0u8; 4];
-    rand::rng().fill_bytes(&mut random);
-    let probe = canonical.join(format!(".sepia-write-probe-{}", hex::encode(random)));
-    let writable = fs::write(&probe, b"").and_then(|_| fs::remove_file(&probe));
+    // Exercise the same creation and cleanup primitives as an actual copy.
+    let writable = LocalTemp::create(&canonical, &temporary_name("probe"))
+        .and_then(|temporary| temporary.finish(None));
     if writable.is_err() {
-        let _ = fs::remove_file(&probe);
         return Err(
             RemoteRejected::new(LOCAL_UNWRITABLE, "local copy directory is not writable").into(),
         );
@@ -1752,7 +1749,16 @@ impl LocalDest {
         let mut opening = tokio::task::spawn_blocking(move || {
             let temporary =
                 Arc::new(LocalTemp::create(&directory, &name).map_err(|_| local_copy_failure())?);
-            let guard = TempGuard::new(&destination_id, &name, remove_local(temporary.clone()));
+            let guard = if local_temp::ANONYMOUS {
+                // The descriptor itself is the cleanup guard, even if a
+                // blocking write finishes after cancellation.
+                TempGuard {
+                    runtime: tokio::runtime::Handle::current(),
+                    cleanup: None,
+                }
+            } else {
+                TempGuard::new(&destination_id, &name, remove_local(temporary.clone()))
+            };
             let file = temporary
                 .file
                 .try_clone()
@@ -1784,7 +1790,7 @@ impl LocalDest {
         if written.is_err() {
             return guard.complete(written).await;
         }
-        // A blocking rename can outlive the caller. Move the guard into that
+        // A blocking publication can outlive the caller. Move the guard into that
         // operation so cancellation cannot run cleanup against it concurrently.
         let target = format!("{id}.sepia");
         let publishing = tokio::task::spawn_blocking(move || {
@@ -2276,6 +2282,7 @@ mod sftp_fixture;
 #[cfg(test)]
 mod temporary_tests {
     use super::*;
+    use local_temp::ANONYMOUS;
     use sftp_fixture::{MemorySftp, RequestPause, SftpStore};
     use std::future::pending;
 
@@ -2286,11 +2293,11 @@ mod temporary_tests {
         pub(super) static UNCONFIRMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    fn local_archive(path: &Path) -> PathBuf {
-        if cfg!(unix) {
-            path.join("archive")
+    fn assert_local_temporary(path: &Path) {
+        if ANONYMOUS {
+            assert!(!path.try_exists().unwrap());
         } else {
-            path.to_owned()
+            assert!(path.is_file());
         }
     }
 
@@ -2315,7 +2322,7 @@ mod temporary_tests {
                 Instant::now() + Duration::from_millis(500),
                 |output| {
                     entered = true;
-                    assert!(local_archive(&path).is_file());
+                    assert_local_temporary(&path);
                     async move {
                         let _output = output;
                         pending().await
@@ -2363,7 +2370,7 @@ mod temporary_tests {
                 result = ready => result.unwrap(),
                 _ = &mut upload => panic!("copy did not reach the write barrier"),
             }
-            assert!(local_archive(&path).is_file());
+            assert_local_temporary(&path);
         }
         timeout_at(deadline, async {
             while path.exists() {
@@ -2411,8 +2418,7 @@ mod temporary_tests {
             let previous = dest.copy_path("item");
             fs::write(&previous, b"previous").unwrap();
             let name = temporary_name("item");
-            let stage = directory.path().join(&name);
-            let path = local_archive(&stage);
+            let path = directory.path().join(&name);
             let saved = directory.path().join("saved");
             let (started, ready) = tokio::sync::oneshot::channel();
             let limit = if end == End::Timeout {
@@ -2428,13 +2434,17 @@ mod temporary_tests {
                 |output| async {
                     let owned = output.metadata().await.unwrap();
                     let identity = (owned.dev(), owned.ino());
-                    assert_eq!(fs::metadata(&stage).unwrap().mode() & 0o777, 0o700);
-                    fs::rename(&path, &saved).unwrap();
+                    if ANONYMOUS {
+                        assert_eq!(owned.nlink(), 0);
+                        assert!(!path.try_exists().unwrap());
+                    } else {
+                        fs::rename(&path, &saved).unwrap();
+                        let moved = fs::metadata(&saved).unwrap();
+                        assert_eq!(identity, (moved.dev(), moved.ino()));
+                    }
                     fs::write(&path, b"replacement").unwrap();
                     let replaced = fs::symlink_metadata(&path).unwrap();
                     assert_ne!(identity, (replaced.dev(), replaced.ino()));
-                    let moved = fs::metadata(&saved).unwrap();
-                    assert_eq!(identity, (moved.dev(), moved.ino()));
                     if end != End::Publish {
                         started.send(()).unwrap();
                         pending::<()>().await;
@@ -2458,22 +2468,28 @@ mod temporary_tests {
                 };
                 assert!(failure.code == expected);
             }
-            timeout(WATCHDOG, async {
-                while UNCONFIRMED.get() == before {
-                    tokio::task::yield_now().await;
-                }
-            })
-            .await
-            .unwrap();
+            if ANONYMOUS {
+                assert_eq!(UNCONFIRMED.get(), before);
+            } else {
+                timeout(WATCHDOG, async {
+                    while UNCONFIRMED.get() == before {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(saved.is_file());
+            }
             assert_eq!(fs::read(&path).unwrap(), b"replacement");
-            assert!(saved.is_file());
             assert_eq!(fs::read(&previous).unwrap(), b"previous");
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[tokio::test]
-    async fn local_replaced_staging_directory_is_never_followed() {
+    async fn local_publication_links_the_open_inode_despite_extra_stage_entries() {
+        use std::os::unix::fs::MetadataExt;
+
         let directory = tempfile::tempdir().unwrap();
         let dest = LocalDest {
             destination_id: "local".into(),
@@ -2481,19 +2497,64 @@ mod temporary_tests {
         };
         let name = temporary_name("item");
         let stage = directory.path().join(&name);
-        let moved = directory.path().join("moved");
+        let before = UNCONFIRMED.get();
+        let mut original = None;
         let outcome = dest
-            .publish_until("item", name, Instant::now() + WATCHDOG, |_output| {
-                fs::rename(&stage, &moved).unwrap();
-                fs::create_dir(&stage).unwrap();
-                fs::write(local_archive(&stage), b"replacement").unwrap();
-                async { Ok(()) }
-            })
+            .publish_until(
+                "item",
+                name,
+                Instant::now() + WATCHDOG,
+                |mut output| async {
+                    output.write_all(b"data").await?;
+                    output.flush().await?;
+                    let owned = output.metadata().await?;
+                    drop(output);
+                    original = Some((owned.dev(), owned.ino()));
+                    // Previously an extra entry made rmdir fail after a successful rename.
+                    fs::create_dir_all(&stage)?;
+                    fs::write(stage.join("other"), b"other")?;
+                    Ok(())
+                },
+            )
             .await;
-        assert!(outcome.unwrap_err().code == RemoteFailureCode::LocalUnavailable);
-        assert_eq!(fs::read(local_archive(&stage)).unwrap(), b"replacement");
-        assert!(local_archive(&moved).is_file());
-        assert!(!dest.copy_path("item").exists());
+        let published = fs::metadata(dest.copy_path("item")).unwrap();
+        assert_eq!(original, Some((published.dev(), published.ino())));
+        assert_eq!(fs::read(dest.copy_path("item")).unwrap(), b"data");
+        assert!(outcome.is_ok());
+        assert_eq!(fs::read(stage.join("other")).unwrap(), b"other");
+        assert_eq!(UNCONFIRMED.get(), before);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn local_cleanup_ignores_empty_directory_and_late_publish_collision() {
+        for publish in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let dest = LocalDest {
+                destination_id: "local".into(),
+                directory: directory.path().into(),
+            };
+            let name = temporary_name("item");
+            let stage = directory.path().join(&name);
+            let target = dest.copy_path("item");
+            let outcome = dest
+                .publish_until("item", name, Instant::now() + WATCHDOG, |output| {
+                    drop(output);
+                    fs::create_dir(&stage).unwrap();
+                    fs::write(&target, b"previous").unwrap();
+                    async {
+                        if publish {
+                            Ok(())
+                        } else {
+                            Err(io::ErrorKind::Interrupted.into())
+                        }
+                    }
+                })
+                .await;
+            assert!(outcome.unwrap_err().code == RemoteFailureCode::LocalUnavailable);
+            assert!(stage.is_dir());
+            assert_eq!(fs::read(&target).unwrap(), b"previous");
+        }
     }
 
     #[cfg(windows)]
