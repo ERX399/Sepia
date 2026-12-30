@@ -515,9 +515,11 @@ fn builtin_specs() -> Vec<Spec> {
         ),
         Spec::new(
             Kind::IpAddress,
-            // A leading or trailing :: can give eight colons. Include any
-            // dotted tail so IpAddr validates the entire IPv6 address.
-            r"(?:[0-9A-Fa-f]{0,4}:){2,8}[0-9A-Fa-f]{0,4}(?:\.[0-9]{1,3}){0,3}",
+            // A leading or trailing :: can give eight colons. An IPv4-mapped
+            // tail is a dotted quad whose first octet is the last hex group,
+            // so it is exactly three more octets: a partial tail (`::1.5`) is
+            // never swallowed and left to fail the whole address.
+            r"(?:[0-9A-Fa-f]{0,4}:){2,8}[0-9A-Fa-f]{0,4}(?:(?:\.[0-9]{1,3}){3})?",
             Some(Validator::IpAddress),
             Some(Boundary::Ipv6),
         ),
@@ -620,7 +622,10 @@ fn ipv6_boundary(text: &str, start: usize, end: usize) -> bool {
     let bytes = text.as_bytes();
     !(start > 0 && identifier(bytes[start - 1]))
         && bytes.get(end).is_none_or(|byte| !identifier(*byte))
-        && dotted_number_boundary(text, start, end)
+        // The pattern only ever ends in a complete dotted quad, so a
+        // `.digit` after the match belongs to the surrounding text (a
+        // sentence ending in a number), never to the address.
+        && number_boundary(text, start, end)
 }
 
 fn valid_phone(value: &str) -> bool {
@@ -1975,6 +1980,10 @@ mod tests {
             "::1",
             "1:2:3:4:5:6:7::",
             "2001:db8:0:0:0:0:0:1",
+            "::ffff:192.0.2.7",
+            // A number after a sentence-ending dot is not a lost tail.
+            "2001:db8::1.5 nodes",
+            "host 2001:db8::1. 5 nodes",
         ] {
             let outcome = apply(&policy, &[0; 32], &mut request_with(text));
             assert_eq!(outcome.decision, Decision::Block, "{text}");

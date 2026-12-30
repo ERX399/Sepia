@@ -677,6 +677,81 @@ async fn truncated_stream_is_failed_not_sticky_success() {
     );
 }
 
+/// A top-level `error` frame that arrives after some text is a failed
+/// stream, not a silent end: the client keeps the text it already got and
+/// the log names the upstream error (PR #250).
+#[tokio::test]
+async fn mid_stream_error_frame_fails_the_attempt_and_keeps_the_partial_text() {
+    let upstream = serve(Router::new().fallback(post(|| async {
+        axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from(concat!(
+                "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"model\":\"upstream-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+                "data: {\"error\":{\"message\":\"busy\",\"type\":\"server_error\"}}\n\n",
+            )))
+            .unwrap()
+    })))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("error-frame.db"))
+        .await
+        .unwrap();
+    let provider_id = provider(&store, "erroring", ProviderProtocol::OpenAI, upstream).await;
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider_id, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "test".into(),
+            models: vec!["*".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","stream":true,"messages":[{"role":"user","content":"Hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(body.contains("partial"), "{body}");
+    let requests = store.requests().await.unwrap();
+    assert_eq!(requests[0].status, "failed");
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "failed");
+    assert!(
+        attempts[0]
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("upstream stream error")),
+        "{:?}",
+        attempts[0].error
+    );
+}
 /// A failed request lists EVERY distinct attempt error, in attempt order, on
 /// the ONE log row: leg failures, key rotations and repeated identical errors
 /// collapse, while different upstream failures all show.

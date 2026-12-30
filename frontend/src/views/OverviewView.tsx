@@ -156,6 +156,7 @@ export function OverviewView({
   // sliding period it was last loaded with (the provider table and Trends
   // read it). While the board shows exactly that window and no key filter,
   // its totals come from that read and the board issues no second one.
+  // The workspace answer a read refused to reuse: its window had moved on.
   const [staleSnapshot, setStaleSnapshot] = useState<ApiOverviewAnalytics | null>(null)
   const reuseStats = keyFilter === null && analyticsPeriod === period && analytics !== staleSnapshot
   // Only a key trend read for the summary's window belongs on the board.
@@ -341,8 +342,9 @@ export function OverviewView({
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState !== 'visible') return
-      // A newer workspace answer can still satisfy the debounced batch.
-      setStaleSnapshot(analytics)
+      // The board keeps its figures: the workspace itself re-reads on
+      // visibility and the batch below follows that answer, so a tab that
+      // comes back never blanks before the first fresh read lands.
       reload()
     }
     document.addEventListener('visibilitychange', onVisibility)
