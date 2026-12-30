@@ -3,7 +3,7 @@
 //! reports the decoded outcome; it never writes request-log records.
 use crate::{
     Provider,
-    protocol::{ChatRequest, FinishReason, Message, Protocol, Role},
+    protocol::{ChatRequest, Message, Protocol, Role},
 };
 use std::time::Instant;
 
@@ -397,7 +397,7 @@ async fn probe_model_for_prompt(
                     reply: Some(reply),
                     full_reply,
                     response_ms: Some(started.elapsed().as_millis() as i64),
-                    truncated: decoded.finish_reason == FinishReason::Length,
+                    truncated: decoded.finish_reason.is_truncated(),
                     effective_model: effective_model.clone(),
                     headers: headers.clone(),
                     proxy_health: None,
@@ -551,7 +551,7 @@ async fn probe_model_with_prompt(
                         .keep_full_reply
                         .then(|| decoded.text.chars().take(64 * 1024).collect()),
                     response_ms: Some(started.elapsed().as_millis() as i64),
-                    truncated: decoded.finish_reason == FinishReason::Length,
+                    truncated: decoded.finish_reason.is_truncated(),
                     effective_model,
                     headers: Vec::new(),
                     proxy_health: Some(true),

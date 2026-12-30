@@ -852,7 +852,12 @@ pub(crate) async fn admit_stream(
         if batch.iter().any(|event| match event {
             Delta(text) | Content(ContentBlock::Text(text)) => !text.trim().is_empty(),
             Content(_) | ToolCallStart { .. } | ToolCallDelta { .. } => true,
-            Stop(FinishReason::Length | FinishReason::ContentFilter) => true,
+            Stop(
+                FinishReason::Length
+                | FinishReason::ContentFilter
+                | FinishReason::PauseTurn
+                | FinishReason::ContextWindowExceeded,
+            ) => true,
             Stop(FinishReason::Stop | FinishReason::ToolUse) => !retry_empty,
             _ => false,
         }) {
@@ -1185,6 +1190,19 @@ mod tests {
             Protocol::Gemini,
             &format!("{STREAM_DECODE_PREFIX}{stream}")
         ));
+    }
+
+    #[tokio::test]
+    async fn anthropic_pause_and_context_limit_are_definitive_even_without_text() {
+        for reason in ["pause_turn", "model_context_window_exceeded"] {
+            let frame = serde_json::json!({"type":"message_delta","delta":{"stop_reason":reason}});
+            let events =
+                crate::protocol::decode_sse(Protocol::Anthropic, &format!("data: {frame}\n\n"))
+                    .unwrap();
+            let feed = futures_util::stream::iter([Ok(events.clone())]);
+            let mut admitted = admit_stream(Box::pin(feed), true).await.unwrap();
+            assert_eq!(admitted.next().await.unwrap().unwrap(), events);
+        }
     }
 
     fn provider(endpoint: &str, protocol: crate::ProviderProtocol) -> Provider {

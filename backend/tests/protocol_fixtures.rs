@@ -802,14 +802,35 @@ fn gemini_thought_text_is_rejected_in_requests_json_and_streams() {
 }
 
 #[test]
-fn anthropic_stop_sequence_and_refusal_normalize_and_preserve_native_stop_word() {
-    for (stop_reason, stop_sequence, expected, chat_finish) in [
-        ("stop_sequence", json!("END"), FinishReason::Stop, "stop"),
+fn anthropic_stop_reasons_survive_json_and_stream_conversion() {
+    for (stop_reason, stop_sequence, expected, chat_finish, status) in [
+        (
+            "stop_sequence",
+            json!("END"),
+            FinishReason::Stop,
+            "stop",
+            "completed",
+        ),
         (
             "refusal",
             Value::Null,
             FinishReason::ContentFilter,
             "content_filter",
+            "incomplete",
+        ),
+        (
+            "pause_turn",
+            Value::Null,
+            FinishReason::PauseTurn,
+            "stop",
+            "completed",
+        ),
+        (
+            "model_context_window_exceeded",
+            Value::Null,
+            FinishReason::ContextWindowExceeded,
+            "length",
+            "incomplete",
         ),
     ] {
         let decoded = decode_response(
@@ -824,21 +845,23 @@ fn anthropic_stop_sequence_and_refusal_normalize_and_preserve_native_stop_word()
         .unwrap();
         assert_eq!(decoded.finish_reason, expected, "{stop_reason}");
         let native = encode_response(Protocol::Anthropic, &decoded);
-        assert_eq!(
-            native["stop_reason"],
-            if stop_reason == "stop_sequence" {
-                "stop_sequence"
-            } else {
-                "refusal"
-            },
-            "{stop_reason}"
-        );
+        assert_eq!(native["stop_reason"], stop_reason);
         assert_eq!(native["stop_sequence"], stop_sequence, "{stop_reason}");
         assert_eq!(native["content"][0]["text"], "hi");
         let roundtrip = decode_response(Protocol::Anthropic, native).unwrap();
         assert_eq!(roundtrip.finish_reason, expected, "{stop_reason}");
         let chat = encode_response(Protocol::OpenAI, &decoded);
         assert_eq!(chat["choices"][0]["finish_reason"], chat_finish);
+        let responses = encode_response(Protocol::OpenAIResponses, &decoded);
+        assert_eq!(responses["status"], status);
+        assert_eq!(responses["output"][0]["status"], status);
+        assert!(responses["error"].is_null());
+        if stop_reason == "model_context_window_exceeded" {
+            assert_eq!(
+                responses["incomplete_details"]["reason"],
+                "max_output_tokens"
+            );
+        }
 
         let events_wire: String = [
             json!({"type":"message_start","message":{"id":"msg_1","model":"claude","usage":{"input_tokens":3,"output_tokens":0}}}),
@@ -863,6 +886,10 @@ fn anthropic_stop_sequence_and_refusal_normalize_and_preserve_native_stop_word()
             .find(|frame| !frame["choices"][0]["finish_reason"].is_null())
             .expect("chat finish frame");
         assert_eq!(chat_stop["choices"][0]["finish_reason"], chat_finish);
+        let responses = payloads(&encode_sse(Protocol::OpenAIResponses, &events));
+        let terminal = responses.last().unwrap();
+        assert_eq!(terminal["type"], format!("response.{status}"));
+        assert_eq!(terminal["response"]["status"], status);
         let native_wire = encode_sse(Protocol::Anthropic, &events);
         let native_frames = payloads(&native_wire);
         let native_delta = native_frames
@@ -871,10 +898,10 @@ fn anthropic_stop_sequence_and_refusal_normalize_and_preserve_native_stop_word()
             .expect("native message_delta");
         assert_eq!(
             native_delta["delta"]["stop_reason"],
-            if stop_reason == "refusal" {
-                "refusal"
-            } else {
+            if stop_reason == "stop_sequence" {
                 "end_turn"
+            } else {
+                stop_reason
             }
         );
         let redecoded = decode_sse(Protocol::Anthropic, &native_wire).unwrap();

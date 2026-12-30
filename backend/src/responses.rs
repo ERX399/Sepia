@@ -365,6 +365,24 @@ pub(crate) fn reasoning_item(id: Option<String>, text: &str) -> Value {
     item
 }
 
+fn message_status(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop | FinishReason::ToolUse | FinishReason::PauseTurn => "completed",
+        FinishReason::Length
+        | FinishReason::ContextWindowExceeded
+        | FinishReason::ContentFilter
+        | FinishReason::Other => "incomplete",
+    }
+}
+
+fn response_status(reason: FinishReason) -> &'static str {
+    if reason == FinishReason::Other {
+        "failed"
+    } else {
+        message_status(reason)
+    }
+}
+
 pub fn output_items(response: &ChatResponse) -> Vec<Value> {
     if let Some(items) = &response.native_responses_output {
         return items.clone();
@@ -390,7 +408,7 @@ pub fn output_items(response: &ChatResponse) -> Vec<Value> {
             }
             ContentBlock::Text(_) => {
                 if let Some(text) = text.take() {
-                    output.push(json!({"id":format!("msg_{}",response.id),"type":"message","status":if matches!(response.finish_reason, FinishReason::Stop | FinishReason::ToolUse) { "completed" } else { "incomplete" },"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[],"logprobs":[]}]}));
+                    output.push(json!({"id":format!("msg_{}",response.id),"type":"message","status":message_status(response.finish_reason),"role":"assistant","content":[{"type":"output_text","text":text,"annotations":[],"logprobs":[]}]}));
                 }
             }
             ContentBlock::ToolCall {
@@ -416,11 +434,7 @@ pub fn response_object(
     let status = if in_progress {
         "in_progress"
     } else {
-        match reason {
-            FinishReason::Stop | FinishReason::ToolUse => "completed",
-            FinishReason::Length | FinishReason::ContentFilter => "incomplete",
-            FinishReason::Other => "failed",
-        }
+        response_status(reason)
     };
     let original = context
         .and_then(|context| context.original.as_object())
@@ -429,7 +443,7 @@ pub fn response_object(
     json!({
         "id":format!("resp_{}",response.id),"object":"response","created_at":original.get("created_at").cloned().unwrap_or(json!(0)),"completed_at":if in_progress { Value::Null } else { json!(0) },"status":status,
         "error":if reason == FinishReason::Other && !in_progress { json!({"code":"server_error","message":"Upstream response failed"}) } else { Value::Null },
-        "incomplete_details":if matches!(reason, FinishReason::Length | FinishReason::ContentFilter) && !in_progress { json!({"reason": response.native_incomplete_reason.as_deref().unwrap_or(if reason == FinishReason::Length { "max_output_tokens" } else { "content_filter" })}) } else { Value::Null },
+        "incomplete_details":if status == "incomplete" { json!({"reason": response.native_incomplete_reason.as_deref().unwrap_or(if reason.is_truncated() { "max_output_tokens" } else { "content_filter" })}) } else { Value::Null },
         "instructions":context.and_then(|context| context.instructions.as_ref()).map(|value| json!(value)).unwrap_or(Value::Null),"max_output_tokens":original.get("max_output_tokens").cloned().unwrap_or(Value::Null),"max_tool_calls":original.get("max_tool_calls").cloned().unwrap_or(Value::Null),
         "model":response.model,"output":if in_progress { json!([]) } else { json!(output_items(response)) },"parallel_tool_calls":original.get("parallel_tool_calls").cloned().unwrap_or(json!(true)),"previous_response_id":context.and_then(|context| context.previous_response_id.as_ref()).map(|value| json!(value)).unwrap_or(Value::Null),"conversation":context.and_then(|context| context.conversation.as_ref()).map(|id| json!({"id":id})).unwrap_or(Value::Null),
         "background":context.is_some_and(|context| context.background),"reasoning":original.get("reasoning").cloned().unwrap_or(json!({"effort":null,"summary":null})),"store":context.is_none_or(|context| context.store),"temperature":original.get("temperature").cloned().unwrap_or(json!(1.0)),"top_p":original.get("top_p").cloned().unwrap_or(json!(1.0)),"top_logprobs":original.get("top_logprobs").cloned().unwrap_or(Value::Null),
@@ -634,11 +648,7 @@ impl StreamEncoder {
         let index = self.text_output_index;
         output.push_str(&self.frame("response.output_text.done", json!({"item_id":format!("msg_{}",self.id),"output_index":index,"content_index":0,"text":self.text,"logprobs":[]})));
         output.push_str(&self.frame("response.content_part.done", json!({"item_id":format!("msg_{}",self.id),"output_index":index,"content_index":0,"part":{"type":"output_text","text":self.text,"annotations":[],"logprobs":[]}})));
-        let status = if matches!(reason, FinishReason::Stop | FinishReason::ToolUse) {
-            "completed"
-        } else {
-            "incomplete"
-        };
+        let status = message_status(reason);
         output.push_str(&self.frame("response.output_item.done", json!({"output_index":index,"item":{"id":format!("msg_{}",self.id),"type":"message","status":status,"role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[],"logprobs":[]}]}})));
     }
     fn stop(&mut self, reason: FinishReason, output: &mut String) {
@@ -679,12 +689,8 @@ impl StreamEncoder {
         response.cache_write_tokens = self.cache_write_tokens;
         response.reasoning_tokens = self.reasoning_tokens;
         let response = response_object(&response, self.context.as_ref(), false);
-        let event = match reason {
-            FinishReason::Stop | FinishReason::ToolUse => "response.completed",
-            FinishReason::Length | FinishReason::ContentFilter => "response.incomplete",
-            FinishReason::Other => "response.failed",
-        };
-        output.push_str(&self.frame(event, json!({"response":response})));
+        let event = format!("response.{}", response_status(reason));
+        output.push_str(&self.frame(&event, json!({"response":response})));
     }
     pub fn encode(&mut self, events: &[StreamEvent]) -> String {
         let mut output = String::new();
