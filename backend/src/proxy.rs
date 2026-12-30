@@ -1298,18 +1298,27 @@ impl Store {
         if exists.is_none() {
             return Err("proxy subscription not found".into());
         }
-        let rows = sqlx::query(
+        // Single-entry edits and deletes bypass the shared writer lock. Keep
+        // the rows we compare locked through the merge. SQLite already holds
+        // the writer lock from the subscription update above.
+        let lock = if self.pool.kind() == crate::database::DatabaseKind::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        };
+        let rows = sqlx::query(&format!(
             "SELECT id, pool_id, scheme, host, port, username, secret_nonce, secret_ciphertext, \
              enabled, source, subscription_id, position, tunnel_nonce, tunnel_ciphertext, local_port \
-             FROM proxy_entries WHERE pool_id = ? ORDER BY position, id",
-        )
+             FROM proxy_entries WHERE pool_id = ? AND subscription_id = ? ORDER BY position, id{lock}",
+        ))
         .bind(subscription.pool_id)
+        .bind(subscription.id)
         .fetch_all(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
-        let existing = rows.into_iter().map(proxy_entry_from_row);
-        let mut owned: HashMap<(String, String, i64, String), ProxyEntry> = existing
-            .filter(|entry| entry.subscription_id == Some(subscription.id))
+        let mut owned: HashMap<(String, String, i64, String), ProxyEntry> = rows
+            .into_iter()
+            .map(proxy_entry_from_row)
             .map(|entry| {
                 // Tunnel credentials live inside the encrypted spec, so the
                 // merge identity must use the same spec hash the feed uses.
