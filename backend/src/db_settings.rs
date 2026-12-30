@@ -1409,9 +1409,24 @@ pub fn restore_config(directory: &Path, config: &DatabaseConfig) -> Result<(), S
     atomic_write(&config_path(directory), &bytes)
 }
 
+/// Create missing directories with owner-only access on Unix. Leave existing
+/// permissions unchanged for the private file checks.
+pub fn create_data_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(path)
+}
+
 /// Writes a private auxiliary file (e.g. the bootstrap-token handoff) with the
 /// same atomic replacement and restricted permissions as the database
-/// configuration. The parent directory must already exist.
+/// configuration, creating missing parent directories as needed.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     atomic_write(path, bytes)
 }
@@ -1420,7 +1435,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "database configuration path is invalid".to_string())?;
-    std::fs::create_dir_all(parent)
+    create_data_directory(parent)
         .map_err(|_| "database configuration directory is unavailable".to_string())?;
     let mut random = [0u8; 8];
     rand::rng().fill_bytes(&mut random);
