@@ -672,6 +672,7 @@ export function BackupSection() {
           open
           mode={restoring.mode}
           backupId={restoring.id}
+          onImportUnknown={() => void loadStatus(true)}
           onClose={() => {
             setRestoring(null)
             void loadStatus(true)

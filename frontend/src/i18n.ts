@@ -2124,6 +2124,8 @@ export const translations = {
   backupRestoreUploading: ['Uploading the backup ({done} / {total} bytes)', '正在上传备份（{done} / {total} 字节）', 'バックアップをアップロード中（{done} / {total} バイト）'],
   backupImportDecrypting: ['Decrypting and verifying the backup… {percent}%', '正在解密并校验… {percent}%', 'バックアップを復号して検証しています… {percent}%'],
   backupImportDecryptingUnknown: ['Decrypting and verifying the backup…', '正在解密并校验…', 'バックアップを復号して検証しています…'],
+  backupImportStatusUnknown: ['Could not confirm the import status. The import may still be running. Check again before uploading another copy.', '暂时无法确认导入状态，任务可能仍在运行。请先继续查询，避免重复上传。', '読み込み状況を確認できません。処理が続いている可能性があります。再アップロードの前に状況を再確認してください。'],
+  backupImportResume: ['Check again', '继续查询', '状況を再確認'],
   backupImportRestoring: ['Preparing the restore…', '正在准备恢复…', '復元を準備しています…'],
   backupRestoreDecrypting: ['Decrypting the backup…', '正在解密备份…', 'バックアップを復号しています…'],
   backupRestoreChecking: ['Checking that the backup can be restored here…', '正在检查备份能否在此恢复…', 'バックアップをこのゲートウェイで復元できるか確認しています…'],

@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { Check, LoaderCircle, RotateCcw, Upload } from 'lucide-react'
 import { api, ApiError } from '../api'
 import {
   IMPORT_POLL_MS,
+  type ImportJob,
   RESTORE_TIMEOUT_MS,
   importPercent,
   importPhaseKey,
@@ -16,11 +17,12 @@ import {
   uploadArchive,
   withBootstrapToken,
 } from '../backup-restore'
+import { createTaskStatusReader, waitForTask } from '../task-status'
 import { useTranslation } from '../workspace'
 import { Field, Modal } from './UI'
 
 type Mode = 'import' | 'existing' | 'recovery'
-type Step = 'form' | 'uploading' | 'restoring' | 'waiting' | 'failed'
+type Step = 'form' | 'uploading' | 'restoring' | 'waiting' | 'importUnknown' | 'failed'
 
 const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause))
 
@@ -36,12 +38,14 @@ export function BackupRestoreDialog({
   mode,
   backupId,
   token,
+  onImportUnknown,
   onClose,
 }: {
   open: boolean
   mode: Mode
   backupId?: string
   token?: string
+  onImportUnknown?: () => void
   onClose: () => void
 }) {
   const t = useTranslation()
@@ -57,6 +61,7 @@ export function BackupRestoreDialog({
   // followed, `null` while the archive's size is unknown.
   const [importProgress, setImportProgress] = useState<number | null | undefined>(undefined)
   const [failure, setFailure] = useState('')
+  const pausedImport = useRef<ImportJob | null>(null)
   const controller = useRef<AbortController | null>(null)
   // A restore outlives the dialog's patience: the gateway keeps running it,
   // so the record stays reachable from the timeout message.
@@ -64,10 +69,11 @@ export function BackupRestoreDialog({
   const [timedOut, setTimedOut] = useState(false)
 
   // A dialog instance is reused across opens; reset only when it opens.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) return
     const current = new AbortController()
     controller.current = current
+    pausedImport.current = null
     setRestoreId('')
     setTimedOut(false)
     setFile(null)
@@ -90,8 +96,7 @@ export function BackupRestoreDialog({
     const deadline = Date.now() + RESTORE_TIMEOUT_MS
     let phase = 'decrypting'
     while (Date.now() < deadline) {
-      // The project targets ES2020's library, which has no `withResolvers`.
-      await new Promise<void>((resume) => setTimeout(resume, restorePollDelay(phase)))
+      await waitForTask(signal, restorePollDelay(phase))
       if (signal.aborted) return
       let state
       try {
@@ -129,7 +134,59 @@ export function BackupRestoreDialog({
     setFailure(t('backupRestoreTimeout'))
   }
 
-  const start = async () => {
+  const followImport = async (first: ImportJob, signal: AbortSignal, resume: boolean) => {
+    const read = createTaskStatusReader(signal, IMPORT_POLL_MS, (request) =>
+      api<unknown>(importStatusPath(first.import_id), { cache: 'no-store', signal: request }),
+    )
+    let job = first
+    const pause = () => {
+      pausedImport.current = job
+      setStep('importUnknown')
+      if (mode === 'import') onImportUnknown?.()
+      return null
+    }
+    while (resume || (!job.restore_id && job.phase !== 'done' && job.phase !== 'failed')) {
+      const percent = importPercent(job)
+      setImportProgress(percent)
+      setStatusMessage(t(importPhaseKey(job), { percent: percent ?? 0 }))
+      const snapshot = await read(resume)
+      if (signal.aborted) return null
+      const next = parseImportJob(snapshot?.value)
+      if (!next || next.import_id !== first.import_id) return pause()
+      job = next
+      resume = false
+    }
+    if (job.phase === 'failed') throw new Error(job.error || t('backupRestoreFailedPhase'))
+    // A terminal snapshot must identify the next step before we can act.
+    if (!job.restore_id && (mode === 'recovery' || !job.backup)) return pause()
+    return job
+  }
+
+  const upload = async (source: File, signal: AbortSignal) => {
+    setStep('uploading')
+    setProgress([0, source.size])
+    const uploadId = await uploadArchive(
+      source,
+      // Every import request names its caller. On a gateway without an
+      // administrator that is the bootstrap token: a field of the JSON
+      // requests, a header of the raw chunk bodies. With an administrator
+      // the session cookie already does.
+      (path, init) => {
+        const token = bootstrapToken.trim()
+        return api(path, mode === 'recovery' && token ? withBootstrapToken(init, token) : init)
+      },
+      (done, total) => setProgress([done, total]),
+      signal,
+    )
+    if (signal.aborted) return
+    setStep('restoring')
+    return api<unknown>('/api/v1/backups/import/finish', {
+      method: 'POST',
+      body: JSON.stringify({ upload_id: uploadId, recovery_password: phrase, ...(mode === 'recovery' ? { token: bootstrapToken.trim() } : {}) }),
+    })
+  }
+
+  const start = async (resume?: ImportJob) => {
     const signal = controller.current?.signal
     if (!signal || signal.aborted) return
     setFailure('')
@@ -150,78 +207,31 @@ export function BackupRestoreDialog({
     }
     try {
       let id = ''
-      if (mode === 'existing') {
-        if (!backupId) return
-        setStep('restoring')
-        const started = await api<{ restore_id: string }>(restoreStartPath(backupId), {
+      let archiveId = backupId
+      setStep('restoring')
+      if (mode !== 'existing') {
+        const finished = resume ?? await upload(file as File, signal)
+        if (signal.aborted) return
+        const first = parseImportJob(finished)
+        if (first) {
+          const job = await followImport(first, signal, !!resume)
+          if (signal.aborted || !job) return
+          id = job.restore_id ?? ''
+          archiveId = job.backup?.id
+        } else {
+          // Only the finish POST can be a legacy synchronous answer.
+          const answer = finished as { backup?: { id: string }; restore_id?: string } | null
+          id = answer?.restore_id ?? ''
+          archiveId = answer?.backup?.id
+        }
+      }
+      // Recovery is started by the gateway. Never replay an existing restore.
+      if (!id && mode !== 'recovery' && archiveId) {
+        const started = await api<{ restore_id: string }>(restoreStartPath(archiveId), {
           method: 'POST',
           body: JSON.stringify({ recovery_password: phrase, confirm: true }),
         })
         id = started.restore_id
-      } else {
-        const source = file as File
-        setStep('uploading')
-        setProgress([0, source.size])
-        const uploadId = await uploadArchive(
-          source,
-          // Every import request names its caller. On a gateway without an
-          // administrator that is the bootstrap token: a field of the JSON
-          // requests, a header of the raw chunk bodies. With an administrator
-          // the session cookie already does.
-          (path, init) => {
-            const token = bootstrapToken.trim()
-            return api(path, mode === 'recovery' && token ? withBootstrapToken(init, token) : init)
-          },
-          (done, total) => setProgress([done, total]),
-          signal,
-        )
-        if (signal.aborted) return
-        setStep('restoring')
-        const finished = await api<unknown>('/api/v1/backups/import/finish', {
-          method: 'POST',
-          body: JSON.stringify({ upload_id: uploadId, recovery_password: phrase, ...(mode === 'recovery' ? { token: bootstrapToken.trim() } : {}) }),
-        })
-        if (signal.aborted) return
-        const first = parseImportJob(finished)
-        if (first) {
-          // The gateway decrypts and validates the archive as a job. It is
-          // followed until the recovery restore started (its record takes
-          // over) or the archive is registered for the import mode's restore.
-          let job = first
-          while (!job.restore_id && job.phase !== 'done' && job.phase !== 'failed') {
-            const percent = importPercent(job)
-            setImportProgress(percent)
-            setStatusMessage(t(importPhaseKey(job), { percent: percent ?? 0 }))
-            await new Promise((resume) => setTimeout(resume, IMPORT_POLL_MS))
-            if (signal.aborted) return
-            const next = parseImportJob(await api<unknown>(importStatusPath(job.import_id), { cache: 'no-store', signal }))
-            if (signal.aborted) return
-            if (next) job = next
-          }
-          if (job.phase === 'failed') throw new Error(job.error || t('backupRestoreFailedPhase'))
-          if (mode === 'recovery') {
-            id = job.restore_id ?? ''
-          } else {
-            const started = await api<{ restore_id: string }>(restoreStartPath(job.backup?.id ?? ''), {
-              method: 'POST',
-              body: JSON.stringify({ recovery_password: phrase, confirm: true }),
-            })
-            id = started.restore_id
-          }
-        } else {
-          // An older gateway finished the import itself and, in recovery
-          // mode, already started the restore.
-          const answer = finished as { backup?: { id: string }; restore_id?: string }
-          if (mode === 'recovery') {
-            id = answer.restore_id ?? ''
-          } else {
-            const started = await api<{ restore_id: string }>(restoreStartPath(answer.backup?.id ?? ''), {
-              method: 'POST',
-              body: JSON.stringify({ recovery_password: phrase, confirm: true }),
-            })
-            id = started.restore_id
-          }
-        }
       }
       if (signal.aborted) return
       if (!id) throw new ApiError('gateway did not start the restore', 500)
@@ -236,6 +246,13 @@ export function BackupRestoreDialog({
     }
   }
 
+  const resumeImport = () => {
+    const job = pausedImport.current
+    if (!job) return
+    pausedImport.current = null
+    void start(job)
+  }
+
   const keepWaiting = async () => {
     setTimedOut(false)
     setFailure('')
@@ -243,7 +260,7 @@ export function BackupRestoreDialog({
     await follow(restoreId)
   }
 
-  const busy = step !== 'form' && step !== 'failed'
+  const busy = step === 'uploading' || step === 'restoring' || step === 'waiting'
   const title = mode === 'existing' ? t('backupRestoreTitle') : t('backupImportTitle')
 
   return (
@@ -322,6 +339,19 @@ export function BackupRestoreDialog({
               <p className="setting-note">{t('backupRestoreWaiting')}</p>
             </>
           )}
+        </div>
+      )}
+      {step === 'importUnknown' && (
+        <div className="backup-restore-progress" role="alert">
+          <p>{t('backupImportStatusUnknown')}</p>
+          <div className="dialog-actions">
+            <button type="button" className="button primary" onClick={resumeImport}>
+              {t('backupImportResume')}
+            </button>
+            <button type="button" className="button secondary" onClick={onClose}>
+              {t('backupRestoreClose')}
+            </button>
+          </div>
         </div>
       )}
       {step === 'failed' && (
