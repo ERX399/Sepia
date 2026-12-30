@@ -533,6 +533,16 @@ impl Store {
         Ok(())
     }
 
+    // SQLite callers acquire the writer before reading. On server databases
+    // lock the selected rows after taking sepia_write_lock.
+    fn proxy_entry_lock_clause(&self) -> &'static str {
+        if self.pool.kind() == crate::database::DatabaseKind::Sqlite {
+            ""
+        } else {
+            " FOR UPDATE"
+        }
+    }
+
     /// Edit one entry. `secret` is three-state: `None` keeps the stored
     /// credential, `Some("")` clears it, `Some(value)` replaces it.
     #[allow(clippy::too_many_arguments)] // One proxy entry edit: pool, entry, scheme/host/port, credentials, enabled, keystore.
@@ -548,7 +558,25 @@ impl Store {
         enabled: bool,
         keys: &crate::KeyStore,
     ) -> Result<(), String> {
-        let existing = self.proxy_entry(pool_id, entry_id).await?;
+        // Acquire the writer before reading the value an omitted secret keeps.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let lock = self.proxy_entry_lock_clause();
+        let existing = sqlx::query(&format!(
+            "SELECT id, pool_id, scheme, host, port, username, secret_nonce, secret_ciphertext, \
+             enabled, source, subscription_id, position, tunnel_nonce, tunnel_ciphertext, local_port \
+             FROM proxy_entries WHERE id = ? AND pool_id = ?{lock}",
+        ))
+        .bind(entry_id)
+        .bind(pool_id)
+        .fetch_optional(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?
+        .map(proxy_entry_from_row)
+        .ok_or_else(|| "proxy entry not found".to_string())?;
         validate_scheme(scheme)?;
         validate_host(host)?;
         validate_port(port)?;
@@ -586,10 +614,11 @@ impl Store {
         .bind(enabled)
         .bind(entry_id)
         .bind(pool_id)
-        .execute(&self.pool)
+        .execute(&mut tx)
         .await
         .map_err(|e| e.to_string())?;
-        Ok(())
+        // The locked read proves existence even if MySQL reports no changes.
+        tx.commit().await.map_err(|e| e.to_string())
     }
 
     pub async fn delete_proxy_entry(&self, pool_id: i64, entry_id: i64) -> Result<(), String> {
@@ -1302,14 +1331,8 @@ impl Store {
         if exists.is_none() {
             return Err("proxy subscription not found".into());
         }
-        // Single-entry edits bypass the shared writer lock. Keep the rows we
-        // compare locked through the merge. SQLite already holds the writer
-        // lock from the subscription update above.
-        let lock = if self.pool.kind() == crate::database::DatabaseKind::Sqlite {
-            ""
-        } else {
-            " FOR UPDATE"
-        };
+        // Keep the rows we compare locked through the merge.
+        let lock = self.proxy_entry_lock_clause();
         let rows = sqlx::query(&format!(
             "SELECT id, pool_id, scheme, host, port, username, secret_nonce, secret_ciphertext, \
              enabled, source, subscription_id, position, tunnel_nonce, tunnel_ciphertext, local_port \

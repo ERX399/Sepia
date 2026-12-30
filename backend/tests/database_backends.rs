@@ -566,11 +566,13 @@ async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState, sessi
     let mut events = state.events.subscribe();
     let target = replaced[1].id;
     let mut edit = hold_entry(&clear, target).await;
+    let router = sepia_gateway::server::app(state.clone());
+    let cookie = format!("sepia_session={session}");
     let request = Request::delete(format!("/api/v1/proxy-pools/{}/entries/{target}", pool.id))
-        .header("cookie", format!("sepia_session={session}"))
+        .header("cookie", &cookie)
         .body(Body::empty())
         .unwrap();
-    let remove = sepia_gateway::server::app(state.clone()).oneshot(request);
+    let remove = router.clone().oneshot(request);
     let (deleted, changed) = tokio::join!(remove, async {
         wait_for("DELETE FROM proxy_entries%").await;
         let writer =
@@ -602,6 +604,61 @@ async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState, sessi
 
     let remaining = race(&delete, merged[1].id, first.to_owned(), false).await;
     assert_eq!(remaining.len(), 1);
+
+    // Queue a PUT that omits the secret behind a merge. The edit must keep
+    // the rotated value. If the merge drops the row, only the merge publishes.
+    *body.lock().unwrap() = pair(2);
+    assert!(refresh().await.unwrap());
+    let entry = store.proxy_entries(pool.id).await.unwrap().remove(1);
+    for (input, status, writes) in [(pair(3), 200, 2), (first.to_owned(), 400, 1)] {
+        *body.lock().unwrap() = input;
+        let before = store.config_version().await.unwrap();
+        let mut events = state.events.subscribe();
+        let request = Request::put(format!(
+            "/api/v1/proxy-pools/{}/entries/{}",
+            pool.id, entry.id
+        ))
+        .header("cookie", &cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "scheme": entry.scheme, "host": entry.host, "port": entry.port,
+                "username": entry.username, "enabled": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        // Hold the merge at its locking read until the PUT queues for the
+        // shared writer lock, then roll back the temporary change.
+        let blocker = hold_entry(&clear, entry.id).await;
+        let (changed, response) = tokio::join!(refresh(), async {
+            wait_for("SELECT %FROM proxy_entries WHERE pool_id = %FOR UPDATE%").await;
+            let (response, ()) = tokio::join!(router.clone().oneshot(request), async {
+                wait_for("SELECT id FROM sepia_write_lock%").await;
+                blocker.rollback().await.unwrap();
+            });
+            response.unwrap()
+        });
+        assert!(changed.unwrap());
+        assert_eq!(response.status(), status);
+        let entries = store.proxy_entries(pool.id).await.unwrap();
+        let edited = entries.iter().find(|row| row.id == entry.id);
+        if status == 200 {
+            let edited = edited.unwrap();
+            assert!(!edited.enabled);
+            assert!(edited.has_secret);
+        } else {
+            assert!(edited.is_none());
+        }
+        assert_eq!(store.config_version().await.unwrap(), before + writes);
+        for _ in 0..writes {
+            assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+        }
+        // A stale value restored by the PUT would trigger another rotation.
+        assert!(!refresh().await.unwrap());
+        assert_eq!(store.config_version().await.unwrap(), before + writes);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    }
     server.abort();
     store.delete_proxy_pool(pool.id).await.unwrap();
     side.close().await;
