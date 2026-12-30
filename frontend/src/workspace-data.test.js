@@ -352,3 +352,34 @@ test('mutation rejection is not misreported as a refresh failure', async () => {
   assert.equal(refreshed, false)
   assert.equal(notified, false)
 })
+
+for (const stage of ['fetch', 'text']) {
+  test(`workspace deadline covers ${stage}, advances FIFO and ignores late results`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const queue = new WorkspaceRefreshQueue()
+    const late = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    let signal
+    let commits = 0
+    const stuck = async (_, init) => {
+      signal = init?.signal
+      if (stage === 'fetch') {
+        started.resolve()
+        return late.promise
+      }
+      return { ok: true, status: 200, text() { started.resolve(); return late.promise } }
+    }
+    const first = queue.run(() => loadWorkspaceSnapshot(stuck, () => current, ['settings'], '', false, () => { commits++ }))
+    const next = queue.run(() => loadWorkspaceSnapshot(fixtureFetch([]), current, ['settings'], '', false))
+    await started.promise
+    t.mock.timers.tick(14999)
+    assert.equal(signal?.aborted, false)
+    t.mock.timers.tick(1)
+    await assert.rejects(first, { name: 'TimeoutError' })
+    assert.equal(signal.aborted, true)
+    assert.equal((await next).settings.workspace, 'Server workspace')
+    late.resolve(stage === 'fetch' ? Response.json({}) : '{}')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(commits, 0)
+  })
+}

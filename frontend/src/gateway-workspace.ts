@@ -46,6 +46,23 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // and a same-name login. Keep the captured epoch paired with its session.
   const sequence = useRef(0)
   const authEpoch = useRef(0)
+  const mounted = useRef(false)
+  const activeRead = useRef<AbortController | null>(null)
+  const liveRef = useRef<LiveRefreshCoalescer | null>(null)
+  const retireReads = useCallback((liveError?: unknown) => {
+    const current = ++sequence.current
+    liveRef.current?.cancel(liveError)
+    activeRead.current?.abort()
+    activeRead.current = null
+    return current
+  }, [])
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      retireReads()
+    }
+  }, [retireReads])
   const authUsername = useRef<string>()
   const [{ session, epoch: capturedEpoch }, setAuth] = useState<{ session: ConsoleSession | null; epoch: number }>({
     session: null, epoch: 0,
@@ -86,36 +103,37 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // would refetch them after every single inference request under load.
   const [providersRevision, setProvidersRevision] = useState(0)
   const periodRef = useRef('30 days')
-  const refresh = useCallback(async (
-    period = periodRef.current,
-    domains: readonly WorkspaceDomain[] = workspaceDomains,
-    options: { background?: boolean } = {},
+  const refreshInternal = useCallback(async (
+    period: string,
+    domains: readonly WorkspaceDomain[],
+    background: boolean,
+    fromLive: boolean,
   ) => {
-    const background = options.background === true
-    periodRef.current = period
     const current = sequence.current
+    const epoch = authEpoch.current
+    const valid = () => mounted.current && current === sequence.current && epoch === authEpoch.current
     return refreshQueue.current.run(async () => {
-      if (current !== sequence.current) return
+      if (!valid() || authUsername.current === undefined) return
+      const batch = new AbortController()
+      activeRead.current = batch
       const includeVersion = domains.length === workspaceDomains.length && !dataRef.current.version
       try {
         await loadWorkspaceSnapshot(fetch, () => dataRef.current, domains, period, includeVersion, (next) => {
-          if (current !== sequence.current) return
+          if (!valid()) return
           dataRef.current = next
           setData(next)
           if (domains.includes('providers')) setProvidersRevision((value) => value + 1)
           return next
-        })
-        if (current !== sequence.current) return
+        }, batch)
+        if (!valid()) return
         setStatus('ready')
         setError('')
       } catch (cause) {
-        if (current !== sequence.current) return
-        // Only an expired session changes the gate. Background failures keep
-        // the last good data instead of dropping the console offline.
+        if (!valid()) return
         if (cause instanceof ApiError && cause.status === 401) {
+          retireReads(fromLive ? cause : undefined)
           setAuth(captureSession(null))
           setStatus('login')
-          // The session is gone: the answers cached for it must not outlive it.
           void readCache.clear()
           throw cause
         }
@@ -123,9 +141,19 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
         setStatus('error')
         throw cause
+      } finally {
+        if (activeRead.current === batch) activeRead.current = null
       }
     })
-  }, [captureSession])
+  }, [captureSession, retireReads])
+  const refresh = useCallback(async (
+    period = periodRef.current,
+    domains: readonly WorkspaceDomain[] = workspaceDomains,
+    options: { background?: boolean } = {},
+  ) => {
+    periodRef.current = period
+    await refreshInternal(period, domains, options.background === true, false)
+  }, [refreshInternal])
   const providersRef = useRef(data.providers)
   providersRef.current = data.providers
   const refreshRef = useRef(refresh)
@@ -160,15 +188,13 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // Live event pushes and mutation-driven `run` refreshes share one debounce
   // pipeline, so a burst of pushes (or a push racing its own mutation) costs a
   // single workspace read.
-  const live = useMemo(() => new LiveRefreshCoalescer(
-    (domains, background) => refresh(
-      periodRef.current,
-      domains === 'all' ? workspaceDomains : domains,
-      { background },
+  const live = liveRef.current ?? (liveRef.current = new LiveRefreshCoalescer(
+    (domains, background) => refreshInternal(
+      periodRef.current, domains === 'all' ? workspaceDomains : domains, background, true,
     ),
-  ), [refresh])
+  ))
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
-    const current = ++sequence.current
+    const current = retireReads()
     setError('')
     setKeyRestoreNotice(null)
     try {
@@ -239,55 +265,60 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       }
       throw cause
     }
-  }, [captureSession, refresh])
+  }, [captureSession, refresh, retireReads])
   const run = useCallback(async <Value,>(
     operation: () => Promise<Value>,
     domains?: readonly WorkspaceDomain[],
     shouldNotifyRefreshError?: () => boolean,
   ) => {
+    const current = () => mounted.current && loginScope.active && authEpoch.current === capturedEpoch
     return completeWorkspaceMutation(
       operation,
-      () => live.schedule(domains ?? 'all', true),
+      () => current() ? live.schedule(domains ?? 'all', true) : Promise.resolve(),
       (cause) => notify(cause instanceof Error ? cause.message : String(cause)),
-      shouldNotifyRefreshError,
+      () => current() && (shouldNotifyRefreshError?.() ?? true),
     )
-  }, [live, notify])
-  const finishLogin = useCallback(async () => {
+  }, [capturedEpoch, live, loginScope, notify])
+  const finishLogin = useCallback(async (request: number) => {
+    if (request !== sequence.current) return
     // Invalidate the previous login before waiting for the new session read.
     const epoch = ++authEpoch.current
     void readCache.clear()
     const next = await api<ConsoleSession>('/api/v1/auth/session')
-    if (epoch !== authEpoch.current) return
+    if (request !== sequence.current || epoch !== authEpoch.current) return
     setAuth(captureSession(next))
     setKeyRestoreNotice(null)
     setInitialization(true)
     await refresh()
   }, [captureSession, refresh])
   const login = useCallback(async (username: string, password: string) => {
-    ++sequence.current
+    const request = retireReads()
     await api('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     })
-    await finishLogin()
-  }, [finishLogin])
+    await finishLogin(request)
+  }, [finishLogin, retireReads])
   const loginWithPasskey = useCallback(async (credential: Record<string, unknown>, challenge: string) => {
-    ++sequence.current
+    const request = retireReads()
     await api('/api/v1/auth/passkey/login/finish', {
       method: 'POST',
       body: JSON.stringify({ challenge, credential }),
     })
-    await finishLogin()
-  }, [finishLogin])
+    await finishLogin(request)
+  }, [finishLogin, retireReads])
   const logout = useCallback(async () => {
+    const epoch = authEpoch.current
+    retireReads()
     await api('/api/v1/auth/logout', { method: 'POST' })
-    ++sequence.current
+    if (!mounted.current || epoch !== authEpoch.current) return
+    retireReads()
     setKeyRestoreNotice(null)
     setAuth(captureSession(null))
     setStatus('login')
     // Cached answers belong to the session that read them.
     void readCache.clear()
-  }, [captureSession])
+  }, [captureSession, retireReads])
   // A client key signs in with the key itself: no console session is made.
   // `keySessionEpoch` invalidates a panel read that was still on its way when
   // the key session changed: a refresh that lands after a sign-out must not
@@ -300,7 +331,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     // no request from this browser carries console authority while the key
     // panel is what it shows.
     await api('/api/v1/auth/logout', { method: 'POST' })
-    ++sequence.current
+    retireReads()
     ++keySessionEpoch.current
     storeKey(key)
     setKeyRestoreNotice(null)
@@ -311,7 +342,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     setError('')
     // Nothing read for a console session may be shown in this one.
     void readCache.clear()
-  }, [captureSession])
+  }, [captureSession, retireReads])
   const signOutKey = useCallback(async () => {
     ++keySessionEpoch.current
     clearStoredKey()
@@ -333,23 +364,20 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const liveSession = session !== null && status !== 'login'
   useEffect(() => {
     if (!liveSession) return
+    let closed = false
     const dirty = new Set<WorkspaceDomain>()
     let dirtyAll = false
     const source = new EventSource('/api/v1/events')
     const request = (domains: LiveRefreshDomains) => {
+      if (closed || capturedEpoch !== authEpoch.current) return
       if (document.hidden) {
         if (domains === 'all') dirtyAll = true
         else for (const domain of domains) dirty.add(domain)
         return
       }
-      void live.schedule(domains).catch(() => {
-        // Background failures keep the last good data; the next event or a
-        // reconnect retries. A 401 has already moved the console to login.
-      })
+      live.hint(domains)
     }
-    // Every open, including the first one, asks for one full refresh: events
-    // may have been missed before the stream connected. The coalescer merges
-    // it with the login refresh, so it costs at most one extra read.
+    // A reconnect may have missed changes while the stream was down.
     source.onopen = () => request('all')
     source.onmessage = (message) => {
       const domains = parseLiveEvent(message.data)
@@ -365,11 +393,11 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
+      closed = true
       document.removeEventListener('visibilitychange', onVisibility)
       source.close()
-      live.cancel()
     }
-  }, [live, liveSession])
+  }, [capturedEpoch, live, liveSession])
 
   const setSettings = useCallback((update: React.SetStateAction<Settings>) => {
     setData((current) => {

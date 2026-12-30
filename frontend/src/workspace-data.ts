@@ -162,6 +162,33 @@ export class WorkspaceRefreshQueue {
   }
 }
 
+// Race the whole client call, including body consumption. Some transports
+// ignore abort, so cancellation must also release the FIFO independently.
+async function readDomain<T>(client: ReturnType<typeof apiClient>, url: string, parent: AbortSignal): Promise<T> {
+  const child = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let cancel: () => void
+  const deadline = new Promise<never>((_, reject) => {
+    const stop = (cause: DOMException) => {
+      reject(cause)
+      child.abort()
+    }
+    cancel = () => stop(new DOMException('Workspace read cancelled', 'AbortError'))
+    timer = setTimeout(() => stop(new DOMException('Workspace read timed out', 'TimeoutError')), 15_000)
+    parent.addEventListener('abort', cancel, { once: true })
+  })
+  try {
+    if (parent.aborted) {
+      cancel!()
+      return await deadline
+    }
+    return await Promise.race([client<T>(url, { signal: child.signal }), deadline])
+  } finally {
+    parent.removeEventListener('abort', cancel!)
+    clearTimeout(timer)
+  }
+}
+
 export async function loadWorkspaceSnapshot(
   fetcher: typeof fetch,
   current: WorkspaceData | (() => WorkspaceData),
@@ -169,8 +196,10 @@ export async function loadWorkspaceSnapshot(
   period: string,
   includeVersion: boolean,
   commit?: (next: WorkspaceData) => WorkspaceData | void,
+  batch = new AbortController(),
 ): Promise<WorkspaceData> {
-  const client = apiClient(fetcher)
+  const request = apiClient(fetcher)
+  const client = <T>(url: string) => readDomain<T>(request, url, batch.signal)
   let snapshot = typeof current === 'function' ? current() : current
   const requested = new Set(domains)
   const needsRoutes = requested.has('routes') || requested.has('providers')
@@ -187,6 +216,10 @@ export async function loadWorkspaceSnapshot(
   if (includeVersion) tasks.push({ domain: 'version', promise: client<{ version: string }>('/api/v1/version') })
 
   const entries = await Promise.all(tasks.map(async ({ domain, promise }) => [domain, await promise] as const))
+    .catch(cause => {
+      batch.abort()
+      throw cause
+    })
   const raw = Object.fromEntries(entries) as Partial<{
     providers: ApiProvider[]
     routes: ApiRoute[]
