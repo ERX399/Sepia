@@ -6,26 +6,34 @@ import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import * as jsx from 'react/jsx-runtime'
 import ts from 'typescript'
+import * as navigation from './nav.ts'
 import * as settings from './settings.ts'
 import * as site from './site.ts'
 import * as theme from './theme.ts'
 
-const { outputText } = ts.transpileModule(readFileSync(new URL('./components/SettingsView.tsx', import.meta.url), 'utf8'), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
-})
+function compile(path) {
+  return ts.transpileModule(readFileSync(new URL(path, import.meta.url), 'utf8'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
+  }).outputText
+}
+const viewSource = compile('./components/SettingsView.tsx')
+const shellSource = compile('./components/AppShell.tsx')
+const appSource = compile('./App.tsx')
 
-function* elements(tree) {
+function* nodes(tree) {
   for (const node of React.Children.toArray(tree)) {
     if (!React.isValidElement(node)) continue
-    yield node.props
-    yield* elements(node.props.children)
-    yield* elements(node.props.action)
+    yield node
+    yield* nodes(node.props.children)
+    yield* nodes(node.props.action)
   }
 }
 
+const elements = (tree) => [...nodes(tree)].map((node) => node.props)
+
 async function mount(t, initial = {}, role = {}) {
   const posts = [], reads = [], notices = [], updates = []
-  const nav = { layout: 'sepia', width: 216 }
+  const nav = { ...navigation.defaultNavPrefs }
   const workspace = {
     requests: [], routes: [], providers: [], plugins: [],
     status: 'ready', session: { role: 'admin', can_edit: true, ...role },
@@ -50,9 +58,8 @@ async function mount(t, initial = {}, role = {}) {
     '../self-update': { formatVersion: () => '' },
     '../model-normalize': { validateNormalizeRules: () => null },
     '../nav': {
-      readNavPrefs: () => nav, sidebarWidths: [216, 240, 264],
-      setNavLayout: (prefs, layout) => ({ ...prefs, layout }),
-      setSidebarWidth: (prefs, width) => ({ ...prefs, width }),
+      ...navigation,
+      readNavPrefs: () => ({ ...nav }),
       writeNavPrefs: (prefs) => Object.assign(nav, prefs),
     },
     '../api': { api(path, options) {
@@ -63,21 +70,40 @@ async function mount(t, initial = {}, role = {}) {
       return post.promise
     } },
   }
-  const exports = {}
   const unused = new Proxy({}, { get: () => () => null })
-  globalThis.window = Object.assign(new EventTarget(), { HTMLIFrameElement: class {}, location: { origin: '' } })
+  globalThis.window = Object.assign(new EventTarget(), {
+    HTMLIFrameElement: class {}, location: { origin: '', hash: '#Settings' }, matchMedia: () => ({ matches: false }),
+  })
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
-  runInNewContext(outputText, { exports, window, Event, require: (name) => modules[name] ?? unused })
+  function load(source) {
+    const exports = {}
+    runInNewContext(source, { exports, window, Event, require: (name) => modules[name] ?? unused })
+    return exports
+  }
+  modules['./workspace'] = modules['../workspace']
+  modules['./nav'] = navigation
+  modules['./use-live-read'] = { useLiveRead: () => ({}) }
+  modules['./components/SettingsView'] = load(viewSource)
+  modules['./components/AppShell'] = load(shellSource)
+  const { default: App } = load(appSource)
+  const { default: SettingsView } = modules['./components/SettingsView']
+  const { Topbar } = modules['./components/AppShell']
   const root = createRoot({ nodeType: 1, tagName: 'DIV', addEventListener() {}, ownerDocument: { addEventListener() {} } })
-  let tree, refreshSettings
-  // Render the view's hooks and inspect its control props without a browser.
+  let tree, topbar, refreshSettings
+  // Drive the real shell props and mount/unmount the form as the hash changes.
+  function ViewProbe(props) {
+    tree = SettingsView(props)
+    return null
+  }
   function Probe() {
     const [current, setCurrent] = React.useState({ ...settings.defaultSettings, ...initial })
     workspace.settings = current
     workspace.setSettings = (value) => { updates.push(value); setCurrent(value) }
     refreshSettings = (patch) => setCurrent((previous) => ({ ...previous, ...patch }))
-    tree = exports.default()
-    return null
+    const children = [...nodes(App())]
+    topbar = Topbar(children.find((node) => node.type === Topbar).props)
+    const view = children.find((node) => node.type === SettingsView)
+    return view ? React.createElement(ViewProbe, view.props) : null
   }
   const render = () => React.act(async () => root.render(React.createElement(Probe)))
   const unmount = () => React.act(async () => root.unmount())
@@ -87,7 +113,8 @@ async function mount(t, initial = {}, role = {}) {
     delete globalThis.IS_REACT_ACT_ENVIRONMENT
   })
   await render()
-  const find = (predicate) => [...elements(tree)].find(predicate)
+  const find = (predicate) => elements(tree).find(predicate)
+  const themeToggle = () => elements(topbar).find((p) => p.className?.includes('top-theme-toggle'))
   const field = (name) => find((p) => p.label === name || p['aria-label'] === name && p.onChange)
   const button = (name) => find((p) => p.onClick && [...React.Children.toArray(p.children)].some(
     (item) => item === name || item.props?.children === name,
@@ -95,6 +122,12 @@ async function mount(t, initial = {}, role = {}) {
   const submit = () => find((p) => p.id === 'settings-form').onSubmit({ preventDefault() {} })
   return {
     workspace, posts, reads, notices, updates, nav, render, unmount, find, field, button,
+    themeToggle,
+    toggleTheme: () => React.act(async () => { void themeToggle().onClick() }),
+    navigate: (page) => React.act(async () => {
+      window.location.hash = '#' + page
+      window.dispatchEvent(new Event('hashchange'))
+    }),
     click: (name) => React.act(async () => { button(name).onClick({ currentTarget: {} }) }),
     change: (name, value) => React.act(async () => { field(name).onChange(value) }),
     save: (twice = false) => React.act(async () => { void submit(); if (twice) void submit() }),
@@ -451,7 +484,7 @@ test('F04 failed share read cannot turn a later local preference save into a sha
   await s.save()
   assert.equal(s.posts.length, 1)
   assert.equal(s.workspace.settings.compact, true)
-  assert.deepEqual(s.nav, { layout: 'sepia', width: 216 })
+  assert.deepEqual(s.nav, navigation.defaultNavPrefs)
 })
 
 test('F04 failed unshare read cannot leave a hidden width or report an empty save', async (t) => {
@@ -496,6 +529,222 @@ test('F04 pending unshare keeps earlier theme edits separate from local-only sav
   await s.save()
   assert.equal(s.workspace.settings.themeMode, 'light')
   assert.equal(s.posts.length, 1)
+})
+
+for (const timing of ['immediate', 'retry']) {
+  test('F04 confirming unshare drops navigation edits after on/off during save, ' + timing, async (t) => {
+    const s = await mount(t)
+    await s.click('appearance')
+    await s.change('navWidth', '264')
+    await s.refresh({ sharedThemeEnabled: true, sidebarWidth: 216 })
+    await s.change('sharedTheme')
+    await s.save()
+    await s.change('sharedTheme')
+    await s.change('navWidth', '240')
+    await s.click('navLayoutOctopus')
+    await s.change('sharedTheme')
+    const off = settings.withBrowserTheme(s.workspace.settings)
+    if (timing === 'retry') {
+      await s.finish(false)
+      await s.click('retry')
+      await React.act(async () => s.reads[0].resolve(off))
+    } else {
+      await s.finish(off)
+    }
+    assert.equal(s.field('navWidth').value, '264')
+    assert.equal(s.button('navLayoutSepia')['aria-pressed'], true)
+    const before = [...s.notices]
+    await s.save()
+    assert.deepEqual(s.notices, before)
+    assert.equal(s.posts.length, 1)
+    assert.equal(s.updates.length, 0)
+    assert.equal(s.button('discardChanges').disabled, true)
+    assert.equal(s.find((p) => p.form === 'settings-form'), undefined)
+  })
+}
+
+test('F04 confirming unshare keeps navigation edits for a deliberate re-enable', async (t) => {
+  const s = await mount(t, { sharedThemeEnabled: true })
+  await s.click('appearance')
+  await s.change('sharedTheme')
+  await s.save()
+  await s.change('sharedTheme')
+  await s.change('navWidth', '240')
+  await s.click('navLayoutOctopus')
+  await s.finish(false)
+  await s.click('retry')
+  await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: false }))
+  assert.equal(s.field('sharedTheme').checked, true)
+  assert.equal(s.field('navWidth').value, '240')
+  await s.save()
+  assert.equal(s.posts[1].body.shared_theme_enabled, true)
+  assert.equal(s.posts[1].body.shared_theme_sidebar_width, 240)
+  assert.equal(s.posts[1].body.shared_theme_nav_layout, 'octopus')
+})
+
+test('F04 normalized input with no server or browser delta cannot announce a save', async (t) => {
+  const s = await mount(t, { workspace: 'same' })
+  await s.change('workspaceName', ' same ')
+  await s.save()
+  assert.equal(s.posts.length, 0)
+  assert.equal(s.updates.length, 0)
+  assert.deepEqual(s.notices, [])
+  assert.equal(s.field('workspaceName').value, 'same')
+  assert.equal(s.button('discardChanges').disabled, true)
+})
+
+test('F04 failed share read displays submitted navigation until the authoritative read', async (t) => {
+  const s = await mount(t)
+  await s.click('appearance')
+  await s.change('navWidth', '264')
+  await s.click('navLayoutOctopus')
+  await s.change('sharedTheme')
+  await s.save()
+  assert.equal(s.posts[0].body.shared_theme_sidebar_width, 264)
+  await s.finish(false)
+  assert.equal(s.field('navWidth').value, '264')
+  assert.equal(s.button('navLayoutOctopus')['aria-pressed'], true)
+  await s.click('general')
+  await s.change('compactTables')
+  await s.save()
+  await s.click('appearance')
+  assert.equal(s.field('navWidth').value, '264')
+  await s.click('retry')
+  await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: true, sidebarWidth: 240 }))
+  assert.equal(s.field('navWidth').value, '240')
+  assert.equal(s.button('navLayoutSepia')['aria-pressed'], true)
+  assert.equal(s.button('discardChanges').disabled, true)
+  assert.equal(s.posts.length, 1)
+})
+
+for (const sharing of [true, false]) {
+  test('F04 topbar follows confirmed ownership through failed reads, sharing = ' + sharing, async (t) => {
+    const s = await mount(t, { sharedThemeEnabled: !sharing })
+    await s.click('appearance')
+    await s.change('sharedTheme')
+    await s.save()
+    await s.finish(false)
+    // Exercise the handler as well as the disabled attribute.
+    await s.toggleTheme()
+    assert.equal(s.updates.length, 0)
+    assert.equal(s.posts.length, 1)
+    assert.equal(s.themeToggle().disabled, true)
+    await s.click('retry')
+    await React.act(async () => s.reads[0].reject(new Error('unavailable')))
+    await s.click('retry')
+    await s.toggleTheme()
+    assert.equal(s.themeToggle().disabled, true)
+    assert.equal(s.updates.length, 0)
+    assert.equal(s.posts.length, 1)
+    await React.act(async () => s.reads[1].resolve({ sharedThemeEnabled: sharing }))
+    assert.equal(s.themeToggle().disabled, false)
+    await s.toggleTheme()
+    if (sharing) {
+      assert.deepEqual(s.posts[1].body, { shared_theme_mode: 'light' })
+      await s.finish({ themeMode: 'light', workspace: 'new' })
+      assert.equal(s.workspace.settings.workspace, 'new')
+    } else {
+      assert.equal(s.posts.length, 1)
+    }
+    assert.equal(s.workspace.settings.themeMode, 'light')
+  })
+
+  test('F04 navigation reset cannot overwrite browser preferences while switching, sharing = ' + sharing, async (t) => {
+    const s = await mount(t)
+    await s.click('appearance')
+    await s.change('navWidth', '264')
+    await s.click('navLayoutOctopus')
+    if (!sharing) await s.refresh({ sharedThemeEnabled: true })
+    await s.change('sharedTheme')
+    await s.save()
+    await s.finish(false)
+    await s.click('navCustomize')
+    await s.click('navReset')
+    assert.equal(s.nav.width, 264)
+    assert.equal(s.nav.layout, 'octopus')
+    assert.equal(s.button('navReset').disabled, true)
+    await s.click('retry')
+    await s.click('navReset')
+    assert.equal(s.nav.width, 264)
+    await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: sharing }))
+    assert.equal(s.button('navReset').disabled, false)
+    await s.click('navReset')
+    assert.deepEqual(s.nav, navigation.defaultNavPrefs)
+  })
+}
+
+test('F04 switching is protected across navigation, even if readback fails off-page', async (t) => {
+  const s = await mount(t)
+  await s.click('appearance')
+  await s.change('navWidth', '264')
+  await s.change('sharedTheme')
+  await s.save()
+  await s.navigate('Overview')
+  assert.equal(s.themeToggle().disabled, true)
+  await s.finish(false)
+  await s.toggleTheme()
+  assert.equal(s.updates.length, 0)
+  await s.navigate('Settings')
+  await s.click('appearance')
+  assert.equal(s.field('sharedTheme').disabled, true)
+  assert.equal(s.field('navWidth').value, '264')
+  await s.click('retry')
+  await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: true, sidebarWidth: 264 }))
+  assert.equal(s.themeToggle().disabled, false)
+  assert.equal(s.field('sharedTheme').disabled, false)
+  assert.equal(s.posts.length, 1)
+})
+
+test('F04 rejecting a switch unlocks the shell and leaves the draft editable', async (t) => {
+  const s = await mount(t)
+  await s.click('appearance')
+  await s.change('sharedTheme')
+  await s.save()
+  assert.equal(s.themeToggle().disabled, true)
+  await s.change('navWidth', '240')
+  await React.act(async () => s.posts[0].reject(new Error('rejected')))
+  assert.equal(s.themeToggle().disabled, false)
+  assert.equal(s.field('sharedTheme').disabled, false)
+  assert.equal(s.field('navWidth').value, '240')
+  assert.equal(s.button('retry'), undefined)
+  await s.save()
+  assert.equal(s.posts[1].body.shared_theme_sidebar_width, 240)
+  await s.finish({ sharedThemeEnabled: true, sidebarWidth: 240 })
+  assert.equal(s.themeToggle().disabled, false)
+})
+
+test('F04 a late topbar write cannot restore the old shared theme over a confirmed unshare', async (t) => {
+  const s = await mount(t, { sharedThemeEnabled: true })
+  await s.toggleTheme()
+  assert.deepEqual(s.posts[0].body, { shared_theme_mode: 'light' })
+  await s.click('appearance')
+  await s.change('sharedTheme')
+  await s.save()
+  await s.finish({ sharedThemeEnabled: false, themeMode: 'system' })
+  await React.act(async () => s.posts[0].resolve({ workspace: 'updated' }))
+  assert.equal(s.workspace.settings.sharedThemeEnabled, false)
+  assert.equal(s.workspace.settings.themeMode, 'system')
+  assert.equal(s.workspace.settings.workspace, 'updated')
+  assert.equal(s.updates.length, 0)
+})
+
+test('F05 a stale switch cannot lock or unlock the new session', async (t) => {
+  const s = await mount(t)
+  await s.click('appearance')
+  await s.change('sharedTheme')
+  await s.save()
+  s.workspace.session = { ...s.workspace.session }
+  await s.render()
+  assert.equal(s.themeToggle().disabled, false)
+  assert.equal(s.field('sharedTheme').checked, false)
+  await s.change('sharedTheme')
+  await s.save()
+  await React.act(async () => s.posts[0].resolve(false))
+  assert.equal(s.themeToggle().disabled, true)
+  assert.equal(s.button('retry'), undefined)
+  assert.deepEqual(s.notices, [])
+  await s.finish({ sharedThemeEnabled: true })
+  assert.equal(s.themeToggle().disabled, false)
 })
 
 for (const timing of ['during POST', 'after failed read']) {
