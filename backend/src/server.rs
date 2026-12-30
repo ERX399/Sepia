@@ -1,9 +1,10 @@
 use crate::{
     KeyStore, ProviderProtocol, Store,
+    plugin::HookError,
     protocol::{
         ChatResponse, Protocol, StreamEvent, decode_request, decode_response, thinking_level,
     },
-    relay::{json_response, stream_response},
+    relay::{ResponseUsage, StreamPreparationError, json_response, stream_response},
 };
 use axum::{
     Router,
@@ -269,6 +270,47 @@ pub fn app(state: AppState) -> Router {
 pub fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
 }
+fn subscriptions_unavailable(request_id: &str, event: &'static str) -> Response {
+    crate::plugin::report_subscription_failure(event, request_id);
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": {
+            "code": "plugin_subscriptions_unavailable",
+            "message": "plugin subscriptions unavailable",
+        }})),
+    )
+        .into_response()
+}
+
+fn policy_error(request_id: &str, failure: HookError) -> Response {
+    match failure {
+        HookError::SubscriptionsUnavailable(event) => subscriptions_unavailable(request_id, event),
+        HookError::Execution(message) => error(StatusCode::BAD_GATEWAY, message),
+    }
+}
+
+// A local policy failure is terminal even when the upstream already replied.
+// Settle known usage without delivering the body or affecting node health.
+async fn fail_admitted_subscription(
+    guard: &crate::lifecycle::RequestGuard,
+    request_id: &str,
+    event: &'static str,
+    pricing: crate::quota::ModelPricing,
+    usage: Option<ResponseUsage>,
+) -> Response {
+    let (input, output, cost) = usage.map_or((0, 0, None), |usage| {
+        (
+            usage.input,
+            usage.output,
+            pricing.charge(usage.input, usage.output, usage.cached, usage.written),
+        )
+    });
+    if guard.complete("failed", input, output, cost).await.is_err() {
+        eprintln!("plugin subscription failure settlement failed request={request_id}");
+    }
+    subscriptions_unavailable(request_id, event)
+}
+
 /// Adds the privacy warning header to a reply the policy only warned about.
 pub(crate) fn with_privacy_warning(mut response: Response, warning: Option<&str>) -> Response {
     if let Some(warning) = warning
@@ -741,9 +783,9 @@ pub async fn relay(
     }
     match crate::plugin::rewrite_request(&state, &request).await {
         Ok(rewritten) => request = rewritten,
-        Err(message) => {
+        Err(failure) => {
             guard.reject("failed").await;
-            return error(StatusCode::BAD_GATEWAY, message);
+            return policy_error(&request_id, failure);
         }
     }
     if !model_allowed(&client, &snapshot.routes, &request.model) {
@@ -833,9 +875,9 @@ pub async fn relay(
     let candidates =
         match crate::plugin::filter_candidates(&state, &request.model, &route.candidates).await {
             Ok(candidates) => candidates,
-            Err(message) => {
+            Err(failure) => {
                 guard.reject("failed").await;
-                return error(StatusCode::BAD_GATEWAY, message);
+                return policy_error(&request_id, failure);
             }
         };
     let candidates: Vec<_> = candidates
@@ -1171,7 +1213,17 @@ pub async fn relay(
                         .await
                         {
                             Ok(value) => value,
-                            Err(message) => {
+                            Err(HookError::SubscriptionsUnavailable(event)) => {
+                                return fail_admitted_subscription(
+                                    &guard,
+                                    &request_id,
+                                    event,
+                                    pricing,
+                                    None,
+                                )
+                                .await;
+                            }
+                            Err(HookError::Execution(message)) => {
                                 other_local_failure = true;
                                 record_attempt(
                                     &state,
@@ -1491,11 +1543,25 @@ pub async fn relay(
                                     snapshot.retry_empty_stream && *protocol != Protocol::Gemini,
                                 )
                                 .await
+                                .map_err(StreamPreparationError::Other)
                             }
                             .await;
                             let feed = match feed {
                                 Ok(feed) => feed,
-                                Err(message) => {
+                                Err(StreamPreparationError::SubscriptionsUnavailable(
+                                    event,
+                                    usage,
+                                )) => {
+                                    return fail_admitted_subscription(
+                                        &guard,
+                                        &request_id,
+                                        event,
+                                        pricing,
+                                        usage,
+                                    )
+                                    .await;
+                                }
+                                Err(StreamPreparationError::Other(message)) => {
                                     let retry =
                                         crate::relay::retryable_decode_error(*protocol, &message);
                                     retryable_failure |= retry;
@@ -1654,7 +1720,22 @@ pub async fn relay(
                         let value =
                             match crate::plugin::rewrite_response(&state, model, &value).await {
                                 Ok(value) => value,
-                                Err(message) => {
+                                Err(HookError::SubscriptionsUnavailable(event)) => {
+                                    let decoded = if persistent.is_some() {
+                                        crate::protocol::decode_persistent_response(value)
+                                    } else {
+                                        decode_response(*protocol, value)
+                                    };
+                                    return fail_admitted_subscription(
+                                        &guard,
+                                        &request_id,
+                                        event,
+                                        pricing,
+                                        decoded.ok().map(ResponseUsage::from),
+                                    )
+                                    .await;
+                                }
+                                Err(HookError::Execution(message)) => {
                                     state.routing_stats.record(
                                         route.id,
                                         provider.id,

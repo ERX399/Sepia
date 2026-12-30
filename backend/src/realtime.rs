@@ -4,6 +4,7 @@
 //! can retry before a response starts, while a realtime session becomes an
 //! external side effect as soon as the first media or protocol frame is sent.
 
+mod egress;
 mod heartbeat;
 
 pub use heartbeat::ReadProgress;
@@ -24,13 +25,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{sync::Mutex, time::timeout};
-use tokio_tungstenite::{
-    client_async_tls,
-    tungstenite::{client::IntoClientRequest, error::UrlError, protocol::Message},
-};
+use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Message};
 
 use crate::{
     ProviderProtocol,
+    rewrite::{self, RewriteConfig},
     server::{
         AppState, ProtocolCredential, error, extract_credential, model_allowed, route_for_model,
     },
@@ -208,15 +207,20 @@ pub async fn realtime_upgrade(
             "provider protocol does not support realtime forwarding",
         );
     }
-    let upstream_model = if upstream_model.is_empty() {
+    let candidate = if upstream_model.is_empty() {
         &model
     } else {
         upstream_model
     };
+    let (upstream_model, headers) =
+        match prepare_realtime_rewrite(candidate, &provider.rewrite, &route.rewrite) {
+            Ok(plan) => plan,
+            Err(message) => return error(StatusCode::UNPROCESSABLE_ENTITY, message),
+        };
     let upstream_path = query
         .upstream_path
         .unwrap_or_else(|| "/v1/realtime".to_string());
-    let upstream_url = match realtime_url(&provider.endpoint, &upstream_path, upstream_model) {
+    let upstream_url = match realtime_url(&provider.endpoint, &upstream_path, &upstream_model) {
         Ok(url) => url,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
@@ -228,6 +232,31 @@ pub async fn realtime_upgrade(
                 "provider has no enabled key",
             );
         }
+    };
+    let egress = match state
+        .proxies
+        .pick_candidate(
+            &state.store,
+            &state.keys,
+            provider.proxy_pool_id,
+            snapshot.proxy_pool_enabled,
+        )
+        .await
+        .and_then(|candidate| egress::Egress::prepare(candidate, &upstream_url))
+    {
+        Ok(egress) => egress,
+        Err(()) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "realtime proxy unavailable",
+            );
+        }
+    };
+    let plan = RealtimeHandshakePlan {
+        upstream_url,
+        headers,
+        key,
+        egress,
     };
     let request_id = match state
         .store
@@ -282,7 +311,7 @@ pub async fn realtime_upgrade(
         // The reservation was taken; the request ends like any failure after
         // admission (`failed`), with the stored status the console and the
         // replica backfill know.
-        guard.reject("failed").await;
+        let _ = guard.complete("failed", 0, 0, Some(0)).await;
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "realtime observability unavailable",
@@ -304,8 +333,7 @@ pub async fn realtime_upgrade(
             run_session(
                 state,
                 (socket, reads.unwrap_or_default().0),
-                upstream_url,
-                key,
+                plan,
                 summary,
                 guard,
                 activity,
@@ -314,6 +342,45 @@ pub async fn realtime_upgrade(
             )
         })
         .into_response()
+}
+
+fn prepare_realtime_rewrite(
+    candidate: &str,
+    provider: &RewriteConfig,
+    route: &RewriteConfig,
+) -> Result<(String, HeaderMap), &'static str> {
+    let rules = rewrite::merge(provider, route);
+    if !rules.prompt_replace.is_empty() {
+        return Err("realtime does not support prompt rewrites");
+    }
+    if !rules.param_defaults.is_empty()
+        || rules.param_replace.iter().any(|rule| rule.field != "model")
+    {
+        return Err("realtime does not support body parameter rules");
+    }
+
+    const INVALID: &str = "invalid or reserved realtime header";
+    let mut headers = HeaderMap::new();
+    for rule in &rules.headers {
+        let name = http::HeaderName::from_bytes(rule.name.as_bytes()).map_err(|_| INVALID)?;
+        let lower = name.as_str();
+        if rewrite::is_sensitive_header(lower)
+            || matches!(lower, "upgrade" | "te" | "trailer" | "expect")
+            || lower.starts_with("sec-websocket-")
+            || lower.starts_with("proxy-")
+            || rule.value == rewrite::REDACTED_HEADER_VALUE
+        {
+            return Err(INVALID);
+        }
+        let mut value = http::HeaderValue::from_str(&rule.value).map_err(|_| INVALID)?;
+        value.set_sensitive(true);
+        headers.try_insert(name, value).map_err(|_| INVALID)?;
+    }
+    let mut model = rewrite::effective_model_for(candidate, &rules);
+    if model.is_empty() {
+        model = candidate.to_owned();
+    }
+    Ok((model, headers))
 }
 
 fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, String> {
@@ -354,14 +421,20 @@ fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, Strin
     Ok(url.to_string())
 }
 
-// The upgrade closure hands over the session's own state; a struct would only
-// move the same fields one hop later.
+struct RealtimeHandshakePlan {
+    upstream_url: String,
+    headers: HeaderMap,
+    key: String,
+    egress: egress::Egress,
+}
+
+// The inbound permit and both sockets travel with the plan; the remaining
+// clocks and settlement handles are session state, not transport.
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     state: AppState,
     client: (axum::extract::ws::WebSocket, ReadProgress),
-    upstream_url: String,
-    key: String,
+    plan: RealtimeHandshakePlan,
     summary: Arc<Mutex<SessionSummary>>,
     guard: crate::lifecycle::RequestGuard,
     _activity: crate::maintenance::Activity,
@@ -373,8 +446,7 @@ async fn run_session(
     let reason = drive_session(
         &state.store,
         client,
-        &upstream_url,
-        &key,
+        plan,
         &summary,
         handshake_timeout,
         limits,
@@ -386,39 +458,31 @@ async fn run_session(
 async fn drive_session(
     store: &crate::Store,
     (client_socket, client_reads): (axum::extract::ws::WebSocket, ReadProgress),
-    upstream_url: &str,
-    key: &str,
+    plan: RealtimeHandshakePlan,
     summary: &Mutex<SessionSummary>,
     handshake_timeout: Duration,
     limits: RealtimeLimits,
 ) -> &'static str {
-    let Ok(mut request) = upstream_url.into_client_request() else {
+    let RealtimeHandshakePlan {
+        upstream_url,
+        headers,
+        key,
+        egress,
+    } = plan;
+    let Ok(mut request) = upstream_url.as_str().into_client_request() else {
         return "invalid_upstream_url";
     };
     let Ok(value) = format!("Bearer {key}").parse() else {
         return "invalid_upstream_key";
     };
+    request.headers_mut().extend(headers);
     request.headers_mut().insert("authorization", value);
     let (mut client_sink, mut client_stream) = client_socket.split();
     let upstream_reads = ReadProgress::default();
-    // Supply the monitored TCP stream to the usual WS/WSS handshake. Dial
-    // and TLS negotiation are still covered by the same handshake deadline.
-    let handshake = async {
-        let uri = request.uri();
-        let host = uri
-            .host()
-            .ok_or(UrlError::NoHostName)?
-            .trim_matches(['[', ']']);
-        let port = uri
-            .port_u16()
-            .unwrap_or(if uri.scheme_str() == Some("wss") {
-                443
-            } else {
-                80
-            });
-        let socket = tokio::net::TcpStream::connect((host, port)).await?;
-        client_async_tls(request, upstream_reads.clone().track(socket)).await
-    };
+    // Dial, proxy negotiation, TLS and the WebSocket upgrade share the
+    // handshake deadline; the monitored transport keeps the upstream clock
+    // informed about bytes that arrive while a frame is still decoding.
+    let handshake = egress.connect_upstream(store, request, upstream_reads.clone());
     tokio::pin!(handshake);
     let deadline = tokio::time::sleep(handshake_timeout);
     tokio::pin!(deadline);
@@ -428,11 +492,12 @@ async fn drive_session(
         tokio::select! {
             result = &mut handshake => {
                 match result {
-                    Ok((socket, _)) => break socket,
+                    Ok(socket) => break socket,
                     Err(_) => return "upstream_handshake_failed",
                 }
             }
             _ = &mut deadline => {
+                egress.record_connect_timeout(store).await;
                 return "upstream_handshake_timeout";
             }
             message = client_stream.next() => {
@@ -1256,8 +1321,12 @@ mod tests {
             let task = tokio::spawn(run_session(
                 state.clone(),
                 (socket, ReadProgress::default()),
-                format!("ws://{address}/{path}"),
-                String::new(),
+                RealtimeHandshakePlan {
+                    upstream_url: format!("ws://{address}/{path}"),
+                    headers: HeaderMap::new(),
+                    key: String::new(),
+                    egress: egress::Egress::Direct,
+                },
                 summary.clone(),
                 guard,
                 state.maintenance().track(),
@@ -1298,6 +1367,65 @@ mod tests {
             assert_finished(&store, path, "failed", reason).await;
         }
         server.abort();
+    }
+
+    #[test]
+    fn realtime_model_changes_only_for_nonempty_matches() {
+        let mut provider = RewriteConfig::default();
+        provider.param_replace.push(rewrite::ParamReplaceRule {
+            field: "model".into(),
+            pattern: "^audio$".into(),
+            replacement: "voice".into(),
+        });
+        let route = RewriteConfig::default();
+        assert_eq!(
+            prepare_realtime_rewrite("audio", &provider, &route)
+                .unwrap()
+                .0,
+            "voice"
+        );
+        provider.param_replace[0].replacement.clear();
+        assert_eq!(
+            prepare_realtime_rewrite("audio", &provider, &route)
+                .unwrap()
+                .0,
+            "audio"
+        );
+    }
+
+    #[test]
+    fn handshake_control_and_body_rules_are_rejected() {
+        let provider = RewriteConfig::default();
+        let mut route = RewriteConfig::default();
+        for name in [
+            "Host",
+            "UPGRADE",
+            "cOnNection",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Sec-WebSocket-Extensions",
+            "Proxy-Connection",
+            "TE",
+            "Trailer",
+            "bad name",
+            http::header::AUTHORIZATION.as_str(),
+            http::header::PROXY_AUTHORIZATION.as_str(),
+        ] {
+            route.headers = vec![rewrite::HeaderRule {
+                name: name.into(),
+                value: String::new(),
+            }];
+            assert!(prepare_realtime_rewrite("audio", &provider, &route).is_err());
+        }
+        route.headers.clear();
+        route.prompt_replace.push(Default::default());
+        assert!(prepare_realtime_rewrite("audio", &provider, &route).is_err());
+        route.prompt_replace.clear();
+        route.param_defaults.push(rewrite::ParamDefaultRule {
+            field: "model".into(),
+            value: Value::Null,
+        });
+        assert!(prepare_realtime_rewrite("audio", &provider, &route).is_err());
     }
 
     #[test]

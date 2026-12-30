@@ -2550,17 +2550,65 @@ pub fn shared(runtime: PluginRuntime) -> SharedRuntime {
     Arc::new(tokio::sync::RwLock::new(runtime))
 }
 
-/// Enabled plugin records subscribing to an event, ordered by priority.
-pub async fn subscribers(store: &Store, event: &str) -> Vec<PluginRecord> {
+#[derive(Debug, thiserror::Error)]
+#[error("plugin subscriptions unavailable")]
+pub struct SubscriptionLoadError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HookError {
+    #[error("plugin subscriptions unavailable")]
+    SubscriptionsUnavailable(&'static str),
+    #[error("{0}")]
+    Execution(String),
+}
+
+impl From<String> for HookError {
+    fn from(message: String) -> Self {
+        Self::Execution(message)
+    }
+}
+
+/// A successful empty result is distinct from a failed query or malformed row.
+pub async fn subscribers(
+    store: &Store,
+    event: &str,
+) -> Result<Vec<PluginRecord>, SubscriptionLoadError> {
     let mut records: Vec<PluginRecord> = store
         .plugin_records()
         .await
-        .unwrap_or_default()
+        .map_err(|_| SubscriptionLoadError)?
         .into_iter()
         .filter(|record| record.enabled && record.manifest.has_event(event))
         .collect();
     records.sort_by_key(|record| record.manifest.priority);
-    records
+    Ok(records)
+}
+
+async fn hook_subscribers(
+    store: &Store,
+    event: &'static str,
+) -> Result<Vec<PluginRecord>, HookError> {
+    subscribers(store, event)
+        .await
+        .map_err(|_| HookError::SubscriptionsUnavailable(event))
+}
+
+pub(crate) fn report_subscription_failure(event: &'static str, request_id: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static POLICY: AtomicU64 = AtomicU64::new(0);
+    static COMPLETION: AtomicU64 = AtomicU64::new(0);
+    let counter = if event == "relay.completed" {
+        &COMPLETION
+    } else {
+        &POLICY
+    };
+    // Keep a sustained database outage from flooding the log.
+    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        eprintln!(
+            "plugin subscriptions unavailable event={event} request={request_id} failures={count}"
+        );
+    }
 }
 
 /// Generic plugin hooks (relay rewrites, completion observation, migration,
@@ -2638,8 +2686,8 @@ pub async fn invoke_with_selection(
 pub async fn rewrite_request(
     state: &crate::server::AppState,
     request: &crate::protocol::ChatRequest,
-) -> Result<crate::protocol::ChatRequest, String> {
-    let records = subscribers(&state.store, "relay.request.before_route").await;
+) -> Result<crate::protocol::ChatRequest, HookError> {
+    let records = hook_subscribers(&state.store, "relay.request.before_route").await?;
     if records.is_empty() {
         return Ok(request.clone());
     }
@@ -2672,13 +2720,13 @@ pub async fn filter_candidates(
     state: &crate::server::AppState,
     model: &str,
     candidates: &[(i64, String)],
-) -> Result<Vec<(i64, String)>, String> {
+) -> Result<Vec<(i64, String)>, HookError> {
     let mut current = candidates.to_vec();
     // No subscribers ⇒ no plugin host HTTP is needed. Resolving the gateway
     // default pool here would advance its round-robin cursor on EVERY request
     // even when no plugin runs, starving the provider-bound rotation.
-    let filter_subs = subscribers(&state.store, "relay.route.filter").await;
-    let strategy_subs = subscribers(&state.store, "relay.strategy").await;
+    let filter_subs = hook_subscribers(&state.store, "relay.route.filter").await?;
+    let strategy_subs = hook_subscribers(&state.store, "relay.strategy").await?;
     if filter_subs.is_empty() && strategy_subs.is_empty() {
         return Ok(current);
     }
@@ -2737,8 +2785,8 @@ pub async fn rewrite_upstream(
     model: &str,
     body: &Value,
     headers: &[(String, String)],
-) -> Result<(Value, Vec<(String, String)>), String> {
-    let records = subscribers(&state.store, "relay.request.before_upstream").await;
+) -> Result<(Value, Vec<(String, String)>), HookError> {
+    let records = hook_subscribers(&state.store, "relay.request.before_upstream").await?;
     if records.is_empty() {
         return Ok((body.clone(), headers.to_vec()));
     }
@@ -2804,8 +2852,8 @@ pub async fn rewrite_response(
     state: &crate::server::AppState,
     model: &str,
     response: &Value,
-) -> Result<Value, String> {
-    let records = subscribers(&state.store, "relay.response.before_send").await;
+) -> Result<Value, HookError> {
+    let records = hook_subscribers(&state.store, "relay.response.before_send").await?;
     if records.is_empty() {
         return Ok(response.clone());
     }
@@ -2837,7 +2885,14 @@ pub fn observe_completion(state: &crate::server::AppState, payload: Value) {
     let activity = state.maintenance().track();
     tokio::spawn(async move {
         let _activity = activity;
-        let records = subscribers(&state.store, "relay.completed").await;
+        let Ok(records) = subscribers(&state.store, "relay.completed").await else {
+            let request_id = payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            report_subscription_failure("relay.completed", request_id);
+            return;
+        };
         if records.is_empty() {
             return;
         }
