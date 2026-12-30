@@ -8,7 +8,8 @@
 use crate::{
     ProviderProtocol, Store,
     server::{
-        AppState, ProtocolCredential, error, extract_credential, model_allowed, route_for_model,
+        AppState, ProtocolCredential, error, extract_credential, model_allowed, multipart_error,
+        route_for_model,
     },
 };
 use axum::{
@@ -466,19 +467,16 @@ async fn multipart_prepared(
     let mut parts = Vec::new();
     let mut model = None;
     let mut fields = Vec::new();
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return Err(Box::new(multipart_error(err))),
+        };
         let name = field.name().unwrap_or_default().to_string();
         let file_name = field.file_name().map(str::to_owned);
         let content_type = field.content_type().map(str::to_owned);
-        let bytes = match field.bytes().await {
-            Ok(bytes) => bytes.to_vec(),
-            Err(_) => {
-                return Err(Box::new(error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid multipart field",
-                )));
-            }
-        };
+        let bytes = field.bytes().await.map_err(multipart_error)?.to_vec();
         if name == "model" && file_name.is_none() {
             model = String::from_utf8(bytes.clone())
                 .ok()

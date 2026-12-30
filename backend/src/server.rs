@@ -269,6 +269,17 @@ pub fn app(state: AppState) -> Router {
 pub fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
 }
+
+pub(crate) fn multipart_error(err: axum::extract::multipart::MultipartError) -> Response {
+    let status = err.status();
+    let message = match status {
+        StatusCode::BAD_REQUEST => "invalid multipart form",
+        StatusCode::PAYLOAD_TOO_LARGE => "multipart payload too large",
+        _ => "failed to read multipart form",
+    };
+    error(status, message)
+}
+
 /// Adds the privacy warning header to a reply the policy only warned about.
 fn with_privacy_warning(mut response: Response, warning: Option<&str>) -> Response {
     if let Some(warning) = warning

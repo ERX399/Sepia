@@ -14,6 +14,9 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+#[path = "support/multipart.rs"]
+mod multipart;
+
 #[derive(Clone, Default)]
 struct Hits(Arc<Mutex<Vec<(String, String)>>>);
 
@@ -96,15 +99,23 @@ async fn upstream() -> (SocketAddr, Hits) {
                 )
                     .into_response();
             }
-            if path.ends_with("/audio/transcriptions") {
+            if path.ends_with("/audio/transcriptions")
+                || path.ends_with("/audio/translations")
+                || path.ends_with("/images/edits")
+            {
                 assert!(
                     content_type.starts_with("multipart/form-data"),
                     "multipart content type must be forwarded: {content_type}"
                 );
                 let text = String::from_utf8_lossy(&body);
                 assert!(text.contains("whisper-1"), "model field forwarded");
+                let data = if path.ends_with("/images/edits") {
+                    b"FAKEIMAGE"
+                } else {
+                    b"FAKEAUDIO"
+                };
                 assert!(
-                    body.windows(9).any(|w| w == b"FAKEAUDIO"),
+                    body.windows(data.len()).any(|w| w == data),
                     "file bytes forwarded"
                 );
                 return axum::Json(json!({"text":"hello"})).into_response();
@@ -753,12 +764,11 @@ async fn terminal_upstream_error_passes_through_verbatim() {
 }
 
 #[tokio::test]
-async fn multipart_transcription_forwards_model_and_file() {
-    let (upstream, _hits) = upstream().await;
+async fn multipart_uploads_only_forward_model_and_file_after_clean_eof() {
+    let (upstream, hits) = upstream().await;
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::connect(&directory.path().join("multipart.db"))
-        .await
-        .unwrap();
+    let path = directory.path().join("multipart.db");
+    let store = Store::connect(&path).await.unwrap();
     let keys = KeyStore::testing();
     let provider = store
         .create_provider(
@@ -779,28 +789,66 @@ async fn multipart_transcription_forwards_model_and_file() {
         .unwrap();
     default_route(&store, vec![(provider.id, "whisper-1".into())]).await;
     let plaintext = client_key(&store, vec!["*".into()]).await;
-    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
     let client = reqwest::Client::new();
 
-    let form = reqwest::multipart::Form::new()
-        .text("model", "aux-route")
-        .part(
-            "file",
-            reqwest::multipart::Part::bytes(b"FAKEAUDIO".to_vec())
-                .file_name("clip.wav")
-                .mime_str("audio/wav")
-                .unwrap(),
+    let audio = ("file", "clip.wav", "audio/wav", "FAKEAUDIO");
+    let image = ("image", "edit.png", "image/png", "FAKEIMAGE");
+    let routes = [
+        ("audio/transcriptions", audio),
+        ("audio/translations", audio),
+        ("images/edits", image),
+    ];
+    let post = |route: &str| {
+        client
+            .post(format!("http://{address}/v1/{route}"))
+            .bearer_auth(&plaintext)
+    };
+    let router = sepia_gateway::auxiliary::router().with_state(state);
+    for (route, (name, file, mime, data)) in routes {
+        let fields = format!(
+            "--upload\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\naux-route\
+             \r\n--upload\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file}\"\
+             \r\nContent-Type: {mime}\r\n\r\n{data}"
         );
-    let response = client
-        .post(format!("http://{address}/v1/audio/transcriptions"))
-        .bearer_auth(&plaintext)
-        .multipart(form)
-        .send()
+        multipart::assert_rejections(
+            router.clone(),
+            post(route),
+            fields.into_bytes(),
+            "model is required",
+        )
+        .await;
+    }
+    assert!(hits.0.lock().unwrap().is_empty());
+    assert!(store.requests().await.unwrap().is_empty());
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["text"], "hello");
+    let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+
+    for (index, (route, (name, file, mime, data))) in routes.into_iter().enumerate() {
+        let form = reqwest::multipart::Form::new()
+            .text("model", "aux-route")
+            .part(
+                name,
+                reqwest::multipart::Part::bytes(data.as_bytes())
+                    .file_name(file)
+                    .mime_str(mime)
+                    .unwrap(),
+            );
+        let response = post(route).multipart(form).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["text"], "hello");
+        let calls = hits.0.lock().unwrap();
+        assert_eq!(calls.len(), index + 1);
+        assert_eq!(calls[index].0, format!("/v1/{route}"));
+    }
 }
 
 #[tokio::test]

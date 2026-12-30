@@ -4164,11 +4164,16 @@ async fn install_plugin(
     mut multipart: axum::extract::Multipart,
 ) -> Response {
     let mut package: Option<Vec<u8>> = None;
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return crate::server::multipart_error(err),
+        };
         if field.name() == Some("package") {
             match field.bytes().await {
                 Ok(bytes) => package = Some(bytes.to_vec()),
-                Err(message) => return error(StatusCode::BAD_REQUEST, message.to_string()),
+                Err(err) => return crate::server::multipart_error(err),
             }
         }
     }
