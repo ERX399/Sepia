@@ -1608,11 +1608,20 @@ fn temporary_name(id: &str) -> String {
     format!(".{id}.sepia.{suffix}.tmp")
 }
 
+fn cleanup_unconfirmed(destination_id: &str, name: &str, code: RemoteFailureCode) {
+    #[cfg(test)]
+    temporary_tests::UNCONFIRMED.with(|count| count.set(count.get() + 1));
+    // Only the generated basename and destination id are safe to log.
+    eprintln!(
+        "backup temporary file cleanup unconfirmed: destination={destination_id:?} temporary={name:?} code={}",
+        code_name(code)
+    );
+}
+
 /// Owns just this attempt's temporary name. The cleanup task survives cancellation
 /// even if the caller is cancelled while waiting for explicit error cleanup.
 struct TempGuard {
     runtime: tokio::runtime::Handle,
-    armed: bool,
     cleanup: Option<futures_util::future::BoxFuture<'static, ()>>,
 }
 
@@ -1622,40 +1631,38 @@ impl TempGuard {
         name: &str,
         remove: impl Future<Output = Result<(), RemoteFailureCode>> + Send + 'static,
     ) -> Self {
-        // The generated basename includes the backup id and random suffix. Never
-        // log the full path, connection parameters, or a server error message.
-        let label = format!("destination={destination_id:?} temporary={name:?}");
+        let destination_id = destination_id.to_owned();
+        let name = name.to_owned();
         let cleanup = async move {
             let code = match timeout(CLEANUP_TIMEOUT, remove).await {
                 Ok(Ok(())) => return,
                 Ok(Err(code)) => code,
                 Err(_) => RemoteFailureCode::Timeout,
             };
-            eprintln!(
-                "backup temporary file cleanup unconfirmed: {label} code={}",
-                code_name(code)
-            );
+            cleanup_unconfirmed(&destination_id, &name, code);
         };
         Self {
             runtime: tokio::runtime::Handle::current(),
-            armed: true,
             cleanup: Some(Box::pin(cleanup)),
         }
     }
 
     fn start_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        if !self.armed {
-            return None;
-        }
         let task = self.cleanup.take()?;
         Some(self.runtime.spawn(task))
     }
 
+    async fn cleanup(mut self) {
+        if let Some(task) = self.start_cleanup() {
+            let _ = task.await;
+        }
+    }
+
     async fn complete(mut self, outcome: Result<(), RemoteFailure>) -> Result<(), RemoteFailure> {
         if outcome.is_ok() {
-            self.armed = false;
-        } else if let Some(task) = self.start_cleanup() {
-            let _ = task.await;
+            self.cleanup = None;
+        } else {
+            self.cleanup().await;
         }
         outcome
     }
@@ -2010,23 +2017,69 @@ impl SftpConnection {
         let temporary = connection.remote_path(&name);
         let original = connection.clone();
         let path = temporary.clone();
-        let mut guard = TempGuard::new(destination_id, &name, async move {
-            if matches!(
-                timeout(SFTP_GRACE, original.remove_temporary(&path)).await,
-                Ok(Ok(()))
-            ) {
-                return Ok(());
+        let source = source.to_owned();
+        let sent = sent.clone();
+        let destination_id = destination_id.to_owned();
+        // Dropping the caller stops copying but cannot retract a sent OPEN or
+        // CLOSE. Keep their original waiters and connection alive until settled.
+        let (caller, mut stopped) = tokio::sync::watch::channel(());
+        let mut cancel_copy = stopped.clone();
+        let preparing = tokio::spawn(async move {
+            let prepare = async {
+                let mut file = original
+                    .create(&path, &destination_id, &name, &mut cancel_copy)
+                    .await?;
+                // From exclusive OPEN through CLOSE this task owns the handle.
+                // Even a cancelled or failed write must take the same CLOSE path.
+                let written = tokio::select! {
+                    biased;
+                    _ = cancel_copy.changed() => Err(transfer_timeout()),
+                    result = Self::write(&mut file, &source, &sent) => result,
+                };
+                if let Err(error) = file.close().await {
+                    let failure = sftp_io_failure(error);
+                    cleanup_unconfirmed(&destination_id, &name, failure.code);
+                    return Err(failure);
+                }
+                // Only now can NotFound mean that the temporary is gone.
+                // A late result dropped by the caller still runs this guard.
+                let cleanup = original.clone();
+                let temporary = path.clone();
+                let guard = TempGuard::new(&destination_id, &name, async move {
+                    if matches!(
+                        timeout(SFTP_GRACE, cleanup.remove_temporary(&temporary)).await,
+                        Ok(Ok(()))
+                    ) {
+                        return Ok(());
+                    }
+                    let fresh = reconnect.await.map_err(|e| e.code)?;
+                    fresh.remove_temporary(&temporary).await
+                });
+                if let Err(failure) = written {
+                    guard.cleanup().await;
+                    return Err(failure);
+                }
+                Ok(guard)
+            };
+            tokio::pin!(prepare);
+            tokio::select! {
+                result = &mut prepare => result,
+                _ = stopped.changed() => {
+                    if timeout(CLEANUP_TIMEOUT, prepare).await.is_err() {
+                        cleanup_unconfirmed(&destination_id, &name, RemoteFailureCode::Timeout);
+                    }
+                    Err(transfer_timeout())
+                }
             }
-            // Reuse the saved host verification and authentication, within the
-            // same cleanup budget. A lost rename reply never warrants deleting the final name.
-            let fresh = reconnect.await.map_err(|e| e.code)?;
-            fresh.remove_temporary(&path).await
         });
-        let outcome = transfer_until(deadline, async {
-            let file = connection.create(&temporary, &mut guard).await?;
-            connection.store(id, &temporary, file, source, sent).await
-        })
-        .await;
+        let guard = timeout_at(deadline, preparing)
+            .await
+            .map_err(|_| transfer_timeout())?
+            .map_err(|_| {
+                RemoteFailure::new(RemoteFailureCode::RemoteError, "SFTP upload interrupted")
+            })??;
+        drop(caller);
+        let outcome = transfer_until(deadline, connection.publish(id, &temporary)).await;
         let outcome = guard.complete(outcome).await;
         let _ = timeout(SFTP_GRACE, connection.finish()).await;
         outcome
@@ -2035,7 +2088,9 @@ impl SftpConnection {
     async fn create(
         &self,
         path: &str,
-        guard: &mut TempGuard,
+        destination_id: &str,
+        name: &str,
+        cancelled: &mut tokio::sync::watch::Receiver<()>,
     ) -> Result<russh_sftp::client::fs::File, RemoteFailure> {
         use russh_sftp::{
             client::error::Error,
@@ -2044,41 +2099,36 @@ impl SftpConnection {
         let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
         let mut tried_mkdir = false;
         loop {
-            // A lost OPEN reply may mean the server created the file. A
-            // definite refusal (including a v3 collision) conveys no ownership.
-            guard.armed = true;
+            if cancelled.has_changed().is_err() {
+                return Err(transfer_timeout());
+            }
             match self.sftp.open_with_flags(path, flags).await {
                 Ok(file) => return Ok(file),
                 Err(Error::Status(status)) => {
-                    guard.armed = false;
                     if tried_mkdir || status.status_code != StatusCode::NoSuchFile {
                         return Err(sftp_failure(Error::Status(status)));
                     }
                     tried_mkdir = true;
-                    let _ = self.sftp.create_dir(&self.path).await;
+                    tokio::select! {
+                        _ = cancelled.changed() => return Err(transfer_timeout()),
+                        _ = self.sftp.create_dir(&self.path) => {}
+                    }
                 }
-                Err(error) => return Err(sftp_failure(error)),
+                Err(error) => {
+                    // No handle and no definite rejection. Never guess ownership.
+                    let failure = sftp_failure(error);
+                    cleanup_unconfirmed(destination_id, name, failure.code);
+                    return Err(failure);
+                }
             }
         }
     }
 
-    async fn store(
-        &self,
-        id: &str,
-        temporary: &str,
-        mut file: russh_sftp::client::fs::File,
+    async fn write(
+        file: &mut russh_sftp::client::fs::File,
         source: &Path,
-        sent: &Arc<AtomicU64>,
+        sent: &AtomicU64,
     ) -> Result<(), RemoteFailure> {
-        let final_path = self.remote_path(&format!("{id}.sepia"));
-        let io_failure = |error: io::Error| {
-            let code = if error.kind() == io::ErrorKind::TimedOut {
-                RemoteFailureCode::Timeout
-            } else {
-                RemoteFailureCode::RemoteError
-            };
-            RemoteFailure::new(code, format!("SFTP: {error}"))
-        };
         let mut input = tokio::fs::File::open(source)
             .await
             .map_err(|_| staging_failure("backup file unavailable"))?;
@@ -2092,10 +2142,15 @@ impl SftpConnection {
                 break;
             }
             sent.fetch_add(n as u64, Ordering::Relaxed);
-            file.write_all(&buffer[..n]).await.map_err(io_failure)?;
+            file.write_all(&buffer[..n])
+                .await
+                .map_err(sftp_io_failure)?;
         }
-        file.flush().await.map_err(io_failure)?;
-        file.close().await.map_err(io_failure)?;
+        file.flush().await.map_err(sftp_io_failure)
+    }
+
+    async fn publish(&self, id: &str, temporary: &str) -> Result<(), RemoteFailure> {
+        let final_path = self.remote_path(&format!("{id}.sepia"));
         let replaced = self
             .sftp
             .posix_rename(temporary, &final_path)
@@ -2142,6 +2197,15 @@ impl SftpConnection {
     }
 }
 
+fn sftp_io_failure(error: io::Error) -> RemoteFailure {
+    let code = if error.kind() == io::ErrorKind::TimedOut {
+        RemoteFailureCode::Timeout
+    } else {
+        RemoteFailureCode::RemoteError
+    };
+    RemoteFailure::new(code, format!("SFTP: {error}"))
+}
+
 fn ssh_failure(error: russh::Error) -> RemoteFailure {
     match error {
         russh::Error::UnknownKey => RemoteFailure::new(
@@ -2175,10 +2239,15 @@ mod sftp_fixture;
 #[cfg(test)]
 mod temporary_tests {
     use super::*;
-    use sftp_fixture::{MemorySftp, RenamePause, SftpStore};
+    use sftp_fixture::{MemorySftp, RequestPause, SftpStore};
     use std::future::pending;
 
     const WATCHDOG: Duration = Duration::from_secs(10);
+
+    // The protocol tests run on separate current-thread runtimes.
+    thread_local! {
+        pub(super) static UNCONFIRMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     #[tokio::test]
     async fn local_timeout_removes_only_owned_temp() {
@@ -2282,6 +2351,12 @@ mod temporary_tests {
     async fn connect_memory(store: Store) -> Result<SftpConnection, RemoteFailure> {
         let (client, server) = tokio::io::duplex(64 * 1024);
         russh_sftp::server::run(server, MemorySftp::new(store)).await;
+        memory_client(client).await
+    }
+
+    async fn memory_client(
+        client: tokio::io::DuplexStream,
+    ) -> Result<SftpConnection, RemoteFailure> {
         let sftp = russh_sftp::client::SftpSession::new(client)
             .await
             .map_err(sftp_failure)?;
@@ -2292,11 +2367,149 @@ mod temporary_tests {
         })
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum PendingReply {
+        Refused,
+        Open,
+        Close,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Interruption {
+        Cancel,
+        Deadline,
+        Disconnect,
+    }
+
+    async fn interrupt_sftp(reply: PendingReply, interruption: Interruption) {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("empty");
+        fs::write(&source, []).unwrap();
+        let gate = Arc::new(RequestPause::default());
+        let mut initial = SftpStore {
+            collide: reply == PendingReply::Refused,
+            ..Default::default()
+        };
+        match reply {
+            PendingReply::Refused | PendingReply::Open => initial.pause_open = Some(gate.clone()),
+            PendingReply::Close => initial.pause_close = Some(gate.clone()),
+        }
+        let final_path = "/copies/item.sepia";
+        initial
+            .files
+            .insert(final_path.into(), b"previous".to_vec());
+        let store: Store = Arc::new(initial.into());
+        let (client, mut upstream) = tokio::io::duplex(64 * 1024);
+        let (mut downstream, server) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(server, MemorySftp::new(store.clone())).await;
+        let bridge = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut upstream, &mut downstream).await;
+        });
+        let connection = memory_client(client)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.detail));
+        let reconnect = connect_memory(store.clone());
+        let upload = tokio::spawn(async move {
+            let limit = if interruption == Interruption::Deadline {
+                Duration::from_millis(350)
+            } else {
+                WATCHDOG
+            };
+            connection
+                .publish_until(
+                    "sftp",
+                    "item",
+                    &source,
+                    &Arc::new(AtomicU64::new(0)),
+                    Instant::now() + limit,
+                    reconnect,
+                )
+                .await
+        });
+        gate.entered.notified().await;
+        assert!(!upload.is_finished());
+        if interruption == Interruption::Deadline {
+            assert!(upload.await.unwrap().unwrap_err().code == RemoteFailureCode::Timeout);
+        } else {
+            upload.abort();
+            assert!(matches!(upload.await, Err(e) if e.is_cancelled()));
+        }
+        if interruption == Interruption::Disconnect {
+            bridge.abort();
+            let _ = bridge.await;
+        } else if interruption == Interruption::Deadline {
+            // Let the original fallback window elapse before OPEN/CLOSE takes
+            // effect. No fresh session can yet establish absence.
+            tokio::time::sleep(SFTP_GRACE + Duration::from_millis(50)).await;
+        }
+        assert!(store.lock().await.removes.is_empty());
+        gate.release.notify_one();
+        // Wait for both the server handler and any reconnect future to exit.
+        while Arc::strong_count(&store) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let state = store.lock().await;
+        assert_eq!(state.files[final_path], b"previous");
+        if reply == PendingReply::Refused {
+            assert!(state.removes.is_empty());
+            assert_eq!(state.files.len(), 2);
+            assert!(state.files.values().any(|bytes| bytes == b"other"));
+        } else if interruption == Interruption::Disconnect {
+            // The server processed CLOSE, but the reply can never arrive.
+            assert!(state.removes.is_empty());
+            assert_eq!(state.files.len(), 2);
+        } else {
+            assert_eq!(state.removes.len(), 1);
+            assert!(state.removes[0].starts_with("/copies/.item.sepia."));
+            assert_eq!(state.files.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_delayed_exclusive_refusal_never_removes_another_file() {
+        timeout(WATCHDOG, async {
+            tokio::join!(
+                interrupt_sftp(PendingReply::Refused, Interruption::Deadline),
+                interrupt_sftp(PendingReply::Refused, Interruption::Cancel),
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_late_open_and_close_settle_before_removal() {
+        timeout(WATCHDOG, async {
+            tokio::join!(
+                interrupt_sftp(PendingReply::Open, Interruption::Deadline),
+                interrupt_sftp(PendingReply::Open, Interruption::Cancel),
+                interrupt_sftp(PendingReply::Close, Interruption::Deadline),
+                interrupt_sftp(PendingReply::Close, Interruption::Cancel),
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_disconnected_open_and_close_report_unconfirmed_without_removing() {
+        let before = UNCONFIRMED.get();
+        timeout(WATCHDOG, async {
+            tokio::join!(
+                interrupt_sftp(PendingReply::Refused, Interruption::Disconnect),
+                interrupt_sftp(PendingReply::Close, Interruption::Disconnect),
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(UNCONFIRMED.get(), before + 2);
+    }
+
     async fn stalled_rename(plain_rename: bool, after_move: bool, cancel: bool) {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("archive");
         fs::write(&source, b"data").unwrap();
-        let gate = Arc::new(RenamePause {
+        let gate = Arc::new(RequestPause {
             after_move,
             ..Default::default()
         });
@@ -2413,6 +2626,12 @@ mod temporary_tests {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("missing");
         let store = Store::default();
+        let final_path = "/copies/item.sepia";
+        store
+            .lock()
+            .await
+            .files
+            .insert(final_path.into(), b"previous".to_vec());
         let sent = Arc::new(AtomicU64::new(0));
         for attempt in 0..4 {
             store.lock().await.collide = attempt == 3;
@@ -2441,8 +2660,9 @@ mod temporary_tests {
                 .len(),
             3
         );
-        assert_eq!(state.files.len(), 1);
-        assert_eq!(state.files.values().next().unwrap(), b"other");
+        assert_eq!(state.files.len(), 2);
+        assert_eq!(state.files[final_path], b"previous");
+        assert!(state.files.values().any(|bytes| bytes == b"other"));
     }
 }
 

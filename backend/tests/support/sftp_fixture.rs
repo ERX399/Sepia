@@ -16,18 +16,20 @@ pub struct SftpStore {
     pub removed: Arc<Notify>,
     pub plain_rename: bool,
     pub collide: bool,
-    pub pause: Option<Arc<RenamePause>>,
+    pub pause: Option<Arc<RequestPause>>,
+    pub pause_open: Option<Arc<RequestPause>>,
+    pub pause_close: Option<Arc<RequestPause>>,
 }
 
 #[derive(Default)]
-pub struct RenamePause {
+pub struct RequestPause {
     pub after_move: bool,
     pub entered: Notify,
     pub release: Notify,
     pub finished: Notify,
 }
 
-impl RenamePause {
+impl RequestPause {
     async fn wait(&self) {
         self.entered.notify_one();
         self.release.notified().await;
@@ -140,8 +142,23 @@ impl russh_sftp::server::Handler for MemorySftp {
             }
             if !pflags.contains(OpenFlags::CREATE | OpenFlags::EXCLUDE)
                 || pflags.contains(OpenFlags::TRUNCATE)
-                || store.files.contains_key(&path)
             {
+                return Err(SftpCode::Failure);
+            }
+            let refused = store.files.contains_key(&path);
+            if let Some(gate) = store.pause_open.take() {
+                // Fix the refusal before pausing, or delay creation itself.
+                drop(store);
+                gate.wait().await;
+                if !refused {
+                    self.store
+                        .lock()
+                        .await
+                        .files
+                        .insert(path.clone(), Vec::new());
+                }
+            }
+            if refused {
                 return Err(SftpCode::Failure);
             }
             OpenFile::Write {
@@ -165,6 +182,10 @@ impl russh_sftp::server::Handler for MemorySftp {
 
     async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
         if let Some(OpenFile::Write { path, data }) = self.handles.remove(handle.as_bytes()) {
+            let pause = self.store.lock().await.pause_close.take();
+            if let Some(gate) = pause {
+                gate.wait().await;
+            }
             self.store.lock().await.files.insert(path, data);
         }
         Ok(ok(id))
