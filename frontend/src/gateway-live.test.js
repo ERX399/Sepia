@@ -66,7 +66,7 @@ async function mount(t, initial = {}) {
     const exports = {}
     runInNewContext(code, {
       exports, require: id => dependencies[id.replace(/\.ts$/, '')],
-      window, document, EventSource, fetch, AbortController, DOMException, TypeError,
+      window, document, EventSource, fetch, AbortController, DOMException, Error, TypeError,
       Date: class extends Date { static now() { return now } },
       setTimeout(fn, ms) {
         const timer = { fn, due: now + ms }
@@ -211,5 +211,291 @@ test('workspace expiry aborts siblings immediately and the outer gateway check p
   assert.equal(g.current().session, null)
   assert.equal(g.clears(), 1)
   assert.equal(g.calls.find(c => c.part === 'requests').signal.aborted, true)
+  assert.equal(g.timers.size, 0)
+})
+
+const unavailable = () => Response.json({}, { status: 503 })
+
+for (const failed of ['providers', 'routes']) {
+  test(`a failed ${failed} read keeps the configuration pair, applies traffic and retries only the pair`, async t => {
+    const g = await mount(t)
+    const before = g.current()
+    const renamed = [{ id: 1, name: 'Beta', models: [] }]
+    const routes = [{ id: 2, candidates: [[1, 'a']] }]
+    g.replies.providers = renamed
+    g.replies.routes = routes
+    g.replies.analytics = { requests: 7, by_provider: [{ provider_id: 1, requests: 7 }] }
+    g.replies[failed] = unavailable
+    g.hint('analytics', 'providers')
+    await g.tick(400)
+    assert.equal(g.current().providersRevision, before.providersRevision)
+    assert.equal(g.current().routes, before.routes)
+    assert.equal(g.current().providers[0].name, 'Alpha')
+    assert.equal(g.current().providers[0].requests, '7')
+    g.replies.providers = renamed
+    g.replies.routes = routes
+    await g.tick(1400)
+    assert.equal(g.current().providersRevision, before.providersRevision + 1)
+    assert.equal(g.current().providers[0].requests, '7')
+    assert.equal(g.current().routes[0].candidates[0].provider, 'Beta')
+    g.hint('routes')
+    await g.tick(400)
+    assert.equal(g.current().providersRevision, before.providersRevision + 1)
+    assert.deepEqual(g.calls.map(c => c.part), ['providers', 'routes', 'analytics', 'providers', 'routes', 'routes'])
+  })
+}
+
+test('one write per caller, one read batch, and notifications only for interested waiters', async t => {
+  const g = await mount(t)
+  g.replies.analytics = unavailable
+  g.replies.settings = { workspace_name: 'Changed' }
+  let writes = 0
+  const value = {}
+  const operation = async () => { writes++; return value }
+  const results = Promise.all([
+    g.current().run(operation, ['settings']),
+    g.current().run(operation, ['analytics']),
+    g.current().run(operation, undefined),
+    g.current().run(operation, ['analytics'], () => false),
+  ])
+  await g.tick(400)
+  for (const result of await results) assert.equal(result, value)
+  assert.equal(writes, 4)
+  assert.equal(g.notifications.length, 2)
+  assert.equal(g.current().settings.workspace, 'Changed')
+  assert.equal(g.current().status, 'ready')
+  assert.equal(g.calls.filter(c => c.part === 'analytics').length, 1)
+  await g.tick(20000)
+  assert.equal(writes, 4)
+  assert.equal(g.notifications.length, 2)
+})
+
+test('only two automatic retries, reset by success, merged on visibility restoration', async t => {
+  const g = await mount(t)
+  g.replies.analytics = unavailable
+  g.hint('settings', 'analytics')
+  await g.tick(400)
+  await g.tick(1399)
+  assert.equal(g.calls.length, 2)
+  await g.tick(1)
+  assert.equal(g.calls.length, 3)
+  await g.tick(4399)
+  assert.equal(g.calls.length, 3)
+  await g.tick(1)
+  await g.tick(30000)
+  assert.deepEqual(g.calls.map(c => c.part), ['analytics', 'settings', 'analytics', 'analytics'])
+  assert.equal(g.timers.size, 0)
+  g.replies.analytics = { requests: 2 }
+  g.hint('analytics')
+  await g.tick(400)
+  g.replies.analytics = () => { throw new TypeError('network unavailable') }
+  g.hint('analytics')
+  await g.tick(400)
+  g.hide(true)
+  g.hint('settings')
+  await g.tick(10000)
+  assert.equal(g.calls.length, 6)
+  g.replies.analytics = { requests: 3 }
+  g.hide(false)
+  await g.tick(400)
+  assert.equal(g.calls.length, 8)
+  assert.equal(g.current().analytics.requests, 3)
+  assert.equal(g.timers.size, 0)
+})
+
+test('an external read that covers a scheduled retry removes the redundant wakeup', async t => {
+  const g = await mount(t)
+  g.replies.requests = unavailable
+  g.hint('requests')
+  await g.tick(400)
+  g.replies.requests = []
+  await React.act(async () => g.current().refresh(undefined, ['requests']))
+  await g.tick(3000)
+  assert.equal(g.calls.length, 2)
+})
+
+for (const failure of [{ settings: unavailable }, { version: {} }]) {
+  test(`no partial data or ready gate before a complete initial snapshot including ${Object.keys(failure)[0]}`, async t => {
+    const g = await mount(t, failure)
+    assert.equal(g.current().status, 'error')
+    assert.equal(g.current().providersRevision, 0)
+    assert.equal(g.current().providers.length, 0)
+    g.hint('requests')
+    await g.tick(400)
+    assert.equal(g.current().status, 'error')
+    assert.equal(g.timers.size, 0)
+    g.replies.settings = { workspace_name: 'Recovered' }
+    g.replies.version = { version: '2' }
+    await React.act(async () => g.current().refresh())
+    assert.equal(g.current().status, 'ready')
+    assert.equal(g.current().version, '2')
+    assert.equal(g.current().providersRevision, 1)
+  })
+}
+
+test('a failed first read after same-name re-entry cannot expose the old session', async t => {
+  const g = await mount(t)
+  await React.act(async () => g.current().logout())
+  g.replies.settings = unavailable
+  await React.act(async () => {
+    await assert.rejects(g.current().checkGateway(), { status: 503 })
+  })
+  assert.equal(g.current().status, 'error')
+  assert.equal(g.current().version, '')
+  assert.equal(g.current().providers.length, 0)
+  assert.notEqual(g.current().settings.workspace, 'Initial')
+})
+
+test('period changes skip stale traffic but preserve independent settings and current local preferences', async t => {
+  const g = await mount(t)
+  const old = Promise.withResolvers()
+  const fresh = Promise.withResolvers()
+  g.replies.analytics = () => old.promise
+  g.replies.settings = { workspace_name: 'Updated' }
+  g.hint('analytics', 'settings')
+  await g.tick(400)
+  const before = g.current()
+  await React.act(async () => before.setSettings(s => ({ ...s, chinaMode: !s.chinaMode })))
+  g.replies.analytics = () => fresh.promise
+  const next = g.current().refresh('7 days', ['analytics'])
+  old.resolve(Response.json({ requests: 99, by_provider: [{ provider_id: 1, requests: 99 }] }))
+  await g.tick(0)
+  assert.equal(g.current().analytics, before.analytics)
+  assert.equal(g.current().providers, before.providers)
+  assert.equal(g.current().settings.workspace, 'Updated')
+  assert.equal(g.current().settings.chinaMode, !before.settings.chinaMode)
+  fresh.resolve(Response.json({ requests: 7 }))
+  await React.act(async () => next)
+  assert.equal(g.current().analyticsPeriod, '7 days')
+  assert.equal(g.current().analytics.requests, 7)
+  assert.equal(g.current().providersRevision, before.providersRevision)
+})
+
+test('route reconciliation preserves the original 403 and only foreground errors close the ready gate', async t => {
+  const g = await mount(t)
+  const denied = new api.ApiError('denied', 403)
+  g.replies.routes = () => { throw denied }
+  const reload = background => g.current().refresh(undefined, ['routes'], { background })
+  await React.act(async () => assert.rejects(reload(true), e => e === denied))
+  assert.equal(g.current().status, 'ready')
+  g.hint('routes')
+  await g.tick(10000)
+  assert.equal(g.calls.length, 2)
+  assert.equal(g.current().status, 'ready')
+  await React.act(async () => assert.rejects(reload(false), e => e === denied))
+  assert.equal(g.current().status, 'error')
+  assert.equal(g.current().error, 'denied')
+})
+
+test('a slower direct read supersedes an older retry even if it outlasts the retry window', async t => {
+  const g = await mount(t)
+  g.replies.requests = unavailable
+  g.hint('requests')
+  await g.tick(400)
+  const slow = Promise.withResolvers()
+  g.replies.requests = () => slow.promise
+  const direct = g.current().refresh(undefined, ['requests'])
+  await g.tick(1500)
+  slow.resolve(Response.json([]))
+  await React.act(async () => direct)
+  await g.tick(0)
+  assert.equal(g.calls.length, 2)
+})
+
+test('a newer permanent failure cancels a pending transient retry', async t => {
+  const g = await mount(t)
+  g.replies.requests = unavailable
+  g.hint('requests')
+  await g.tick(400)
+  g.replies.requests = () => Response.json({}, { status: 403 })
+  await React.act(async () => {
+    await assert.rejects(g.current().refresh(undefined, ['requests'], { background: true }), { status: 403 })
+  })
+  await g.tick(2000)
+  assert.equal(g.calls.length, 2)
+})
+
+test('a same-session recheck cannot replenish an exhausted failure budget', async t => {
+  const g = await mount(t)
+  g.replies.analytics = unavailable
+  g.hint('analytics')
+  await g.tick(10000)
+  await React.act(async () => {
+    await assert.rejects(g.current().checkGateway(), { status: 503 })
+  })
+  g.hint('analytics')
+  await g.tick(10000)
+  assert.equal(g.calls.filter(call => call.part === 'analytics').length, 5)
+})
+
+test('a queued live batch uses the period at FIFO execution and never schedules an obsolete retry', async t => {
+  const g = await mount(t)
+  const first = Promise.withResolvers()
+  g.replies.settings = () => first.promise
+  const blocker = g.current().refresh(undefined, ['settings'])
+  g.hint('analytics')
+  await g.tick(400)
+  const old = Promise.withResolvers()
+  g.replies.analytics = () => old.promise
+  const next = g.current().refresh('7 days', ['analytics'])
+  first.resolve(Response.json({}))
+  await React.act(async () => blocker)
+  assert.equal(g.calls[1].url, '/api/v1/analytics?period=7%20days')
+  const latest = g.current().refresh('24 hours', ['analytics'])
+  g.replies.analytics = { requests: 24 }
+  old.resolve(unavailable())
+  await React.act(async () => { await Promise.all([next, latest]) })
+  await g.tick(10000)
+  assert.equal(g.calls.length, 4)
+  assert.equal(g.current().analyticsPeriod, '24 hours')
+  assert.equal(g.current().analytics.requests, 24)
+  assert.equal(g.timers.size, 0)
+})
+
+test('a timed-out live read retries once after recovery and ignores its own late answer', async t => {
+  const g = await mount(t)
+  const slow = Promise.withResolvers()
+  g.replies.settings = () => slow.promise
+  g.hint('settings')
+  await g.tick(15400)
+  g.replies.settings = { workspace_name: 'Recovered' }
+  await g.tick(1400)
+  assert.equal(g.calls.length, 2)
+  assert.equal(g.current().settings.workspace, 'Recovered')
+  slow.resolve(Response.json({ workspace_name: 'Old' }))
+  await g.tick(10000)
+  assert.equal(g.calls.length, 2)
+  assert.equal(g.current().settings.workspace, 'Recovered')
+})
+
+test('a direct read queued behind another domain also covers the automatic retry', async t => {
+  const g = await mount(t)
+  g.replies.requests = unavailable
+  g.hint('requests')
+  await g.tick(400)
+  const slow = Promise.withResolvers()
+  g.replies.settings = () => slow.promise
+  g.replies.requests = []
+  const reads = [g.current().refresh(undefined, ['settings']), g.current().refresh(undefined, ['requests'])]
+  await g.tick(2000)
+  slow.resolve(Response.json({}))
+  await React.act(async () => { await Promise.all(reads) })
+  await g.tick(0)
+  assert.deepEqual(g.calls.map(c => c.part), ['requests', 'settings', 'requests'])
+})
+
+test('visibility restoration merges an elapsed live window with an overdue retry', async t => {
+  const g = await mount(t)
+  g.replies.analytics = unavailable
+  g.hint('analytics')
+  await g.tick(400)
+  g.replies.analytics = { requests: 2 }
+  g.hint('settings')
+  g.hide(true)
+  await g.tick(2000)
+  assert.equal(g.calls.length, 1)
+  g.hide(false)
+  await g.tick(0)
+  assert.deepEqual(g.calls.map(c => c.part), ['analytics', 'analytics', 'settings'])
   assert.equal(g.timers.size, 0)
 })

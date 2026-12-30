@@ -152,3 +152,25 @@ test('cancel releases active and pending waiters and fences late handlers across
   await assert.rejects(d, /sync failure/)
   await assert.rejects(start(), /sync failure/)
 })
+
+test('each waiter receives only its original domains, with stable ordering and 403 priority', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { ApiError } = await import('./api.ts')
+  const denied = new ApiError('denied', 403)
+  const busy = new ApiError('busy', 503)
+  const offline = new TypeError('offline')
+  const failed = new Map([['analytics', busy], ['requests', offline], ['routes', denied]])
+  const live = new LiveRefreshCoalescer(async () => ({ failed, retry: [] }))
+  const mutable = ['settings']
+  const success = live.schedule(mutable)
+  mutable.push('analytics')
+  const results = Promise.all([
+    success,
+    assert.rejects(live.schedule(['analytics']), e => e === busy),
+    assert.rejects(live.schedule(['analytics', 'requests']), e => e === offline),
+    assert.rejects(live.schedule(['analytics', 'routes']), e => e === denied),
+    assert.rejects(live.schedule('all'), e => e === denied),
+  ])
+  t.mock.timers.tick(400)
+  await results
+})

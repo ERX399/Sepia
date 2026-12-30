@@ -15,7 +15,8 @@ import { RouteUpdateQueue } from './route-persist'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 import {
   emptyAnalytics,
-  loadWorkspaceSnapshot,
+  readWorkspaceBatch,
+  workspaceFailure,
   workspaceDomains,
   completeWorkspaceMutation,
   WorkspaceRefreshQueue,
@@ -37,6 +38,22 @@ export function readSettings(): Settings {
   }
 }
 
+function initialWorkspace(): WorkspaceData {
+  return {
+    providers: [],
+    routes: [],
+    requests: [],
+    analytics: emptyAnalytics,
+    analyticsPeriod: '',
+    clientKeys: [],
+    channelGroups: [],
+    modelGroups: [],
+    plugins: [],
+    version: '',
+    settings: readSettings(),
+  }
+}
+
 export function useGatewayWorkspace(): GatewayWorkspace {
   const { notify } = useWorkspaceToast()
   const [status, setStatus] = useState<ConnectionState>('loading')
@@ -49,9 +66,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const mounted = useRef(false)
   const activeRead = useRef<AbortController | null>(null)
   const liveRef = useRef<LiveRefreshCoalescer | null>(null)
-  const retireReads = useCallback((liveError?: unknown) => {
+  const retireReads = useCallback((options: { liveError?: unknown; recheck?: boolean } = {}) => {
     const current = ++sequence.current
-    liveRef.current?.cancel(liveError)
+    liveRef.current?.cancel(options.liveError, options.recheck)
     activeRead.current?.abort()
     activeRead.current = null
     return current
@@ -67,13 +84,6 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const [{ session, epoch: capturedEpoch }, setAuth] = useState<{ session: ConsoleSession | null; epoch: number }>({
     session: null, epoch: 0,
   })
-  const captureSession = useCallback((next: ConsoleSession | null, request = sequence.current) => {
-    if (request === sequence.current) {
-      if (!next || next.username !== authUsername.current) ++authEpoch.current
-      authUsername.current = next?.username
-    }
-    return { session: next, epoch: authEpoch.current }
-  }, [])
   const loginScope = useMemo(() => ({ active: false }), [capturedEpoch])
   useLayoutEffect(() => {
     loginScope.active = true
@@ -81,21 +91,12 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   }, [loginScope])
   const [keySession, setKeySession] = useState<KeyPanelData | null>(null)
   const [keyRestoreNotice, setKeyRestoreNotice] = useState<KeyRestoreNotice | null>(null)
-  const [data, setData] = useState<WorkspaceData>(() => ({
-    providers: [],
-    routes: [],
-    requests: [],
-    analytics: emptyAnalytics,
-    analyticsPeriod: '',
-    clientKeys: [],
-    channelGroups: [],
-    modelGroups: [],
-    plugins: [],
-    version: '',
-    settings: readSettings(),
-  }))
+  const [data, setData] = useState<WorkspaceData>(initialWorkspace)
   const dataRef = useRef(data)
-  dataRef.current = data
+  const publish = useCallback((next: WorkspaceData) => {
+    dataRef.current = next
+    setData(next)
+  }, [])
   const refreshQueue = useRef(new WorkspaceRefreshQueue())
   // Bumped only when a refresh touches the providers domain, so panels that
   // load their own provider-adjacent admin endpoints (e.g. proxy pools) reload
@@ -103,55 +104,94 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // would refetch them after every single inference request under load.
   const [providersRevision, setProvidersRevision] = useState(0)
   const periodRef = useRef('30 days')
-  const refreshInternal = useCallback(async (
-    period: string,
+  const periodRevision = useRef(0)
+  const hasSnapshot = useRef(false)
+  const captureSession = useCallback((next: ConsoleSession | null, request = sequence.current) => {
+    if (request === sequence.current) {
+      if (!next || next.username !== authUsername.current) {
+        ++authEpoch.current
+        liveRef.current?.cancel()
+        activeRead.current?.abort()
+        if (hasSnapshot.current) {
+          publish(initialWorkspace())
+          setStatus('loading')
+        }
+        hasSnapshot.current = false
+        periodRef.current = '30 days'
+      }
+      authUsername.current = next?.username
+    }
+    return { session: next, epoch: authEpoch.current }
+  }, [publish])
+
+  const refreshInternal = useCallback((
+    period: string | undefined,
     domains: readonly WorkspaceDomain[],
     background: boolean,
     fromLive: boolean,
   ) => {
     const current = sequence.current
     const epoch = authEpoch.current
+    const issuedPeriod = periodRevision.current
+    if (!fromLive) liveRef.current?.supersede(domains)
     const valid = () => mounted.current && current === sequence.current && epoch === authEpoch.current
     return refreshQueue.current.run(async () => {
       if (!valid() || authUsername.current === undefined) return
       const batch = new AbortController()
       activeRead.current = batch
-      const includeVersion = domains.length === workspaceDomains.length && !dataRef.current.version
+      const full = workspaceDomains.every(domain => domains.includes(domain))
+      const includeVersion = full && !dataRef.current.version
+      // Live reads can wait behind direct reads in the FIFO. Choose their period at execution.
+      const revision = fromLive ? periodRevision.current : issuedPeriod
       try {
-        await loadWorkspaceSnapshot(fetch, () => dataRef.current, domains, period, includeVersion, (next) => {
-          if (!valid()) return
-          dataRef.current = next
-          setData(next)
-          if (domains.includes('providers')) setProvidersRevision((value) => value + 1)
-          return next
-        }, batch)
+        const report = await readWorkspaceBatch(
+          fetch, () => dataRef.current, domains, period ?? periodRef.current, includeVersion,
+          batch, () => revision === periodRevision.current,
+        )
         if (!valid()) return
-        setStatus('ready')
-        setError('')
+        const failure = workspaceFailure(report.failed)
+        const complete = full && !failure && workspaceDomains.every(domain => report.applied.has(domain))
+        if (hasSnapshot.current || complete) {
+          hasSnapshot.current = true
+          if (report.applied.size) publish(report.next)
+          if (report.applied.has('providers')) setProvidersRevision(value => value + 1)
+          if (!fromLive) liveRef.current?.supersede(report.applied, true)
+          if (!failure) {
+            setStatus('ready')
+            setError('')
+          }
+        }
+        if (failure && !fromLive) throw failure.cause
+        return hasSnapshot.current ? report : { ...report, retry: [] }
       } catch (cause) {
         if (!valid()) return
         if (cause instanceof ApiError && cause.status === 401) {
-          retireReads(fromLive ? cause : undefined)
+          retireReads({ liveError: fromLive ? cause : undefined })
           setAuth(captureSession(null))
           setStatus('login')
           void readCache.clear()
           throw cause
         }
-        if (background) throw cause
-        setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
-        setStatus('error')
+        if (!background) {
+          setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
+          setStatus('error')
+        }
         throw cause
       } finally {
         if (activeRead.current === batch) activeRead.current = null
       }
     })
-  }, [captureSession, retireReads])
+  }, [captureSession, publish, retireReads])
   const refresh = useCallback(async (
     period = periodRef.current,
     domains: readonly WorkspaceDomain[] = workspaceDomains,
     options: { background?: boolean } = {},
   ) => {
-    periodRef.current = period
+    if (period !== periodRef.current) {
+      periodRef.current = period
+      ++periodRevision.current
+      liveRef.current?.supersede(['analytics'], true)
+    }
     await refreshInternal(period, domains, options.background === true, false)
   }, [refreshInternal])
   const providersRef = useRef(data.providers)
@@ -190,11 +230,11 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // single workspace read.
   const live = liveRef.current ?? (liveRef.current = new LiveRefreshCoalescer(
     (domains, background) => refreshInternal(
-      periodRef.current, domains === 'all' ? workspaceDomains : domains, background, true,
+      undefined, domains === 'all' ? workspaceDomains : domains, background, true,
     ),
   ))
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
-    const current = retireReads()
+    const current = retireReads({ recheck: true })
     setError('')
     setKeyRestoreNotice(null)
     try {
@@ -219,23 +259,19 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         // is. It carries the theme the gateway shares, which the sign-in page
         // shows; with none this browser shows its own theme.
         const theme = gatewayStatus.theme
-        setData((current) => {
-          const shared: SharedTheme | null = theme
-            ? {
-                skin: theme.skin,
-                mode: theme.mode,
-                accent: theme.accent,
-                logStyle: theme.log_style,
-                navLayout: theme.nav_layout,
-                sidebarWidth: theme.sidebar_width,
-              }
-            : null
-          const settings = showingSharedTheme(current.settings, shared)
-          if (settings === current.settings) return current
-          const next = { ...current, settings }
-          dataRef.current = next
-          return next
-        })
+        const currentSettings = dataRef.current.settings
+        const shared: SharedTheme | null = theme
+          ? {
+              skin: theme.skin,
+              mode: theme.mode,
+              accent: theme.accent,
+              logStyle: theme.log_style,
+              navLayout: theme.nav_layout,
+              sidebarWidth: theme.sidebar_width,
+            }
+          : null
+        const settings = showingSharedTheme(currentSettings, shared)
+        if (settings !== currentSettings) publish({ ...dataRef.current, settings })
         // A key this tab signed in with outlives a reload: its panel is what
         // the tab shows.
         const key = result.initialized ? readStoredKey() : ''
@@ -265,7 +301,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       }
       throw cause
     }
-  }, [captureSession, refresh, retireReads])
+  }, [captureSession, publish, refresh, retireReads])
   const run = useCallback(async <Value,>(
     operation: () => Promise<Value>,
     domains?: readonly WorkspaceDomain[],
@@ -283,6 +319,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     if (request !== sequence.current) return
     // Invalidate the previous login before waiting for the new session read.
     const epoch = ++authEpoch.current
+    authUsername.current = undefined
     void readCache.clear()
     const next = await api<ConsoleSession>('/api/v1/auth/session')
     if (request !== sequence.current || epoch !== authEpoch.current) return
@@ -364,6 +401,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const liveSession = session !== null && status !== 'login'
   useEffect(() => {
     if (!liveSession) return
+    live.setHidden(document.hidden)
     let closed = false
     const dirty = new Set<WorkspaceDomain>()
     let dirtyAll = false
@@ -384,12 +422,13 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       if (domains !== null) request(domains)
     }
     const onVisibility = () => {
-      if (document.hidden) return
-      if (!dirtyAll && dirty.size === 0) return
-      const domains: LiveRefreshDomains = dirtyAll ? 'all' : [...dirty]
-      dirty.clear()
-      dirtyAll = false
-      request(domains)
+      if (closed || capturedEpoch !== authEpoch.current) return
+      if (!document.hidden && (dirtyAll || dirty.size)) {
+        request(dirtyAll ? 'all' : [...dirty])
+        dirty.clear()
+        dirtyAll = false
+      }
+      live.setHidden(document.hidden)
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
@@ -400,24 +439,16 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   }, [capturedEpoch, live, liveSession])
 
   const setSettings = useCallback((update: React.SetStateAction<Settings>) => {
-    setData((current) => {
-      const settings = typeof update === 'function' ? update(current.settings) : update
-      if (settings === current.settings) return current
-      const next = { ...current, settings }
-      dataRef.current = next
-      return next
-    })
-  }, [])
+    const current = dataRef.current
+    const settings = typeof update === 'function' ? update(current.settings) : update
+    if (settings !== current.settings) publish({ ...current, settings })
+  }, [publish])
 
   const setChannelGroups = useCallback((update: React.SetStateAction<WorkspaceData['channelGroups']>) => {
-    setData((current) => {
-      const channelGroups = typeof update === 'function' ? update(current.channelGroups) : update
-      if (channelGroups === current.channelGroups) return current
-      const next = { ...current, channelGroups }
-      dataRef.current = next
-      return next
-    })
-  }, [])
+    const current = dataRef.current
+    const channelGroups = typeof update === 'function' ? update(current.channelGroups) : update
+    if (channelGroups !== current.channelGroups) publish({ ...current, channelGroups })
+  }, [publish])
 
   useEffect(() => {
     void checkGateway().catch(() => {})

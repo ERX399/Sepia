@@ -43,11 +43,12 @@ async function mount(t) {
     './display-format.ts': { syncDisplayPrefs() {} },
     './read-cache.ts': { readCache: { clear() {} } },
     './components/WorkspaceToast': { useWorkspaceToast: () => ({}) },
-    './live-refresh': { LiveRefreshCoalescer: class { cancel() {} } },
+    './live-refresh': { LiveRefreshCoalescer: class { cancel() {} supersede() {} } },
     './workspace-data': {
       WorkspaceRefreshQueue: class { run(task) { return task() } },
       workspaceDomains: [],
-      loadWorkspaceSnapshot: async () => {},
+      readWorkspaceBatch: async (_, current) => ({ next: current(), applied: new Set(), failed: new Map(), retry: [] }),
+      workspaceFailure: () => undefined,
     },
   }
   const exports = {}
