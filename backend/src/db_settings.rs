@@ -1409,9 +1409,24 @@ pub fn restore_config(directory: &Path, config: &DatabaseConfig) -> Result<(), S
     atomic_write(&config_path(directory), &bytes)
 }
 
+/// Create missing directories with owner-only access on Unix. Leave existing
+/// permissions unchanged for the private file checks.
+pub fn create_data_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(path)
+}
+
 /// Writes a private auxiliary file (e.g. the bootstrap-token handoff) with the
 /// same atomic replacement and restricted permissions as the database
-/// configuration. The parent directory must already exist.
+/// configuration, creating missing parent directories as needed.
 pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     atomic_write(path, bytes)
 }
@@ -1420,7 +1435,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| "database configuration path is invalid".to_string())?;
-    std::fs::create_dir_all(parent)
+    create_data_directory(parent)
         .map_err(|_| "database configuration directory is unavailable".to_string())?;
     let mut random = [0u8; 8];
     rand::rng().fill_bytes(&mut random);
@@ -1429,127 +1444,31 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "database".into());
     let temporary = parent.join(format!(".{file_name}.{}.tmp", hex::encode(random)));
-    let result = (|| -> Result<(), String> {
-        let mut file = create_private_file(&temporary)?;
-        {
-            use std::io::Write;
-            file.write_all(bytes)
-                .map_err(|_| "database configuration file could not be written".to_string())?;
-            file.sync_all()
-                .map_err(|_| "database configuration file could not be written".to_string())?;
-        }
-        drop(file);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))
-                .map_err(|_| "database configuration permissions could not be set".to_string())?;
-        }
-        replace_file(&temporary, path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|_| "database configuration permissions could not be set".to_string())?;
-        }
-        #[cfg(windows)]
-        restrict_windows_acl(path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
-}
-
-#[cfg(not(windows))]
-fn create_private_file(path: &Path) -> Result<std::fs::File, String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|_| "database configuration file could not be created".into())
-}
-
-#[cfg(windows)]
-fn create_private_file(path: &Path) -> Result<std::fs::File, String> {
-    use core::ffi::c_void;
-    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
-    #[repr(C)]
-    struct SecurityAttributes {
-        length: u32,
-        descriptor: *mut c_void,
-        inherit: i32,
-    }
-    #[link(name = "advapi32")]
-    unsafe extern "system" {
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text: *const u16,
-            revision: u32,
-            descriptor: *mut *mut c_void,
-            size: *mut u32,
-        ) -> i32;
-    }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateFileW(
-            name: *const u16,
-            access: u32,
-            share: u32,
-            attributes: *mut SecurityAttributes,
-            disposition: u32,
-            flags: u32,
-            template: *mut c_void,
-        ) -> *mut c_void;
-        fn LocalFree(memory: *mut c_void) -> *mut c_void;
-    }
-    let sddl: Vec<u16> = format!("D:P(A;;FA;;;{})", current_windows_sid()?)
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut descriptor = std::ptr::null_mut();
-    // SAFETY: both strings are NUL-terminated; Windows owns the descriptor
-    // until LocalFree below. The protected DACL grants only the current user.
-    if unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            sddl.as_ptr(),
-            1,
-            &mut descriptor,
-            std::ptr::null_mut(),
-        )
-    } == 0
+    // A collision never transfers ownership of the candidate to this writer.
+    let mut pending = crate::private_file::PrivateFile::create(&temporary)
+        .map_err(|_| "database configuration file could not be created".to_string())?;
     {
-        return Err("database configuration permissions could not be restricted".into());
+        use std::io::Write;
+        let file = pending.writer();
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "database configuration file could not be written".to_string())?;
     }
-    let mut attributes = SecurityAttributes {
-        length: std::mem::size_of::<SecurityAttributes>() as u32,
-        descriptor,
-        inherit: 0,
-    };
-    // CREATE_NEW, no sharing: permissions and exclusivity hold from creation,
-    // before the first secret byte is written, including in shared directories.
-    let handle = unsafe {
-        CreateFileW(
-            name.as_ptr(),
-            0x4000_0000,
-            0,
-            &mut attributes,
-            1,
-            0x80,
-            std::ptr::null_mut(),
-        )
-    };
-    unsafe {
-        LocalFree(descriptor);
+    pending.close();
+    pending
+        .verify()
+        .map_err(|_| "database configuration permissions could not be set".to_string())?;
+    replace_file(&temporary, path)?;
+    pending.release();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|_| "database configuration permissions could not be set".to_string())?;
     }
-    if handle as isize == -1 {
-        return Err("database configuration file could not be created".into());
-    }
-    // SAFETY: CreateFileW succeeded and transfers one owned file handle.
-    Ok(unsafe { std::fs::File::from_raw_handle(handle) })
+    #[cfg(windows)]
+    restrict_windows_acl(path)?;
+    Ok(())
 }
 
 /// Publish `source` at `destination`, replacing any existing file. Unix
@@ -1625,7 +1544,7 @@ fn restrict_windows_acl(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn current_windows_sid() -> Result<String, String> {
+pub(crate) fn current_windows_sid() -> Result<String, String> {
     static SID: LazyLock<Result<String, String>> = LazyLock::new(|| {
         let output = std::process::Command::new("whoami")
             .args(["/user", "/fo", "csv", "/nh"])

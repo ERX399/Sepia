@@ -5,7 +5,7 @@
 //! request while the console follows the job by its upload id.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -82,16 +82,6 @@ impl ImportJob {
     fn set_phase(&self, phase: &'static str) {
         self.progress.lock().unwrap().phase = phase;
     }
-
-    fn is_running(&self) -> bool {
-        self.progress.lock().unwrap().outcome.is_none()
-    }
-
-    fn end(&self, phase: &'static str, outcome: Result<(), String>) {
-        let mut progress = self.progress.lock().unwrap();
-        progress.phase = phase;
-        progress.outcome = Some(outcome);
-    }
 }
 
 /// The import job follows the validating decrypt's bytes; unlike a check it
@@ -106,22 +96,53 @@ impl DecryptWatch for ImportJob {
     }
 }
 
+#[derive(Default)]
+struct Registry {
+    jobs: HashMap<String, Arc<ImportJob>>,
+    /// Oldest completion first. Running jobs never take a history slot.
+    finished: VecDeque<String>,
+}
+
 /// The import jobs started in this process, by upload id. Progress lives
 /// here only — the registered backup (or the restore record) is the outcome.
 #[derive(Clone, Default)]
-pub struct BackupImportJobs(Arc<Mutex<HashMap<String, Arc<ImportJob>>>>);
+pub struct BackupImportJobs(Arc<Mutex<Registry>>);
 
 impl BackupImportJobs {
     /// The import of the upload, if this process started it.
     pub fn get(&self, import_id: &str) -> Option<Arc<ImportJob>> {
-        self.0.lock().unwrap().get(import_id).cloned()
+        self.0.lock().unwrap().jobs.get(import_id).cloned()
     }
 
     fn insert(&self, job: Arc<ImportJob>) {
-        let mut jobs = self.0.lock().unwrap();
-        jobs.insert(job.import_id.clone(), job.clone());
-        if jobs.len() > KEPT_FINISHED_IMPORTS {
-            jobs.retain(|_, job| job.is_running());
+        let mut registry = self.0.lock().unwrap();
+        if registry.jobs.contains_key(&job.import_id) {
+            registry.finished.retain(|id| id != &job.import_id);
+        }
+        registry.jobs.insert(job.import_id.clone(), job);
+    }
+
+    fn finish(&self, job: &Arc<ImportJob>, outcome: Result<(), String>) {
+        // Serialize completion and eviction under the registry lock. Always
+        // acquire it before the individual job lock, never across an await.
+        let mut registry = self.0.lock().unwrap();
+        if !registry
+            .jobs
+            .get(&job.import_id)
+            .is_some_and(|current| Arc::ptr_eq(current, job))
+        {
+            return;
+        }
+        let mut progress = job.progress.lock().unwrap();
+        if progress.outcome.is_some() {
+            return;
+        }
+        progress.phase = if outcome.is_ok() { "done" } else { "failed" };
+        progress.outcome = Some(outcome);
+        registry.finished.push_back(job.import_id.clone());
+        if registry.finished.len() > KEPT_FINISHED_IMPORTS {
+            let oldest = registry.finished.pop_front().unwrap();
+            registry.jobs.remove(&oldest);
         }
     }
 }
@@ -155,8 +176,7 @@ pub fn start_import(
     let phrase = recovery_password.to_string();
     tokio::spawn(async move {
         let outcome = run(&task_state, &task_job, &part, &phrase, restore).await;
-        let done = outcome.is_ok();
-        task_job.end(if done { "done" } else { "failed" }, outcome);
+        task_state.backup_import_jobs.finish(&task_job, outcome);
     });
     job
 }
@@ -192,5 +212,115 @@ async fn run(
             Ok(())
         }
         Err((_status, message)) => Err(message),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn register(jobs: &BackupImportJobs, n: usize) -> Arc<ImportJob> {
+        let job = Arc::new(ImportJob {
+            import_id: n.to_string(),
+            started_at: String::new(),
+            progress: Progress {
+                phase: "importing",
+                ..Default::default()
+            }
+            .into(),
+        });
+        jobs.insert(job.clone());
+        job
+    }
+
+    #[test]
+    fn insert_33_keeps_recent_completions() {
+        let jobs = BackupImportJobs::default();
+        for n in 1..=32 {
+            jobs.finish(&register(&jobs, n), Ok(()));
+        }
+        let next = register(&jobs, 33);
+        for n in 1..=33 {
+            assert!(jobs.get(&n.to_string()).is_some(), "missing {n} on insert");
+        }
+        jobs.finish(&next, Ok(()));
+        assert!(jobs.get("1").is_none());
+        for n in 2..=33 {
+            assert_eq!(jobs.get(&n.to_string()).unwrap().snapshot().phase, "done");
+        }
+    }
+
+    #[test]
+    fn finish_order_bounds_history_independent_of_running() {
+        for order in [
+            (0..40).rev().collect::<Vec<_>>(),
+            (0..40).map(|i| i * 13 % 40).collect(),
+        ] {
+            let jobs = BackupImportJobs::default();
+            let all: Vec<_> = (0..42).map(|n| register(&jobs, n)).collect();
+            all[41].set_phase("restoring");
+            for (index, &n) in order.iter().enumerate() {
+                let outcome = if index % 2 == 0 {
+                    Ok(())
+                } else {
+                    Err("failed".into())
+                };
+                jobs.finish(&all[n], outcome.clone());
+                jobs.finish(&all[n], Err("duplicate".into()));
+                let snapshot = all[n].snapshot();
+                assert_eq!(
+                    snapshot.phase,
+                    if outcome.is_ok() { "done" } else { "failed" }
+                );
+                assert_eq!(snapshot.error, outcome.err());
+                let evicted = (index + 1).saturating_sub(32);
+                for (number, job) in all.iter().enumerate() {
+                    let id = &job.import_id;
+                    let expired = order[..evicted].contains(&number);
+                    assert_eq!(jobs.get(id).is_some(), !expired, "step {index}, id {id}");
+                }
+            }
+            assert_eq!(jobs.get("40").unwrap().snapshot().phase, "importing");
+            assert_eq!(jobs.get("41").unwrap().snapshot().phase, "restoring");
+        }
+    }
+
+    #[test]
+    fn replacing_an_id_discards_its_old_queue_entry_and_ignores_late_callbacks() {
+        let jobs = BackupImportJobs::default();
+        let first = register(&jobs, 0);
+        jobs.finish(&first, Ok(()));
+        let stale = register(&jobs, 0);
+        let current = register(&jobs, 0);
+        jobs.finish(&stale, Err("late".into()));
+        for i in 1..=32 {
+            jobs.finish(&register(&jobs, i), Ok(()));
+        }
+        assert!(Arc::ptr_eq(&jobs.get("0").unwrap(), &current));
+        assert_eq!(current.snapshot().phase, "importing");
+        assert!(jobs.get("1").is_some());
+        jobs.finish(&current, Ok(()));
+        assert!(jobs.get("1").is_none());
+        assert_eq!(jobs.get("0").unwrap().snapshot().phase, "done");
+    }
+
+    #[test]
+    fn readers_observe_a_consistent_phase_and_outcome() {
+        let jobs = BackupImportJobs::default();
+        let job = register(&jobs, 1);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                let snapshot = jobs.get("1").unwrap().snapshot();
+                assert!(matches!(
+                    (snapshot.phase, snapshot.error.as_deref()),
+                    ("importing", None) | ("failed", Some("invalid"))
+                ));
+            });
+            barrier.wait();
+            jobs.finish(&job, Err("invalid".into()));
+        });
+        assert_eq!(jobs.get("1").unwrap().snapshot().phase, "failed");
     }
 }

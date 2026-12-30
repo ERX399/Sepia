@@ -1,3 +1,5 @@
+mod inbound;
+
 use sepia_gateway::{
     KeyStore,
     db_settings::{self, TransitionPhase},
@@ -24,7 +26,7 @@ async fn main() -> Result<(), String> {
     if !arguments.is_empty() {
         return migrate_database(&arguments).await;
     }
-    std::fs::create_dir_all(&directory).map_err(|_| "data directory is unavailable")?;
+    db_settings::create_data_directory(&directory).map_err(|_| "data directory is unavailable")?;
     await_handoff_parent();
     let mut transition = db_settings::read_transition(&directory)?;
     if transition
@@ -138,12 +140,8 @@ async fn main() -> Result<(), String> {
             .local_addr()
             .map_err(|_| "listen address unavailable")?
     );
-    axum::serve(
-        listener,
-        app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .map_err(|_| "gateway listener failed".into())
+    let snapshots = state.snapshots.clone();
+    inbound::serve(listener, app(state), snapshots).await
 }
 
 fn frontend_directory() -> Result<PathBuf, String> {
@@ -172,6 +170,10 @@ struct Startup {
     state: AppState,
     _database_guard: Option<db_settings::DatabaseLock>,
     _epoch_ticker: tokio::task::JoinHandle<()>,
+}
+
+fn secure_cookie_for(address: &str, non_loopback: bool, http_loopback_cookie: bool) -> bool {
+    non_loopback && !(address.starts_with("0.0.0.0:") && http_loopback_cookie)
 }
 
 async fn start_gateway(
@@ -267,9 +269,9 @@ async fn start_gateway(
     if non_loopback && !trusted_proxy {
         return Err("non-loopback listen requires SEPIA_TRUSTED_PROXY=true".into());
     }
-    let secure_cookie = non_loopback
-        && !(address == "0.0.0.0:5000"
-            && std::env::var("SEPIA_HTTP_LOOPBACK_COOKIE").ok().as_deref() == Some("true"));
+    let http_loopback_cookie =
+        std::env::var("SEPIA_HTTP_LOOPBACK_COOKIE").ok().as_deref() == Some("true");
+    let secure_cookie = secure_cookie_for(&address, non_loopback, http_loopback_cookie);
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|_| "gateway listen address unavailable")?;
@@ -640,4 +642,18 @@ async fn pool_entry_fingerprint(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::secure_cookie_for;
+
+    #[test]
+    fn http_loopback_cookie_opt_in_covers_any_all_interfaces_port() {
+        assert!(!secure_cookie_for("0.0.0.0:5000", true, true));
+        assert!(!secure_cookie_for("0.0.0.0:8899", true, true));
+        assert!(secure_cookie_for("0.0.0.0:8899", true, false));
+        assert!(secure_cookie_for("192.168.10.19:8899", true, true));
+        assert!(!secure_cookie_for("127.0.0.1:8899", false, false));
+    }
 }

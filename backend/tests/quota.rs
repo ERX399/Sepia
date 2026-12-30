@@ -1081,3 +1081,35 @@ async fn model_reassignment_checks_target_tpm_and_preserves_budget_on_denial() {
         .unwrap();
     assert_eq!(gateway.store.amount_used(key.id).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn storage_failure_during_quota_reservation_is_not_reported_as_quota_denial() {
+    let gateway = quota_gateway().await;
+    let key = gateway
+        .store
+        .create_client_key(quota_key("storage-failure"))
+        .await
+        .unwrap();
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        gateway._directory.path().join("http-quota.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE quota_usage")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", gateway.address))
+        .bearer_auth(&key.plaintext)
+        .json(&serde_json::json!({"model":"smart","messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(!body.contains("quota_usage"), "{body}");
+    assert!(gateway.hits.lock().unwrap().is_empty());
+}

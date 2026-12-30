@@ -17,6 +17,8 @@ pub mod deletion;
 pub mod discovery;
 pub mod events;
 pub mod fingerprint;
+#[cfg(test)]
+mod job_test;
 pub mod key_login;
 pub mod lifecycle;
 pub mod live;
@@ -32,6 +34,7 @@ pub mod plugin_install;
 mod plugin_session;
 pub mod policy;
 pub mod privacy;
+mod private_file;
 pub mod probe;
 pub mod protocol;
 pub mod provider_monitor;

@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio::time::{Duration, Instant};
 use wasmtime::{Caller, Engine, Extern, Linker, Module, Store as WasmStore, StoreLimits};
+
+mod http_headers;
 
 pub const HOST_API: u64 = 1;
 pub const MAX_PACKAGE_BYTES: usize = 20 * 1024 * 1024;
@@ -28,6 +32,36 @@ pub const DEFAULT_MEMORY_MIB: u64 = 16;
 pub const MAX_MEMORY_MIB: u64 = 64;
 pub const FUEL_PER_MS: u64 = 200_000;
 const EPOCH_TICK_MS: u64 = 10;
+const INVOCATION_TIMEOUT: &str = "plugin invocation timed out";
+
+#[derive(Clone, Copy)]
+struct InvocationDeadline(Instant);
+
+impl InvocationDeadline {
+    fn check(self) -> Result<(), &'static str> {
+        if Instant::now() >= self.0 {
+            return Err(INVOCATION_TIMEOUT);
+        }
+        Ok(())
+    }
+
+    fn epoch_ticks(self, now: Instant) -> u64 {
+        let remaining = self.0.saturating_duration_since(now);
+        // The first tick may arrive immediately, partway through an interval.
+        let tick = Duration::from_millis(EPOCH_TICK_MS);
+        remaining.as_nanos().div_ceil(tick.as_nanos()) as u64 + 1
+    }
+
+    async fn wait<T>(self, work: impl Future<Output = T>) -> Result<T, &'static str> {
+        self.check()?;
+        let result = tokio::time::timeout_at(self.0, work)
+            .await
+            .map_err(|_| INVOCATION_TIMEOUT)?;
+        // A ready future can win the poll even after its deadline.
+        self.check()?;
+        Ok(result)
+    }
+}
 
 pub const EVENTS: &[&str] = &[
     "relay.request.before_route",
@@ -112,6 +146,10 @@ fn default_ui_entry() -> String {
 
 impl Manifest {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_and_collect_origins().map(|_| ())
+    }
+
+    fn validate_and_collect_origins(&self) -> Result<Vec<String>, String> {
         if self.host_api != HOST_API {
             return Err(format!("unsupported host_api {}", self.host_api));
         }
@@ -133,11 +171,6 @@ impl Manifest {
         for permission in &self.permissions {
             if !PERMISSIONS.contains(&permission.as_str()) {
                 return Err(format!("unknown permission {permission}"));
-            }
-        }
-        for origin in &self.http_origins {
-            if url::Url::parse(origin).is_err() {
-                return Err(format!("invalid http_origin {origin}"));
             }
         }
         if self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS {
@@ -163,7 +196,29 @@ impl Manifest {
         {
             return Err("provider events require provider permission".into());
         }
-        Ok(())
+        self.http_origins
+            .iter()
+            .map(|value| declared_http_origin(value).map(|origin| origin.ascii_serialization()))
+            .collect()
+    }
+
+    fn allowed_http_url(&self, value: &str) -> Result<url::Url, String> {
+        let url = http_url(value)?;
+        let origin = url.origin();
+        // Stored manifests can predate canonicalization. Ignore invalid entries
+        // rather than turning a path-scoped declaration into a whole origin.
+        if self
+            .http_origins
+            .iter()
+            .any(|allowed| declared_http_origin(allowed).is_ok_and(|item| item == origin))
+        {
+            Ok(url)
+        } else {
+            Err(format!(
+                "origin {} not in http_origins",
+                origin.ascii_serialization()
+            ))
+        }
     }
     pub fn has_event(&self, event: &str) -> bool {
         self.events.iter().any(|item| item == event)
@@ -172,6 +227,35 @@ impl Manifest {
         self.permissions.iter().any(|item| item == permission)
     }
 }
+
+fn http_url(value: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(value).map_err(|_| "invalid http url")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("invalid http url".into());
+    }
+    Ok(url)
+}
+
+fn declared_http_origin(value: &str) -> Result<url::Origin, String> {
+    // Check the original spelling before URL parsing can collapse dot segments,
+    // backslashes or empty userinfo into an apparently bare origin.
+    let invalid = "invalid http_origin";
+    let (scheme, authority) = value.split_once("://").ok_or(invalid)?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https")
+        || authority.is_empty()
+        || authority.contains(['/', '\\', '@', '?', '#'])
+        || authority.ends_with(':')
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid.into());
+    }
+    Ok(http_url(value).map_err(|_| invalid)?.origin())
+}
+
 fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.len() < 2 || bytes.len() > 64 || !bytes[0].is_ascii_lowercase() {
@@ -251,8 +335,8 @@ pub fn parse_package(bytes: &[u8]) -> Result<Package, String> {
         }
         return Err(format!("unexpected package entry {name}"));
     }
-    let manifest = manifest.ok_or("manifest.json missing")?;
-    manifest.validate()?;
+    let mut manifest = manifest.ok_or("manifest.json missing")?;
+    manifest.http_origins = manifest.validate_and_collect_origins()?;
     let wasm = wasm.ok_or("plugin.wasm missing")?;
     if let Some(ui_manifest) = &manifest.ui
         && !ui.contains_key(&ui_manifest.entry)
@@ -1795,8 +1879,25 @@ fn rewrite_module_specifiers(
     (output, true)
 }
 
+// stderr may block indefinitely. Share one writer across runtimes, outside
+// Tokio's blocking pool. Each queued message is already bounded by MAX_IO_BYTES.
+static PLUGIN_LOGS: std::sync::LazyLock<mpsc::Sender<String>> = std::sync::LazyLock::new(|| {
+    use std::io::Write;
+    let (sender, mut receiver) = mpsc::channel::<String>(16);
+    // A failed spawn disconnects the queue and leaves plugins usable.
+    let _ = std::thread::Builder::new()
+        .name("plugin-logs".into())
+        .spawn(move || {
+            while let Some(line) = receiver.blocking_recv() {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+        });
+    sender
+});
+
 pub struct PluginRuntime {
     engine: Engine,
+    logs: mpsc::Sender<String>,
     modules: HashMap<String, Module>,
     pub(crate) sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
 }
@@ -1809,6 +1910,7 @@ impl PluginRuntime {
         let engine = Engine::new(&config).map_err(|e| e.to_string())?;
         Ok(Self {
             engine,
+            logs: PLUGIN_LOGS.clone(),
             modules: HashMap::new(),
             sessions: HashMap::new(),
         })
@@ -1946,11 +2048,12 @@ impl PluginRuntime {
         connect_fault: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         proxy_health: Option<std::sync::Arc<std::sync::Mutex<Vec<bool>>>>,
     ) -> Result<Value, String> {
+        let timeout_ms = record.manifest.timeout_ms;
+        let deadline = InvocationDeadline(Instant::now() + Duration::from_millis(timeout_ms));
         let manifest = record.manifest.clone();
         let config = record.config.clone();
         let plugin_id = record.id.clone();
         let entry = manifest.entry.clone();
-        let timeout_ms = manifest.timeout_ms;
         let memory_bytes = (manifest.memory_mib as usize) * 1024 * 1024;
         let input = json!({"event": event, "payload": payload, "config": config});
         let input_bytes = serde_json::to_vec(&input).map_err(|e| e.to_string())?;
@@ -1958,6 +2061,7 @@ impl PluginRuntime {
             return Err("plugin input exceeds 1 MiB".into());
         }
         let host = HostState {
+            deadline,
             session: self
                 .sessions
                 .get(&plugin_id)
@@ -1970,7 +2074,7 @@ impl PluginRuntime {
             plugin_id,
             manifest,
             input: input_bytes,
-            logs: Vec::new(),
+            logs: self.logs.clone(),
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             runtime: tokio::runtime::Handle::current(),
             admin,
@@ -1978,7 +2082,9 @@ impl PluginRuntime {
             proxy_health,
         };
         let engine = self.engine.clone();
-        let result = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        deadline.check()?;
+        let mut worker = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            deadline.check()?;
             let mut wasm_store = WasmStore::new(&engine, host);
             wasm_store.limiter(|state| &mut state.limits);
             let limits = wasmtime::StoreLimitsBuilder::new()
@@ -1991,15 +2097,17 @@ impl PluginRuntime {
             wasm_store
                 .set_fuel(timeout_ms * FUEL_PER_MS)
                 .map_err(|e| e.to_string())?;
-            wasm_store.set_epoch_deadline((timeout_ms / EPOCH_TICK_MS).max(1) + 1);
+            wasm_store.set_epoch_deadline(deadline.epoch_ticks(Instant::now()));
             wasm_store.epoch_deadline_trap();
             let mut linker: Linker<HostState> = Linker::new(&engine);
             linker
                 .func_wrap("env", "host_call", host_call)
                 .map_err(|e| e.to_string())?;
+            deadline.check()?;
             let instance = linker
                 .instantiate(&mut wasm_store, &module)
                 .map_err(|e| e.to_string())?;
+            deadline.check()?;
             let memory = instance
                 .get_export(&mut wasm_store, "memory")
                 .and_then(Extern::into_memory)
@@ -2010,6 +2118,7 @@ impl PluginRuntime {
             let grow = instance
                 .get_export(&mut wasm_store, "sepia_grow")
                 .and_then(Extern::into_func);
+            deadline.check()?;
             let input_ptr = write_input(&mut wasm_store, &memory, alloc.as_ref(), grow.as_ref())?;
             let handle = instance
                 .get_export(&mut wasm_store, &entry)
@@ -2019,9 +2128,11 @@ impl PluginRuntime {
                 .typed::<(i32, i32), i64>(&wasm_store)
                 .map_err(|e| format!("handle signature: {e}"))?;
             let input_len = wasm_store.data().input.len() as i32;
+            deadline.check()?;
             let packed = typed
                 .call(&mut wasm_store, (input_ptr, input_len))
                 .map_err(|e| format!("plugin trapped: {e}"))?;
+            deadline.check()?;
             let output_ptr = (packed >> 32) as usize;
             let output_len = (packed & 0xffff_ffff) as usize;
             if output_len > MAX_IO_BYTES {
@@ -2033,18 +2144,19 @@ impl PluginRuntime {
                 .ok_or("plugin output out of bounds")?;
             let value: Value =
                 serde_json::from_slice(slice).map_err(|e| format!("plugin output json: {e}"))?;
-            for line in &wasm_store.data().logs {
-                tracing_log(&wasm_store.data().plugin_id, line);
-            }
+            deadline.check()?;
             Ok(value)
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        Ok(result)
+        });
+        match deadline.wait(&mut worker).await {
+            Ok(joined) => joined.map_err(|e| e.to_string())?,
+            Err(timeout) => {
+                // Abort queued work. A running worker stops via the shared
+                // host deadline or Wasmtime's epoch interruption.
+                worker.abort();
+                Err(timeout.into())
+            }
+        }
     }
-}
-fn tracing_log(plugin_id: &str, line: &str) {
-    eprintln!("[plugin {plugin_id}] {line}");
 }
 fn write_input(
     wasm_store: &mut WasmStore<HostState>,
@@ -2089,6 +2201,7 @@ fn write_input(
 }
 
 struct HostState {
+    deadline: InvocationDeadline,
     session: Option<Arc<crate::plugin_session::Hub>>,
     session_write: bool,
     store: Store,
@@ -2097,7 +2210,7 @@ struct HostState {
     plugin_id: String,
     manifest: Manifest,
     input: Vec<u8>,
-    logs: Vec<String>,
+    logs: mpsc::Sender<String>,
     limits: StoreLimits,
     runtime: tokio::runtime::Handle,
     admin: Option<AdminContext>,
@@ -2172,14 +2285,16 @@ impl HostState {
     }
 }
 
-fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
+fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime::Result<i64> {
+    let deadline = caller.data().deadline;
+    deadline.check().map_err(wasmtime::Error::msg)?;
     let request = match HostState::read_guest_string(&mut caller, ptr, len) {
         Ok(text) => text,
-        Err(error) => return error_response(&mut caller, &error),
+        Err(error) => return Ok(error_response(&mut caller, &error)),
     };
     let request: Value = match serde_json::from_str(&request) {
         Ok(value) => value,
-        Err(error) => return error_response(&mut caller, &error.to_string()),
+        Err(error) => return Ok(error_response(&mut caller, &error.to_string())),
     };
     let capability = request
         .get("capability")
@@ -2195,43 +2310,57 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> i64 {
     let handle = state.runtime.clone();
     let connect_fault = state.connect_fault.clone();
     let proxy_health = state.proxy_health.clone();
-    let outcome = if capability.starts_with("session.") {
-        match &state.session {
-            Some(hub) => handle.block_on(hub.capability(
+    let session = state.session.clone();
+    let session_write = state.session_write;
+    let admin = state.admin.clone();
+    let logs = state.logs.clone();
+    let dispatch = async move {
+        if capability.starts_with("session.") {
+            let hub = session.ok_or("permission session not granted or plugin inactive")?;
+            hub.capability(
                 &store,
                 &keys,
                 &plugin_id,
                 capability,
                 payload,
-                state.session_write,
-            )),
-            None => Err("permission session not granted or plugin inactive".into()),
+                session_write,
+            )
+            .await
+        } else if capability == "admin.request" {
+            host_admin(admin, &manifest, payload).await
+        } else {
+            dispatch_capability(
+                &store,
+                &keys,
+                &http,
+                &plugin_id,
+                &manifest,
+                &logs,
+                capability,
+                payload,
+                connect_fault.as_deref(),
+                proxy_health.as_deref(),
+            )
+            .await
         }
-    } else if capability == "admin.request" {
-        let admin = state.admin.clone();
-        handle.block_on(host_admin(admin, &manifest, payload))
-    } else {
-        handle.block_on(dispatch_capability(
-            &store,
-            &keys,
-            &http,
-            &plugin_id,
-            &manifest,
-            capability,
-            payload,
-            connect_fault.as_deref(),
-            proxy_health.as_deref(),
-        ))
     };
+    // An expired budget traps the guest. Ordinary capability errors still
+    // travel through the ABI as a response the guest can handle.
+    let outcome = handle
+        .block_on(deadline.wait(dispatch))
+        .map_err(wasmtime::Error::msg)?;
     let response = match outcome {
         Ok(value) => json!({"ok": true, "result": value}),
         Err(error) => json!({"ok": false, "error": error}),
     };
     let bytes = serde_json::to_vec(&response).unwrap_or_default();
-    match HostState::write_guest_bytes(&mut caller, &bytes) {
+    deadline.check().map_err(wasmtime::Error::msg)?;
+    let packed = match HostState::write_guest_bytes(&mut caller, &bytes) {
         Ok(packed) => packed,
         Err(error) => error_response(&mut caller, &error),
-    }
+    };
+    deadline.check().map_err(wasmtime::Error::msg)?;
+    Ok(packed)
 }
 fn error_response(caller: &mut Caller<'_, HostState>, error: &str) -> i64 {
     let bytes = serde_json::to_vec(&json!({"ok": false, "error": error})).unwrap_or_default();
@@ -2248,6 +2377,7 @@ async fn dispatch_capability(
     http: &reqwest::Client,
     plugin_id: &str,
     manifest: &Manifest,
+    logs: &mpsc::Sender<String>,
     capability: &str,
     payload: Value,
     connect_fault: Option<&std::sync::atomic::AtomicBool>,
@@ -2314,8 +2444,12 @@ async fn dispatch_capability(
             Ok(json!({}))
         }
         "log.write" => {
-            let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
-            eprintln!("[plugin {plugin_id}] {message}");
+            // Best effort: drop new lines on saturation without waiting or
+            // allocating another copy of the guest message.
+            if let Ok(slot) = logs.try_reserve() {
+                let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
+                slot.send(format!("[plugin {plugin_id}] {message}"));
+            }
             Ok(json!({}))
         }
         "http.request" => host_http(http, manifest, payload, connect_fault, proxy_health).await,
@@ -2333,34 +2467,15 @@ async fn host_http(
         .get("url")
         .and_then(Value::as_str)
         .ok_or("http url required")?;
-    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
-    let origin = format!(
-        "{}://{}{}",
-        parsed.scheme(),
-        parsed.host_str().unwrap_or(""),
-        parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
-    );
-    if !manifest
-        .http_origins
-        .iter()
-        .any(|allowed| allowed.trim_end_matches('/') == origin)
-    {
-        return Err(format!("origin {origin} not in http_origins"));
-    }
+    let url = manifest.allowed_http_url(url)?;
     let method = payload
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or("GET")
         .to_uppercase();
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
-    let mut builder = http.request(method, url);
-    if let Some(headers) = payload.get("headers").and_then(Value::as_object) {
-        for (name, value) in headers {
-            if let Some(value) = value.as_str() {
-                builder = builder.header(name.as_str(), value);
-            }
-        }
-    }
+    let headers = http_headers::validated_http_headers(payload.get("headers"))?;
+    let mut builder = http.request(method, url).headers(headers);
     if let Some(body) = payload.get("body") {
         let text = match body {
             Value::String(text) => text.clone(),
@@ -2517,17 +2632,65 @@ pub fn shared(runtime: PluginRuntime) -> SharedRuntime {
     Arc::new(tokio::sync::RwLock::new(runtime))
 }
 
-/// Enabled plugin records subscribing to an event, ordered by priority.
-pub async fn subscribers(store: &Store, event: &str) -> Vec<PluginRecord> {
+#[derive(Debug, thiserror::Error)]
+#[error("plugin subscriptions unavailable")]
+pub struct SubscriptionLoadError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum HookError {
+    #[error("plugin subscriptions unavailable")]
+    SubscriptionsUnavailable(&'static str),
+    #[error("{0}")]
+    Execution(String),
+}
+
+impl From<String> for HookError {
+    fn from(message: String) -> Self {
+        Self::Execution(message)
+    }
+}
+
+/// A successful empty result is distinct from a failed query or malformed row.
+pub async fn subscribers(
+    store: &Store,
+    event: &str,
+) -> Result<Vec<PluginRecord>, SubscriptionLoadError> {
     let mut records: Vec<PluginRecord> = store
         .plugin_records()
         .await
-        .unwrap_or_default()
+        .map_err(|_| SubscriptionLoadError)?
         .into_iter()
         .filter(|record| record.enabled && record.manifest.has_event(event))
         .collect();
     records.sort_by_key(|record| record.manifest.priority);
-    records
+    Ok(records)
+}
+
+async fn hook_subscribers(
+    store: &Store,
+    event: &'static str,
+) -> Result<Vec<PluginRecord>, HookError> {
+    subscribers(store, event)
+        .await
+        .map_err(|_| HookError::SubscriptionsUnavailable(event))
+}
+
+pub(crate) fn report_subscription_failure(event: &'static str, request_id: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static POLICY: AtomicU64 = AtomicU64::new(0);
+    static COMPLETION: AtomicU64 = AtomicU64::new(0);
+    let counter = if event == "relay.completed" {
+        &COMPLETION
+    } else {
+        &POLICY
+    };
+    // Keep a sustained database outage from flooding the log.
+    let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if count.is_power_of_two() {
+        eprintln!(
+            "plugin subscriptions unavailable event={event} request={request_id} failures={count}"
+        );
+    }
 }
 
 /// Generic plugin hooks (relay rewrites, completion observation, migration,
@@ -2605,8 +2768,8 @@ pub async fn invoke_with_selection(
 pub async fn rewrite_request(
     state: &crate::server::AppState,
     request: &crate::protocol::ChatRequest,
-) -> Result<crate::protocol::ChatRequest, String> {
-    let records = subscribers(&state.store, "relay.request.before_route").await;
+) -> Result<crate::protocol::ChatRequest, HookError> {
+    let records = hook_subscribers(&state.store, "relay.request.before_route").await?;
     if records.is_empty() {
         return Ok(request.clone());
     }
@@ -2639,13 +2802,13 @@ pub async fn filter_candidates(
     state: &crate::server::AppState,
     model: &str,
     candidates: &[(i64, String)],
-) -> Result<Vec<(i64, String)>, String> {
+) -> Result<Vec<(i64, String)>, HookError> {
     let mut current = candidates.to_vec();
     // No subscribers ⇒ no plugin host HTTP is needed. Resolving the gateway
     // default pool here would advance its round-robin cursor on EVERY request
     // even when no plugin runs, starving the provider-bound rotation.
-    let filter_subs = subscribers(&state.store, "relay.route.filter").await;
-    let strategy_subs = subscribers(&state.store, "relay.strategy").await;
+    let filter_subs = hook_subscribers(&state.store, "relay.route.filter").await?;
+    let strategy_subs = hook_subscribers(&state.store, "relay.strategy").await?;
     if filter_subs.is_empty() && strategy_subs.is_empty() {
         return Ok(current);
     }
@@ -2704,8 +2867,8 @@ pub async fn rewrite_upstream(
     model: &str,
     body: &Value,
     headers: &[(String, String)],
-) -> Result<(Value, Vec<(String, String)>), String> {
-    let records = subscribers(&state.store, "relay.request.before_upstream").await;
+) -> Result<(Value, Vec<(String, String)>), HookError> {
+    let records = hook_subscribers(&state.store, "relay.request.before_upstream").await?;
     if records.is_empty() {
         return Ok((body.clone(), headers.to_vec()));
     }
@@ -2771,8 +2934,8 @@ pub async fn rewrite_response(
     state: &crate::server::AppState,
     model: &str,
     response: &Value,
-) -> Result<Value, String> {
-    let records = subscribers(&state.store, "relay.response.before_send").await;
+) -> Result<Value, HookError> {
+    let records = hook_subscribers(&state.store, "relay.response.before_send").await?;
     if records.is_empty() {
         return Ok(response.clone());
     }
@@ -2804,7 +2967,14 @@ pub fn observe_completion(state: &crate::server::AppState, payload: Value) {
     let activity = state.maintenance().track();
     tokio::spawn(async move {
         let _activity = activity;
-        let records = subscribers(&state.store, "relay.completed").await;
+        let Ok(records) = subscribers(&state.store, "relay.completed").await else {
+            let request_id = payload
+                .get("request_id")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            report_subscription_failure("relay.completed", request_id);
+            return;
+        };
         if records.is_empty() {
             return;
         }
@@ -3307,6 +3477,247 @@ fn protocol_label(protocol: crate::protocol::Protocol) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn single_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn host_deadline_releases_worker_and_does_not_reset_between_calls() {
+        single_worker().block_on(async {
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let handle = tokio::runtime::Handle::current();
+            let worker = tokio::task::spawn_blocking(move || {
+                let now = Instant::now();
+                let deadline = InvocationDeadline(now + Duration::from_millis(150));
+                assert_eq!(deadline.epoch_ticks(now + Duration::from_millis(125)), 4);
+                handle
+                    .block_on(deadline.wait(async {
+                        tokio::time::sleep_until(now + Duration::from_millis(75)).await;
+                    }))
+                    .unwrap();
+                let result = handle.block_on(deadline.wait(async {
+                    entered.send(()).unwrap();
+                    let _ = held.await;
+                }));
+                assert_eq!(result, Err(INVOCATION_TIMEOUT));
+                assert_eq!(
+                    handle.block_on(deadline.wait(async {
+                        panic!("dispatched after expiration");
+                    })),
+                    Err::<(), _>(INVOCATION_TIMEOUT)
+                );
+            });
+            tokio::time::timeout(Duration::from_secs(3), async {
+                started.await.unwrap();
+                let sentinel = tokio::task::spawn_blocking(|| ());
+                worker.await.unwrap();
+                assert!(release.is_closed(), "the host future was not dropped");
+                sentinel.await.unwrap();
+            })
+            .await
+            .unwrap();
+        });
+    }
+
+    // A guest that ignores the first result and tries the same capability
+    // again. A timeout must trap before the second dispatch.
+    fn calling_guest(runtime: &PluginRuntime, request: Value) -> Module {
+        use std::fmt::Write;
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let mut data = String::new();
+        for byte in &bytes {
+            write!(data, "\\{byte:02x}").unwrap();
+        }
+        let wasm = wat::parse_str(format!(
+            r#"(module
+            (import "env" "host_call" (func $call (param i32 i32) (result i64)))
+            (memory (export "memory") 1)
+            (data (i32.const 0) "{data}")
+            (func (export "handle") (param i32 i32) (result i64)
+                (drop (call $call (i32.const 0) (i32.const {len})))
+                (call $call (i32.const 0) (i32.const {len}))))"#,
+            len = bytes.len()
+        ))
+        .unwrap();
+        Module::new(&runtime.engine, wasm).unwrap()
+    }
+
+    #[test]
+    fn stalled_log_receiver_does_not_hold_the_only_worker() {
+        single_worker().block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::connect(&directory.path().join("logs.db"))
+                .await
+                .unwrap();
+            let mut runtime = PluginRuntime::new().unwrap();
+            let (sender, mut receiver) = mpsc::channel(1);
+            runtime.logs = sender;
+            let mut record = ui_record("index.html", &[]);
+            record.manifest.permissions = vec!["log".into()];
+            record.manifest.timeout_ms = 500;
+            // The guest calls twice. Leave the first message queued until a
+            // second blocking job has run on the same worker.
+            let guest = calling_guest(
+                &runtime,
+                json!({
+                    "capability": "log.write", "payload": {"message": "ready"}
+                }),
+            );
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let result = runtime
+                    .invoke_using_module(
+                        &store,
+                        &KeyStore::testing(),
+                        &reqwest::Client::new(),
+                        &record,
+                        guest,
+                        "http.rpc",
+                        Value::Null,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                result
+            })
+            .await;
+            let line = receiver.try_recv();
+            drop(receiver);
+            assert_eq!(result.unwrap().unwrap(), json!({"ok":true, "result":{}}));
+            assert_eq!(line.unwrap(), format!("[plugin {}] ready", record.id));
+        });
+    }
+
+    #[test]
+    fn expired_queue_and_stalled_host_transports_release_the_only_worker() {
+        use axum::{Router, body::Body, routing::any};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        single_worker().block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::connect(&directory.path().join("deadlines.db")).await.unwrap();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(AtomicUsize::new(0));
+            let count = requests.clone();
+            let router = Router::new().fallback(any(move |uri: axum::http::Uri| {
+                let count = count.clone();
+                async move {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    if uri.path() == "/headers" {
+                        std::future::pending::<()>().await;
+                    }
+                    let first = futures_util::stream::once(async { Ok::<_, std::io::Error>(vec![b'x']) });
+                    Body::from_stream(futures_util::StreamExt::chain(first, futures_util::stream::pending()))
+                }
+            }));
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let runtime = PluginRuntime::new().unwrap();
+            let mut record = ui_record("index.html", &[]);
+            record.manifest.permissions = vec!["http".into(), "admin".into()];
+            record.manifest.http_origins = vec![base.clone()];
+            record.manifest.timeout_ms = 300;
+            let keys = KeyStore::testing();
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let headers = calling_guest(&runtime, json!({
+                "capability":"http.request", "payload":{"url":format!("{base}/headers")}
+            }));
+            let body = calling_guest(&runtime, json!({
+                "capability":"http.request", "payload":{"url":format!("{base}/body")}
+            }));
+            let admin = calling_guest(&runtime, json!({
+                "capability":"admin.request", "payload":{"path":"/api/v1/version","method":"GET"}
+            }));
+            let health = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let invoke = |module| runtime.invoke_using_module(
+                &store, &keys, &http, &record, module, "http.rpc", Value::Null,
+                Some(AdminContext { base_url: base.clone(), cookie: String::new() }),
+                None, Some(health.clone()),
+            );
+            let (entered, started) = tokio::sync::oneshot::channel();
+            let (release, held) = tokio::sync::oneshot::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                let _ = held.blocking_recv();
+            });
+            started.await.unwrap();
+            let limit = Duration::from_secs(3);
+            let queued = tokio::time::timeout(limit, invoke(headers.clone())).await;
+            drop(release);
+            blocker.await.unwrap();
+            assert_eq!(queued.unwrap().unwrap_err(), INVOCATION_TIMEOUT);
+            tokio::time::timeout(limit, tokio::task::spawn_blocking(|| ())).await.unwrap().unwrap();
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+            for (i, module) in [headers, body, admin].into_iter().enumerate() {
+                let result = tokio::time::timeout(limit, invoke(module)).await.unwrap();
+                assert_eq!(result.unwrap_err(), INVOCATION_TIMEOUT);
+                tokio::time::timeout(limit, tokio::task::spawn_blocking(|| ())).await.unwrap().unwrap();
+                assert_eq!(requests.load(Ordering::SeqCst), i + 1);
+            }
+            // Only the ordinary HTTP response that reached headers counts.
+            assert_eq!(health.lock().unwrap().as_slice(), &[true]);
+            server.abort();
+        });
+    }
+
+    #[tokio::test]
+    async fn session_wait_uses_the_same_deadline_and_normal_errors_keep_the_abi() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("session.db"))
+            .await
+            .unwrap();
+        let mut runtime = PluginRuntime::new().unwrap();
+        let mut record = ui_record("index.html", &[]);
+        record.manifest.permissions = vec!["session".into(), "rpc:write".into()];
+        record.manifest.timeout_ms = 200;
+        runtime.sessions.insert(
+            record.id.clone(),
+            Arc::new(crate::plugin_session::Hub::new(record.sha256.clone())),
+        );
+        let http = reqwest::Client::new();
+        let keys = KeyStore::testing();
+        let invoke = |module| {
+            runtime.invoke_using_module(
+                &store,
+                &keys,
+                &http,
+                &record,
+                module,
+                "http.rpc",
+                Value::Null,
+                None,
+                None,
+                None,
+            )
+        };
+        let invalid = calling_guest(&runtime, json!({"capability":"unknown"}));
+        assert_eq!(invoke(invalid).await.unwrap()["ok"], false);
+        let list = calling_guest(&runtime, json!({"capability":"session.list"}));
+        assert_eq!(invoke(list).await.unwrap()["ok"], true);
+        let revoke = calling_guest(
+            &runtime,
+            json!({
+                "capability":"session.revoke", "payload":{"id":uuid::Uuid::new_v4().simple().to_string()}
+            }),
+        );
+        // Stall the session operation before it can access the database.
+        let pool = store.pool.raw();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), invoke(revoke)).await;
+        drop(held);
+        assert_eq!(result.unwrap().unwrap_err(), INVOCATION_TIMEOUT);
+    }
+
     #[test]
     fn manifest_validation_rejects_bad_ids_and_permissions() {
         let mut manifest = Manifest {
@@ -3334,6 +3745,73 @@ mod tests {
     #[test]
     fn package_requires_wasm_magic_and_manifest() {
         assert!(parse_package(b"not a zip").is_err());
+    }
+
+    #[test]
+    fn package_stores_canonical_http_origins_and_legacy_manifests_match() {
+        use std::io::Write;
+        let manifest: Manifest = serde_json::from_value(json!({
+            "id": "demo", "name": "Demo", "version": "1.0.0",
+            "http_origins": [
+                "HTTPS://Example.COM:443/", "http://[0:0:0:0:0:0:0:1]:80", "https://bücher.example:8443"
+            ]
+        })).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("manifest.json", options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.start_file("plugin.wasm", options).unwrap();
+        zip.write_all(b"\0asm").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let installed = parse_package(&bytes).unwrap().manifest;
+        assert_eq!(
+            installed.http_origins,
+            [
+                "https://example.com",
+                "http://[::1]",
+                "https://xn--bcher-kva.example:8443"
+            ]
+        );
+        for current in [manifest, installed] {
+            for request in [
+                "https://example.com/path?q=1",
+                "http://[::1]/",
+                "https://xn--bcher-kva.example:8443/api",
+            ] {
+                assert!(current.allowed_http_url(request).is_ok());
+            }
+            for request in [
+                "http://example.com",
+                "https://example.com:8443",
+                "https://other.example.com",
+                "https://bücher.example",
+            ] {
+                assert!(current.allowed_http_url(request).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_http_origins_cannot_grant_site_wide_access() {
+        for value in [
+            "ftp://example.com",
+            "https://example.com/sub",
+            "https://example.com/sub/..",
+            "https://example.com//",
+            "https://example.com?",
+            "https://example.com/#",
+            "https://@example.com",
+            "https://example.com\\",
+            "https:example.com",
+        ] {
+            let manifest: Manifest = serde_json::from_value(json!({
+                "id": "demo", "name": "Demo", "version": "1.0.0", "http_origins": [value]
+            }))
+            .unwrap();
+            assert_eq!(manifest.validate().unwrap_err(), "invalid http_origin");
+            assert!(manifest.allowed_http_url("https://example.com/").is_err());
+        }
     }
     #[test]
     fn package_reader_stops_at_the_first_excess_byte() {

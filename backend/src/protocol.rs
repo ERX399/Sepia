@@ -10,6 +10,13 @@ pub use model::*;
 pub(crate) use openai_responses::decode_persistent_response;
 
 #[derive(Default)]
+struct OpenAIState {
+    calls: std::collections::BTreeMap<usize, openai::StreamCall>,
+    retained_bytes: usize,
+    finished: bool,
+}
+
+#[derive(Default)]
 pub struct AnthropicState {
     indices: std::collections::HashMap<usize, Option<(String, String)>>,
     thinking: std::collections::HashMap<usize, (Value, String, String)>,
@@ -24,7 +31,7 @@ pub struct AnthropicState {
 pub struct ResponsesState {
     calls: std::collections::BTreeMap<usize, openai_responses::FunctionCallState>,
     next_call: usize,
-    text_delta_seen: std::collections::BTreeSet<usize>,
+    text: openai_responses::TextState,
     reasoning_seen: std::collections::BTreeSet<usize>,
     finished: bool,
 }
@@ -145,6 +152,7 @@ pub fn decode_sse(protocol: Protocol, input: &str) -> Result<Vec<StreamEvent>, S
 #[derive(Default)]
 pub struct SseDecoder {
     protocol: Protocol,
+    openai: OpenAIState,
     anthropic: AnthropicState,
     responses: ResponsesState,
     gemini_started: bool,
@@ -181,7 +189,7 @@ impl SseDecoder {
                 serde_json::from_str(&data).map_err(|_| "invalid upstream SSE JSON".to_string())?;
             let root = object(&value)?;
             output.extend(match self.protocol {
-                Protocol::OpenAI => openai::decode_sse(root)?,
+                Protocol::OpenAI => openai::decode_sse(root, &mut self.openai)?,
                 Protocol::Anthropic => anthropic::decode_sse(root, &mut self.anthropic)?,
                 Protocol::Gemini => gemini::decode_sse(
                     value,

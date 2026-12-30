@@ -276,3 +276,83 @@ fn accepts_tools_and_media_but_rejects_unsupported_multiplicity() {
     let empty = ChatResponse::default();
     assert_eq!(empty.text, "");
 }
+
+fn chat_delta(delta: Value) -> String {
+    let frame = json!({"choices":[{"delta":delta}]});
+    format!("data: {frame}\n\n")
+}
+
+#[test]
+fn chat_stream_content_parts_preserve_text_and_other_deltas() {
+    use sepia_gateway::protocol::SseDecoder;
+
+    let parts = json!([
+        {"type":"text","text":"中文"},
+        {"type":"input_text","text":" "},
+        {"type":"output_text","text":"尾🌙"}
+    ]);
+    let response = decode_response(
+        Protocol::OpenAI,
+        json!({"choices":[{"message":{"content":parts}}]}),
+    )
+    .unwrap();
+    let frames = [
+        chat_delta(json!({"content":"a"})),
+        chat_delta(json!({"content":parts,"reasoning_content":"r",
+            "tool_calls":[{"index":3,"id":"a","function":{"name":"f","arguments":"{}"}}]})),
+        chat_delta(json!({"content":[]})),
+        chat_delta(json!({"content":null})),
+        chat_delta(json!({"content":[{"type":"text","text":""}]})),
+        chat_delta(json!({})),
+        chat_delta(json!({"content":[{"type":"text","text":" \n"}]})),
+        chat_delta(json!({"content":"b"})),
+    ];
+    let mut decoder = SseDecoder::new(Protocol::OpenAI);
+    let events: Vec<_> = frames
+        .iter()
+        .flat_map(|frame| decoder.decode(frame).unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        decode_sse(Protocol::OpenAI, &frames.concat()).unwrap()
+    );
+    assert_eq!(response.text, "中文 尾🌙");
+    assert_eq!(
+        events,
+        [
+            StreamEvent::Delta("a".into()),
+            StreamEvent::Content(sepia_gateway::protocol::ContentBlock::OpenAIReasoning(
+                "r".into()
+            )),
+            StreamEvent::Delta(response.text),
+            StreamEvent::ToolCallStart {
+                index: 3,
+                id: "a".into(),
+                name: "f".into()
+            },
+            StreamEvent::ToolCallDelta {
+                index: 3,
+                arguments: "{}".into()
+            },
+            StreamEvent::Delta(" \n".into()),
+            StreamEvent::Delta("b".into()),
+        ]
+    );
+}
+
+#[test]
+fn chat_stream_content_parts_reject_invalid_shapes_before_emitting_text() {
+    for content in [
+        json!([{"type":"text","text":"ok"},{"type":"text"}]),
+        json!([{"type":"input_text","text":false}]),
+        json!([{"type":"image_url"}]),
+        json!([{"type":"reasoning","text":"hidden"}]),
+        json!([{"type":"future","text":"hidden"}]),
+        json!([{"text":"missing type"}]),
+        json!(["raw"]),
+        json!(5),
+        json!({}),
+    ] {
+        assert!(decode_sse(Protocol::OpenAI, &chat_delta(json!({"content":content}))).is_err());
+    }
+}

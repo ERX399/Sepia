@@ -79,11 +79,11 @@ test('an edited key round-trips to the same wire metadata', () => {
   assert.deepEqual(policyWire.excluded_providers, stored.excluded_providers)
 })
 
-test('one client-key save carries metadata, access policy and enabled state', () => {
+test('one client-key save carries metadata and policy, omitting unchanged enabled state on edit', () => {
   const draft = keyEditDraft(stored, ['smart-route'])
   const policy = parseKeyPolicy({ ...draft, customValue: 'management-test-key' })
   const wire = keyInput(policy, stored, providers)
-  assert.equal(wire.enabled, false)
+  assert.equal('enabled' in wire, false)
   assert.equal(wire.name, stored.name)
   assert.equal(wire.expires_at, stored.expires_at)
   assert.equal('secret' in wire, false)

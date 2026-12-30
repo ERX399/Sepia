@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { useWorkspace, useTranslation, type RequestRecord } from './workspace'
 import { api, mapRequest, providerInput, type ApiRequest } from './api'
+import { useProviderEditor } from './use-provider-editor'
 import { useLiveRead } from './use-live-read'
 import { isActiveStatus } from './status'
 import { ProviderDialog } from './components/Provider'
@@ -20,7 +21,7 @@ import { RankingView } from './views/RankingView'
 import { KeysView } from './views/KeysView'
 import { AuditView } from './views/AuditView'
 import { SystemView } from './views/SystemView'
-import SettingsView from './components/SettingsView'
+import SettingsView, { type ThemeSwitch } from './components/SettingsView'
 import { HelpDialog, WorkspaceDialog } from './components/ShellDialogs'
 import { RequestDetails } from './components/RequestDetails'
 
@@ -32,10 +33,21 @@ function App() {
 
   const [page, setPage] = useState<Page>(resolveHashPage)
   const [mobileNav, setMobileNav] = useState(false)
-  const [addProvider, setAddProvider] = useState(false)
+  const canEdit = Boolean(session?.can_edit)
+  const addProvider = useProviderEditor(canEdit, async ({ provider, keys }, isCurrent) => {
+    await run(() =>
+      api('/api/v1/providers', {
+        method: 'POST',
+        body: JSON.stringify(providerInput(provider, keys)),
+      }), ['providers'], isCurrent,
+    )
+    return t('providerConnected', { name: provider.name })
+  })
   const [searchOpen, setSearchOpen] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
+  const [themeSwitch, setThemeSwitch] = useState<ThemeSwitch>()
+  useLayoutEffect(() => setThemeSwitch(undefined), [session])
   const [selectedRequest, setSelectedRequest] = useState<RequestRecord | null>(null)
   const activeId = selectedRequest && isActiveStatus(selectedRequest.status) ? selectedRequest.id : null
   const latest = activeId ? requests.find((row) => row.id === activeId) : undefined
@@ -86,6 +98,7 @@ function App() {
       <main className="main-content">
         <Topbar
           page={page}
+          themeSwitchPending={!!themeSwitch}
           onOpenMobile={() => setMobileNav(true)}
           onOpenSearch={() => setSearchOpen(true)}
           onOpenWorkspace={() => setWorkspaceOpen(true)}
@@ -96,7 +109,7 @@ function App() {
             <OverviewView
               providers={providers}
               navigate={navigate}
-              onAdd={() => setAddProvider(true)}
+              onAdd={() => addProvider.open()}
               onNotify={notify}
             />
           )}
@@ -111,7 +124,7 @@ function App() {
           {page === 'Keys' && <KeysView />}
           {page === 'Audit' && <AuditView />}
           {page === 'System' && <SystemView />}
-          {page === 'Settings' && <SettingsView />}
+          {page === 'Settings' && <SettingsView themeSwitch={themeSwitch} setThemeSwitch={setThemeSwitch} />}
 
           <footer className="page-footer">
             <span>
@@ -124,18 +137,11 @@ function App() {
       </main>
 
       <ProviderDialog
-        open={Boolean(session?.can_edit) && addProvider}
-        onClose={() => setAddProvider(false)}
-        onSave={async (provider, keys) => {
-          await run(() =>
-            api('/api/v1/providers', {
-              method: 'POST',
-              body: JSON.stringify(providerInput(provider, keys)),
-            }), ['providers'],
-          )
-          setAddProvider(false)
-          notify(t('providerConnected', { name: provider.name }))
-        }}
+        key={addProvider.editor?.id}
+        open={canEdit && !!addProvider.editor}
+        saving={!!addProvider.editor?.saving}
+        onClose={addProvider.close}
+        onSave={addProvider.save}
       />
 
       <CommandPalette

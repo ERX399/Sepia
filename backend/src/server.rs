@@ -1,9 +1,10 @@
 use crate::{
     KeyStore, ProviderProtocol, Store,
+    plugin::HookError,
     protocol::{
         ChatResponse, Protocol, StreamEvent, decode_request, decode_response, thinking_level,
     },
-    relay::{json_response, stream_response},
+    relay::{ResponseUsage, StreamPreparationError, json_response, stream_response},
 };
 use axum::{
     Router,
@@ -269,8 +270,59 @@ pub fn app(state: AppState) -> Router {
 pub fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({"error":{"message":message.into()}}))).into_response()
 }
+fn subscriptions_unavailable(request_id: &str, event: &'static str) -> Response {
+    crate::plugin::report_subscription_failure(event, request_id);
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({"error": {
+            "code": "plugin_subscriptions_unavailable",
+            "message": "plugin subscriptions unavailable",
+        }})),
+    )
+        .into_response()
+}
+
+fn policy_error(request_id: &str, failure: HookError) -> Response {
+    match failure {
+        HookError::SubscriptionsUnavailable(event) => subscriptions_unavailable(request_id, event),
+        HookError::Execution(message) => error(StatusCode::BAD_GATEWAY, message),
+    }
+}
+
+// A local policy failure is terminal even when the upstream already replied.
+// Settle known usage without delivering the body or affecting node health.
+async fn fail_admitted_subscription(
+    guard: &crate::lifecycle::RequestGuard,
+    request_id: &str,
+    event: &'static str,
+    pricing: crate::quota::ModelPricing,
+    usage: Option<ResponseUsage>,
+) -> Response {
+    let (input, output, cost) = usage.map_or((0, 0, None), |usage| {
+        (
+            usage.input,
+            usage.output,
+            pricing.charge(usage.input, usage.output, usage.cached, usage.written),
+        )
+    });
+    if guard.complete("failed", input, output, cost).await.is_err() {
+        eprintln!("plugin subscription failure settlement failed request={request_id}");
+    }
+    subscriptions_unavailable(request_id, event)
+}
+
+pub(crate) fn multipart_error(err: axum::extract::multipart::MultipartError) -> Response {
+    let status = err.status();
+    let message = match status {
+        StatusCode::BAD_REQUEST => "invalid multipart form",
+        StatusCode::PAYLOAD_TOO_LARGE => "multipart payload too large",
+        _ => "failed to read multipart form",
+    };
+    error(status, message)
+}
+
 /// Adds the privacy warning header to a reply the policy only warned about.
-fn with_privacy_warning(mut response: Response, warning: Option<&str>) -> Response {
+pub(crate) fn with_privacy_warning(mut response: Response, warning: Option<&str>) -> Response {
     if let Some(warning) = warning
         && let Ok(value) = axum::http::HeaderValue::from_str(warning)
     {
@@ -741,9 +793,9 @@ pub async fn relay(
     }
     match crate::plugin::rewrite_request(&state, &request).await {
         Ok(rewritten) => request = rewritten,
-        Err(message) => {
+        Err(failure) => {
             guard.reject("failed").await;
-            return error(StatusCode::BAD_GATEWAY, message);
+            return policy_error(&request_id, failure);
         }
     }
     if !model_allowed(&client, &snapshot.routes, &request.model) {
@@ -833,9 +885,9 @@ pub async fn relay(
     let candidates =
         match crate::plugin::filter_candidates(&state, &request.model, &route.candidates).await {
             Ok(candidates) => candidates,
-            Err(message) => {
+            Err(failure) => {
                 guard.reject("failed").await;
-                return error(StatusCode::BAD_GATEWAY, message);
+                return policy_error(&request_id, failure);
             }
         };
     let candidates: Vec<_> = candidates
@@ -896,7 +948,7 @@ pub async fn relay(
         )
         .await
     {
-        if message.contains("quota") || message.contains("pricing") {
+        if crate::quota::is_quota_denial(&message) {
             guard.reject("quota_denied").await;
             return error(StatusCode::TOO_MANY_REQUESTS, message);
         }
@@ -906,6 +958,8 @@ pub async fn relay(
     guard.observe_completion(state.clone(), request.model.clone(), request.stream);
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
+    let mut conversion: Option<&'static str> = None;
+    let mut other_local_failure = false;
     let mut quota_error = None;
     // Some(remaining) only when the attempt-budget check itself stopped the
     // walk: attempts_used/max_attempts explain why those candidates were never
@@ -932,12 +986,14 @@ pub async fn relay(
                 .iter()
                 .find(|provider| provider.id == *provider_id)
             else {
+                other_local_failure = true;
                 continue;
             };
             if persistent.is_some()
                 && (provider.protocol != ProviderProtocol::OpenAIResponsesOnly
                     || provider.plugin_id.is_some())
             {
+                other_local_failure = true;
                 continue;
             }
             if !state
@@ -946,6 +1002,7 @@ pub async fn relay(
                 .await
                 .unwrap_or(false)
             {
+                other_local_failure = true;
                 continue;
             }
             // Unified-channel providers fail over across their addresses; a
@@ -1010,6 +1067,7 @@ pub async fn relay(
                             {
                                 Ok(Some(key)) => key,
                                 Ok(None) => {
+                                    other_local_failure = true;
                                     // A leg with no eligible key (scope miss,
                                     // disabled, cooling) used to be skipped
                                     // without a trace, so the console showed a
@@ -1037,6 +1095,7 @@ pub async fn relay(
                                     continue 'legs;
                                 }
                                 Err(_) => {
+                                    other_local_failure = true;
                                     if last_leg {
                                         continue 'addresses;
                                     }
@@ -1052,7 +1111,7 @@ pub async fn relay(
                         {
                             Ok(pricing) => pricing,
                             Err(message) => {
-                                if message.contains("quota") || message.contains("pricing") {
+                                if crate::quota::is_quota_denial(&message) {
                                     quota_error = Some(message);
                                     continue 'candidates;
                                 }
@@ -1100,9 +1159,33 @@ pub async fn relay(
                                 encode_model,
                             )
                         };
+                        // Session providers forward the encoded body directly. Other
+                        // plugins receive only the shared text and parameter projection.
+                        let projects_request = match &provider.plugin_id {
+                            Some(id) if encoded.is_ok() => {
+                                !state.plugins.read().await.sessions.contains_key(id)
+                            }
+                            _ => false,
+                        };
+                        let encoded = encoded.and_then(|body| {
+                            if projects_request
+                                && rewritten_request.needs_native_plugin_body(*protocol)
+                            {
+                                Err("unsupported plugin request projection".into())
+                            } else {
+                                Ok(body)
+                            }
+                        });
                         let mut encoded_body = match encoded {
                             Ok(body) => body,
                             Err(message) => {
+                                if let Some(reason) =
+                                    crate::protocol::client_conversion_reason(&message)
+                                {
+                                    conversion.get_or_insert(reason);
+                                } else {
+                                    other_local_failure = true;
+                                }
                                 // Local encoding does not spend an upstream attempt.
                                 // A different protocol can still carry this request.
                                 record_attempt(
@@ -1140,7 +1223,18 @@ pub async fn relay(
                         .await
                         {
                             Ok(value) => value,
-                            Err(message) => {
+                            Err(HookError::SubscriptionsUnavailable(event)) => {
+                                return fail_admitted_subscription(
+                                    &guard,
+                                    &request_id,
+                                    event,
+                                    pricing,
+                                    None,
+                                )
+                                .await;
+                            }
+                            Err(HookError::Execution(message)) => {
+                                other_local_failure = true;
                                 record_attempt(
                                     &state,
                                     crate::observability::NewAttempt {
@@ -1459,12 +1553,28 @@ pub async fn relay(
                                     snapshot.retry_empty_stream && *protocol != Protocol::Gemini,
                                 )
                                 .await
+                                .map_err(StreamPreparationError::Other)
                             }
                             .await;
                             let feed = match feed {
                                 Ok(feed) => feed,
-                                Err(message) => {
-                                    retryable_failure = true;
+                                Err(StreamPreparationError::SubscriptionsUnavailable(
+                                    event,
+                                    usage,
+                                )) => {
+                                    return fail_admitted_subscription(
+                                        &guard,
+                                        &request_id,
+                                        event,
+                                        pricing,
+                                        usage,
+                                    )
+                                    .await;
+                                }
+                                Err(StreamPreparationError::Other(message)) => {
+                                    let retry =
+                                        crate::relay::retryable_decode_error(*protocol, &message);
+                                    retryable_failure |= retry;
                                     state.routing_stats.record(
                                         route.id,
                                         provider.id,
@@ -1479,7 +1589,7 @@ pub async fn relay(
                                             provider_id: Some(provider.id),
                                             provider_key_id: Some(key_id),
                                             model,
-                                            status: "retry",
+                                            status: if retry { "retry" } else { "failed" },
                                             error: Some(&format!("{message} ({endpoint})")),
                                             input_tokens: 0,
                                             output_tokens: 0,
@@ -1620,7 +1730,22 @@ pub async fn relay(
                         let value =
                             match crate::plugin::rewrite_response(&state, model, &value).await {
                                 Ok(value) => value,
-                                Err(message) => {
+                                Err(HookError::SubscriptionsUnavailable(event)) => {
+                                    let decoded = if persistent.is_some() {
+                                        crate::protocol::decode_persistent_response(value)
+                                    } else {
+                                        decode_response(*protocol, value)
+                                    };
+                                    return fail_admitted_subscription(
+                                        &guard,
+                                        &request_id,
+                                        event,
+                                        pricing,
+                                        decoded.ok().map(ResponseUsage::from),
+                                    )
+                                    .await;
+                                }
+                                Err(HookError::Execution(message)) => {
                                     state.routing_stats.record(
                                         route.id,
                                         provider.id,
@@ -1640,7 +1765,9 @@ pub async fn relay(
                         let mut decoded: ChatResponse = match decoded {
                             Ok(response) => response,
                             Err(message) => {
-                                retryable_failure = true;
+                                let retry =
+                                    crate::relay::retryable_decode_error(*protocol, &message);
+                                retryable_failure |= retry;
                                 state.routing_stats.record(
                                     route.id,
                                     provider.id,
@@ -1655,7 +1782,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
-                                        status: "retry",
+                                        status: if retry { "retry" } else { "failed" },
                                         error: Some(&format!(
                                             "invalid upstream response ({endpoint}): {message}"
                                         )),
@@ -1926,6 +2053,19 @@ pub async fn relay(
         .await;
         let _ = guard.complete("failed", 0, 0, None).await;
         return error(StatusCode::SERVICE_UNAVAILABLE, message);
+    }
+    if attempts_used == 0
+        && !other_local_failure
+        && let Some(reason) = conversion
+    {
+        // Quota has already been reserved. Settle it before reporting a client error.
+        if guard.complete("invalid", 0, 0, None).await.is_err() {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request settlement unavailable",
+            );
+        }
+        return error(StatusCode::BAD_REQUEST, reason);
     }
     let _ = guard.complete("failed", 0, 0, None).await;
     // Every candidate that could produce an attempt did so and failed; the

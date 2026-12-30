@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react'
 import {
   Bot,
   Check,
@@ -24,7 +24,7 @@ import { downloadFile, useLocale, useWorkspace, useTranslation, type Settings } 
 import { api } from '../api'
 import { gatewayPreviewUrl, gatewayUrl } from '../gateway'
 import { isSiteLocalSetting } from '../site'
-import { changedServerSettings, mergeSettingsDraft, parseKeyLoginMaxFailed, parseProviderMonitorStatusCodes, serverSettingKeys, sharedThemeSettingKeys, siteLocalServerSettingKeys, withBrowserTheme } from '../settings'
+import { changedServerSettings, interfacePreferenceKeys, parseKeyLoginMaxFailed, parseProviderMonitorStatusCodes, serverSettingKeys, sharedThemeSettingKeys, siteLocalServerSettingKeys } from '../settings'
 import { formatRequestDateTime } from '../analytics'
 import { formatVersion } from '../self-update'
 import { DialogActions, Field, InfoTip, Modal, Toggle, SectionHeading } from '../components/UI'
@@ -170,7 +170,129 @@ type RequestClearJob = {
   error: string | null
 }
 
-export default function SettingsView() {
+type Patch = Partial<Settings>
+
+// The shell remains mounted if the user leaves Settings during the readback.
+export type ThemeSwitch = {
+  phase: 'saving' | 'unconfirmed'
+  theme: Pick<Settings, 'sharedThemeEnabled'> & Partial<Pick<Settings, (typeof sharedThemeSettingKeys)[number]>>
+}
+
+type DraftState = {
+  sent: Patch | null
+  edits: Patch
+  shared: boolean
+  pendingShared?: boolean
+  awaitingRead: readonly (keyof Settings)[]
+}
+type DraftAction =
+  | { type: 'edit'; patch: Patch; settings: Settings }
+  | { type: 'sync'; settings: Settings; locked: readonly (keyof Settings)[]; unconfirmed: boolean }
+  | { type: 'ack'; confirmed: boolean }
+  | { type: 'begin' | 'reject' | 'discard' }
+
+const themeKeys: readonly (keyof Settings)[] = sharedThemeSettingKeys
+const patchKeys = (patch: Patch) => Object.keys(patch) as (keyof Settings)[]
+const equalValue = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right)
+
+function draftReducer(state: DraftState, action: DraftAction): DraftState {
+  switch (action.type) {
+    case 'begin': {
+      // While a read is outstanding, a local-only save cannot confirm server edits.
+      const sent = { ...state.edits }
+      const edits: Patch = {}
+      for (const key of state.awaitingRead) {
+        if (!(key in sent)) continue
+        Object.assign(edits, { [key]: sent[key] })
+        delete sent[key]
+      }
+      return { ...state, sent, edits }
+    }
+    case 'ack': {
+      const sent = state.sent ?? {}
+      const shared = sent.sharedThemeEnabled ?? state.shared
+      const pendingShared = action.confirmed ? state.pendingShared : sent.sharedThemeEnabled
+      // The refresh and ACK can land together, before sync has seen the switch.
+      return {
+        ...state, sent: null, pendingShared,
+        shared: action.confirmed ? shared : state.shared,
+        // A sharing switch changes ownership of the entire theme, even fields
+        // absent from sent. Keep later edits separate until the read confirms it.
+        awaitingRead: action.confirmed ? state.awaitingRead : serverSettingKeys.filter((key) => {
+          if (!themeKeys.includes(key)) return key in sent
+          return pendingShared !== undefined || (shared && key in sent)
+        }),
+      }
+    }
+    case 'reject':
+      return { ...state, sent: null, edits: { ...state.sent, ...state.edits } }
+    case 'discard':
+      return { ...state, sent: null, edits: {} }
+    case 'edit': {
+      const edits = { ...state.edits, ...action.patch }
+      // Even a return to the pre-save value is an edit while the POST is pending.
+      if (!state.sent) {
+        if (action.patch.sharedThemeEnabled === false && !action.settings.sharedThemeEnabled) {
+          delete edits.navLayout
+          delete edits.sidebarWidth
+        }
+        for (const key of patchKeys(action.patch)) {
+          if (!state.awaitingRead.includes(key) && equalValue(edits[key], action.settings[key])) delete edits[key]
+        }
+      }
+      return { ...state, edits }
+    }
+    case 'sync': {
+      const { settings, locked } = action
+      const shared = settings.sharedThemeEnabled
+      if (shared === state.shared && !state.sent && !state.awaitingRead.length && !patchKeys(state.edits).length) return state
+      const awaitingRead = action.unconfirmed ? state.awaitingRead : []
+      const sent = state.sent && { ...state.sent }
+      const edits = { ...state.edits }
+      // An external ownership change must not turn a browser edit into a server write.
+      const ownerChanged = state.pendingShared === undefined
+        ? shared !== state.shared
+        : !action.unconfirmed && shared !== state.pendingShared
+      const switched = ownerChanged && sent?.sharedThemeEnabled !== shared && edits.sharedThemeEnabled !== shared
+      for (const key of patchKeys({ ...sent, ...edits })) {
+        if (locked.includes(key) || (switched && themeKeys.includes(key))) {
+          if (sent) delete sent[key]
+          delete edits[key]
+        } else if (!sent && !awaitingRead.includes(key) && equalValue(edits[key], settings[key])) {
+          delete edits[key]
+        }
+      }
+      // With sharing off, navigation lives entirely in navPrefs. A later
+      // re-enable is the only draft that can still submit these two fields.
+      if (!sent && !shared && !edits.sharedThemeEnabled && !awaitingRead.includes('sharedThemeEnabled')) {
+        delete edits.navLayout
+        delete edits.sidebarWidth
+      }
+      return { sent, edits, shared, awaitingRead, pendingShared: action.unconfirmed ? state.pendingShared : undefined }
+    }
+  }
+}
+
+function localDelta(before: Settings, submitted: Settings) {
+  return interfacePreferenceKeys
+    .filter((key) => key !== 'language' && before[key] !== submitted[key] &&
+      !(themeKeys.includes(key) && (before.sharedThemeEnabled || submitted.sharedThemeEnabled)))
+    .map((key) => ({ key, before: before[key], value: submitted[key] }))
+}
+
+function applyLocalDelta(current: Settings, delta: ReturnType<typeof localDelta>): Settings {
+  const next = { ...current }
+  for (const { key, before, value } of delta) {
+    if (current[key] !== before || (current.sharedThemeEnabled && themeKeys.includes(key))) continue
+    Object.assign(next, { [key]: value })
+  }
+  return next
+}
+
+export default function SettingsView({ themeSwitch, setThemeSwitch }: {
+  themeSwitch: ThemeSwitch | undefined
+  setThemeSwitch: React.Dispatch<React.SetStateAction<ThemeSwitch | undefined>>
+}) {
   const {
     settings,
     setSettings,
@@ -183,6 +305,7 @@ export default function SettingsView() {
     run,
     version,
     session,
+    status,
   } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
@@ -194,20 +317,29 @@ export default function SettingsView() {
   const siteLocalKeys = siteLocalServerSettingKeys()
   // The parts of a shared theme are gateway settings only while a theme is
   // shared; otherwise they are this browser's own preferences and stay editable.
-  const sharedThemeKeys: readonly (typeof serverSettingKeys)[number][] = sharedThemeSettingKeys
   const lockedServerKeys: readonly (typeof serverSettingKeys)[number][] = (!isAdmin
     ? serverSettingKeys
     : isReplica
       ? serverSettingKeys.filter((key) => !siteLocalKeys.includes(key))
       : []
-  ).filter((key) => !(sharedThemeKeys.includes(key) && !settings.sharedThemeEnabled))
-  const [localDraft, setDraft] = useState(settings)
-  const [rateInput, setRateInput] = useState(String(settings.exchangeRate))
-  useEffect(() => {
-    setRateInput(String(settings.exchangeRate))
-  }, [settings.exchangeRate])
-  const baseline = useRef(settings)
-  const draft = baseline.current === settings ? localDraft : mergeSettingsDraft(localDraft, baseline.current, settings)
+  ).filter((key) => !(themeKeys.includes(key) && !settings.sharedThemeEnabled))
+  const [{ sent, edits, awaitingRead }, dispatch] = useReducer(draftReducer, {
+    sent: null, edits: {}, shared: settings.sharedThemeEnabled, awaitingRead: [],
+  })
+  const saving = sent !== null || themeSwitch?.phase === 'saving'
+  // The submitting form can still collect later edits. A remounted form has
+  // no sent layer, so it must wait for ownership to settle before editing.
+  const pendingTheme = !sent || themeSwitch?.phase === 'unconfirmed' ? themeSwitch?.theme : undefined
+  const pendingThemeKeys: readonly (keyof Settings)[] = pendingTheme ? ['sharedThemeEnabled', ...themeKeys] : []
+  const draft = { ...settings, ...pendingTheme, ...sent, ...edits }
+  const [rateText, setRateText] = useState<string | null>(null)
+  const rateInput = rateText ?? String(draft.exchangeRate)
+  const active = !!session && status === 'ready'
+  const generation = useRef(0)
+  const inFlight = useRef(false)
+  const [readFailures, setReadFailures] = useState(0)
+  const unconfirmed = readFailures > 0 || themeSwitch?.phase === 'unconfirmed'
+  const [retrying, setRetrying] = useState(false)
   const endpointPreview = gatewayPreviewUrl(draft)
   const [endpointCopied, setEndpointCopied] = useState(false)
   const [aiPoolBusy, setAiPoolBusy] = useState(false)
@@ -263,24 +395,101 @@ export default function SettingsView() {
     return () => window.removeEventListener('sepia-nav-prefs', sync)
   }, [])
 
-  const dirty = JSON.stringify(draft) !== JSON.stringify(settings)
+  useLayoutEffect(() => {
+    inFlight.current = false
+    dispatch({ type: 'discard' })
+    setRateText(null)
+    setReadFailures(0)
+    setRetrying(false)
+    setAiPoolBusy(false)
+    setMcpBusy(false)
+    setProxyBusy(false)
+    return () => { generation.current++ }
+  }, [session, active])
+
+  useLayoutEffect(() => {
+    dispatch({ type: 'sync', settings, locked: lockedServerKeys, unconfirmed })
+  }, [settings, saving, isAdmin, isReplica, unconfirmed])
+
+  const dirty = patchKeys({ ...sent, ...edits }).some((key) =>
+    !pendingThemeKeys.includes(key) && !equalValue(draft[key], settings[key])) ||
+    (draft.chinaMode && Number(rateInput) !== draft.exchangeRate)
+  const hasDraft = dirty || awaitingRead.some((key) => key in edits)
+  const patchDraft = (patch: Patch) => {
+    if (pendingThemeKeys.some((key) => key in patch)) return
+    dispatch({ type: 'edit', patch, settings })
+  }
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
-    setDraft({ ...draft, [key]: value })
+    patchDraft({ [key]: value })
   // While a theme is shared its parts belong to the gateway: only an
   // administrator of a primary gateway may change them, and the navigation
   // style and width shown are the shared ones rather than this browser's.
-  const themeLocked = lockedServerKeys.includes('themeSkin')
+  const themeLocked = !!pendingTheme || lockedServerKeys.includes('themeSkin')
   const shownNavLayout = draft.sharedThemeEnabled ? draft.navLayout : navPrefs.layout
   const shownNavWidth = draft.sharedThemeEnabled ? draft.sidebarWidth : navPrefs.width
 
-  useEffect(() => {
-    const previous = baseline.current
-    setDraft((current) => mergeSettingsDraft(current, previous, settings))
-    baseline.current = settings
-  }, [settings])
+  const serverChanges = (values: Settings) => {
+    if (!isAdmin) return {}
+    // A pending switch must neither replay the POST nor block unrelated local saves.
+    const candidate = { ...values }
+    for (const key of pendingThemeKeys) Object.assign(candidate, { [key]: settings[key] })
+    return Object.fromEntries(
+      Object.entries(changedServerSettings(candidate, settings)).filter(([key]) => !isReplica || isSiteLocalSetting(key)),
+    )
+  }
+  const blocked = unconfirmed && Object.keys(serverChanges(draft)).length > 0
+
+  // run resolves after a committed POST even if the subsequent settings read failed.
+  const postSettings = async (body: Record<string, unknown>) => {
+    const epoch = generation.current
+    let readFailed = false
+    const change: ThemeSwitch | undefined = 'shared_theme_enabled' in body ? {
+      phase: 'saving',
+      theme: draft.sharedThemeEnabled
+        ? { sharedThemeEnabled: true, ...Object.fromEntries(themeKeys.map((key) => [key, draft[key]])) }
+        : { sharedThemeEnabled: false },
+    } : undefined
+    if (change) setThemeSwitch(change)
+    try {
+      await run(
+        () => api('/api/v1/settings', { method: 'POST', body: JSON.stringify(body) }),
+        ['settings'],
+        () => {
+          readFailed = true
+          return epoch === generation.current
+        },
+      )
+    } finally {
+      // Release on rejection or confirmed read, even off-page. A different
+      // session or a newer switch must never be affected by this completion.
+      if (change) setThemeSwitch((current) => {
+        if (current !== change) return current
+        return readFailed ? { ...change, phase: 'unconfirmed' } : undefined
+      })
+    }
+    if (epoch !== generation.current) return false
+    if (readFailed) setReadFailures((count) => count + 1)
+    return !readFailed
+  }
+
+  const retryRead = async () => {
+    if (!active || retrying) return
+    const epoch = generation.current
+    setRetrying(true)
+    try {
+      await refresh(undefined, ['settings'], { background: true })
+      if (themeSwitch?.phase === 'unconfirmed') setThemeSwitch((current) => current === themeSwitch ? undefined : current)
+      if (epoch === generation.current) setReadFailures((count) => count === readFailures ? 0 : count)
+    } catch {
+      // Keep the committed-but-unconfirmed notice and its read-only retry.
+    } finally {
+      if (epoch === generation.current) setRetrying(false)
+    }
+  }
 
   const save = async (event: React.FormEvent) => {
     event.preventDefault()
+    if (!active || inFlight.current || saving || blocked || !dirty) return
     const nextSettings =
       draft.deployment === 'local'
         ? { ...draft, protocol: 'http' as const }
@@ -362,100 +571,51 @@ export default function SettingsView() {
       return
     }
 
-    const normalized = { ...nextSettings, workspace: nextSettings.workspace.trim(), host: nextSettings.host.trim(), port: nextSettings.port.trim() }
-    const serverPatch = Object.fromEntries(
-      Object.entries(changedServerSettings(normalized, settings)).filter(
-        ([key]) => !isReplica || isSiteLocalSetting(key),
-      ),
-    )
-    const persisted: Settings = lockedServerKeys.length
-      ? lockedServerKeys.reduce<Settings>(
-          (merged, key) => ({ ...merged, [key]: settings[key] }),
-          normalized,
-        )
-      : normalized
-
+    const normalized = {
+      ...nextSettings,
+      workspace: nextSettings.workspace.trim(),
+      host: nextSettings.host.trim(),
+      port: nextSettings.port.trim(),
+      exchangeRate: nextSettings.chinaMode ? Number(rateInput) : nextSettings.exchangeRate,
+    }
+    const serverPatch = serverChanges(normalized)
+    const requiresPost = Object.keys(serverPatch).length > 0
+    if (requiresPost && unconfirmed) return
+    const delta = localDelta(settings, normalized).filter(({ key }) =>
+      !awaitingRead.includes(key) && !pendingThemeKeys.includes(key))
+    const epoch = generation.current
+    inFlight.current = true
+    if (rateText !== null && draft.chinaMode) {
+      update('exchangeRate', normalized.exchangeRate)
+      setRateText(null)
+    }
+    dispatch({ type: 'begin' })
     try {
-      if (isAdmin && Object.keys(serverPatch).length) {
-        await run(() =>
-          api('/api/v1/settings', {
-            method: 'POST',
-            body: JSON.stringify(serverPatch),
-          }), ['settings'],
-        )
-      }
-      // Turning the shared theme off leaves that theme in the draft's theme
-      // fields: this browser gets its own back instead.
-      const settled =
-        settings.sharedThemeEnabled && !persisted.sharedThemeEnabled ? withBrowserTheme(persisted) : persisted
-      setSettings(settled)
-      setDraft(settled)
-      notify(t('settingsSaved'))
+      const confirmed = !requiresPost || await postSettings(serverPatch)
+      if (epoch !== generation.current) return
+      if (delta.length) setSettings((current) => applyLocalDelta(current, delta))
+      dispatch({ type: 'ack', confirmed })
+      if (confirmed && (requiresPost || delta.length)) notify(t('settingsSaved'))
     } catch (cause) {
+      if (epoch !== generation.current) return
+      dispatch({ type: 'reject' })
       notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (epoch === generation.current) inFlight.current = false
     }
   }
 
-  // The pool switch persists immediately (like the per-service toggles below),
-  // so the gateway state can never silently diverge from the shown switch.
-  const toggleAiPool = async () => {
-    const next = !draft.aiPoolEnabled
-    setAiPoolBusy(true)
+  const toggleService = async (body: Record<string, boolean>, setBusy: (busy: boolean) => void) => {
+    if (!active || !isAdmin || isReplica || unconfirmed) return
+    const epoch = generation.current
+    setBusy(true)
     try {
-      await run(() =>
-        api('/api/v1/settings', {
-          method: 'POST',
-          body: JSON.stringify({ ai_pool_enabled: next }),
-        }), ['settings'],
-      )
-      setDraft((current) => ({ ...current, aiPoolEnabled: next }))
-      notify(t('settingsSaved'))
+      const confirmed = await postSettings(body)
+      if (epoch === generation.current && confirmed) notify(t('settingsSaved'))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      if (epoch === generation.current) notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setAiPoolBusy(false)
-    }
-  }
-
-  // The MCP switch persists immediately for the same reason as the AI pool
-  // switch: the shown state must never diverge from the gateway's.
-  const toggleMcpServer = async () => {
-    const next = !draft.mcpServerEnabled
-    setMcpBusy(true)
-    try {
-      await run(() =>
-        api('/api/v1/settings', {
-          method: 'POST',
-          body: JSON.stringify({ mcp_server_enabled: next }),
-        }), ['settings'],
-      )
-      setDraft((current) => ({ ...current, mcpServerEnabled: next }))
-      notify(t('settingsSaved'))
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setMcpBusy(false)
-    }
-  }
-
-  // The proxy switch persists immediately for the same reason as the AI pool
-  // switch: the shown state must never diverge from the gateway's.
-  const toggleProxyPool = async () => {
-    const next = !draft.proxyPoolEnabled
-    setProxyBusy(true)
-    try {
-      await run(() =>
-        api('/api/v1/settings', {
-          method: 'POST',
-          body: JSON.stringify({ proxy_pool_enabled: next }),
-        }), ['settings'],
-      )
-      setDraft((current) => ({ ...current, proxyPoolEnabled: next }))
-      notify(t('settingsSaved'))
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setProxyBusy(false)
+      if (epoch === generation.current) setBusy(false)
     }
   }
 
@@ -487,7 +647,7 @@ export default function SettingsView() {
   }
 
   const changeDeployment = (deployment: Settings['deployment']) =>
-    setDraft({ ...draft, deployment, protocol: deployment === 'local' ? 'http' : 'https' })
+    patchDraft({ deployment, protocol: deployment === 'local' ? 'http' : 'https' })
 
   const exportWorkspace = () => {
     downloadFile(
@@ -575,11 +735,12 @@ export default function SettingsView() {
         title={t('settings')}
         description={t('settingsSubtitle')}
         action={
-          dirty ? (
+          dirty || saving || unconfirmed ? (
             <button
               className="button primary"
               type="submit"
               form="settings-form"
+              disabled={!active || !dirty || saving || blocked}
             >
               <Save size={15} />
               {t('saveChanges')}
@@ -592,6 +753,15 @@ export default function SettingsView() {
           )
         }
       />
+
+      {unconfirmed && (
+        <div role="alert" className="setting-note">
+          {t('settingsSaved')} · {t('refresh')} {t('plazaUnavailable')}{' '}
+          <button type="button" className="button secondary" disabled={retrying} onClick={() => void retryRead()}>
+            {t('retry')}
+          </button>
+        </div>
+      )}
 
       <div className="settings-layout">
         <nav className="settings-nav glass-panel" aria-label={t('settings')}>
@@ -646,10 +816,7 @@ export default function SettingsView() {
                     label={t('language')}
                     value={draft.language}
                     options={['English', '简体中文', '日本語']}
-                    onChange={(v) => {
-                      update('language', v)
-                      setSettings({ ...settings, language: v })
-                    }}
+                    onChange={(v) => setSettings((current) => ({ ...current, language: v }))}
                   />
                 </div>
                 {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
@@ -1006,14 +1173,14 @@ export default function SettingsView() {
                   prefixes={draft.normalizePrefixes}
                   suffixes={draft.normalizeSuffixes}
                   mappings={draft.normalizeMappings}
-                  onChange={({ prefixes, suffixes, mappings }) =>
-                    setDraft({
-                      ...draft,
-                      normalizePrefixes: prefixes,
-                      normalizeSuffixes: suffixes,
-                      normalizeMappings: mappings,
-                    })
-                  }
+                  onChange={({ prefixes, suffixes, mappings }) => {
+                    // Single edits reuse untouched arrays. An import replaces all three.
+                    const patch: Patch = {}
+                    if (prefixes !== draft.normalizePrefixes) patch.normalizePrefixes = prefixes
+                    if (suffixes !== draft.normalizeSuffixes) patch.normalizeSuffixes = suffixes
+                    if (mappings !== draft.normalizeMappings) patch.normalizeMappings = mappings
+                    patchDraft(patch)
+                  }}
                 />
               </fieldset>
               {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
@@ -1024,14 +1191,14 @@ export default function SettingsView() {
             <>
               <section className="settings-card glass-panel">
                 <h3>{t('aiPoolTitle')}</h3>
-                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || aiPoolBusy}>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || unconfirmed || aiPoolBusy}>
                   <SettingRow
                     title={t('aiPoolEnable')}
                     description={t('aiPoolEnableDescription')}
                   >
                     <Toggle
                       checked={draft.aiPoolEnabled}
-                      onChange={() => void toggleAiPool()}
+                      onChange={() => void toggleService({ ai_pool_enabled: !draft.aiPoolEnabled }, setAiPoolBusy)}
                       label={t('aiPoolEnable')}
                     />
                   </SettingRow>
@@ -1048,14 +1215,14 @@ export default function SettingsView() {
             <>
               <section className="settings-card glass-panel">
                 <h3>{t('proxyPoolTitle')}</h3>
-                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || proxyBusy}>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || unconfirmed || proxyBusy}>
                   <SettingRow
                     title={t('proxyPoolEnable')}
                     description={t('proxyPoolEnableDescription')}
                   >
                     <Toggle
                       checked={draft.proxyPoolEnabled}
-                      onChange={() => void toggleProxyPool()}
+                      onChange={() => void toggleService({ proxy_pool_enabled: !draft.proxyPoolEnabled }, setProxyBusy)}
                       label={t('proxyPoolEnable')}
                     />
                   </SettingRow>
@@ -1090,13 +1257,13 @@ export default function SettingsView() {
                   <Toggle
                     label={t('sharedTheme')}
                     checked={draft.sharedThemeEnabled}
-                    disabled={!isAdmin || isReplica}
+                    disabled={!isAdmin || isReplica || !!pendingTheme}
                     onChange={() =>
-                      setDraft(
+                      patchDraft(
                         draft.sharedThemeEnabled
-                          ? { ...draft, sharedThemeEnabled: false }
+                          ? { sharedThemeEnabled: false }
                           : // Sharing starts from the theme this browser shows right now.
-                            { ...draft, sharedThemeEnabled: true, navLayout: navPrefs.layout, sidebarWidth: navPrefs.width },
+                            { sharedThemeEnabled: true, navLayout: navPrefs.layout, sidebarWidth: navPrefs.width },
                       )
                     }
                   />
@@ -1110,11 +1277,7 @@ export default function SettingsView() {
                       key={skin}
                       className={`theme-option ${draft.themeSkin === skin ? 'selected' : ''}`}
                       onClick={() => {
-                        // The log style follows the chosen theme until the
-                        // user picks a style of their own below. Both change
-                        // in one state update: `update` closes over the same
-                        // draft, so two calls would drop the first change.
-                        setDraft({ ...draft, themeSkin: skin, logStyle: skin })
+                        patchDraft({ themeSkin: skin, logStyle: skin })
                       }}
                     >
                       <div className={`theme-preview ${themePreview(skin, draft.themeMode)}`}>
@@ -1191,11 +1354,11 @@ export default function SettingsView() {
                         type="button"
                         className={shownNavLayout === layout ? 'active' : ''}
                         aria-pressed={shownNavLayout === layout}
-                        onClick={() =>
-                          draft.sharedThemeEnabled
-                            ? update('navLayout', layout)
-                            : persistNav(setNavLayout(navPrefs, layout))
-                        }
+                        onClick={() => {
+                          if (themeLocked) return
+                          if (draft.sharedThemeEnabled) update('navLayout', layout)
+                          else persistNav(setNavLayout(navPrefs, layout))
+                        }}
                       >
                         {t(labelKey)}
                       </button>
@@ -1207,11 +1370,11 @@ export default function SettingsView() {
                     label={t('navWidth')}
                     value={String(shownNavWidth)}
                     options={sidebarWidths.map((width) => String(width))}
-                    onChange={(value) =>
-                      draft.sharedThemeEnabled
-                        ? update('sidebarWidth', Number(value))
-                        : persistNav(setSidebarWidth(navPrefs, Number(value)))
-                    }
+                    onChange={(value) => {
+                      if (themeLocked) return
+                      if (draft.sharedThemeEnabled) update('sidebarWidth', Number(value))
+                      else persistNav(setSidebarWidth(navPrefs, Number(value)))
+                    }}
                   />
                 </SettingRow>
                 </fieldset>
@@ -1265,11 +1428,11 @@ export default function SettingsView() {
                       min={0}
                       step={0.01}
                       value={rateInput}
-                      onChange={(event) => setRateInput(event.target.value)}
+                      onChange={(event) => setRateText(event.target.value)}
                       onBlur={() => {
                         const parsed = Number(rateInput)
                         if (Number.isFinite(parsed) && parsed > 0) update('exchangeRate', parsed)
-                        else setRateInput(String(draft.exchangeRate))
+                        setRateText(null)
                       }}
                       aria-label={t('exchangeRate')}
                     />
@@ -1344,7 +1507,10 @@ export default function SettingsView() {
               <button
                 className="text-button"
                 type="button"
-                onClick={() => persistNav(defaultNavPrefs)}
+                disabled={!!themeSwitch}
+                onClick={() => {
+                  if (!themeSwitch) persistNav(defaultNavPrefs)
+                }}
               >
                 {t('navReset')}
               </button>
@@ -1390,11 +1556,11 @@ export default function SettingsView() {
               <PasskeySection />
               <section className="settings-card glass-panel">
                 <h3>{t('mcpServerTitle')}</h3>
-                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || mcpBusy}>
+                <fieldset className="settings-readonly-group" disabled={!isAdmin || isReplica || unconfirmed || mcpBusy}>
                   <SettingRow title={t('mcpServerEnable')} description={t('mcpServerEnableDescription')}>
                     <Toggle
                       checked={draft.mcpServerEnabled}
-                      onChange={() => void toggleMcpServer()}
+                      onChange={() => void toggleService({ mcp_server_enabled: !draft.mcpServerEnabled }, setMcpBusy)}
                       label={t('mcpServerEnable')}
                     />
                   </SettingRow>
@@ -1463,16 +1629,18 @@ export default function SettingsView() {
 
           <div className="settings-bottom">
             <span>
-              {dirty
+              {hasDraft
                 ? t('unsavedChanges')
                 : t(settings.sharedThemeEnabled ? 'sharedThemeSaved' : 'savedInBrowser')}
             </span>
             <button
               type="button"
               className="button text-button"
-              disabled={!dirty}
+              disabled={!hasDraft || saving}
               onClick={() => {
-                setDraft(settings)
+                if (inFlight.current) return
+                dispatch({ type: 'discard' })
+                setRateText(null)
                 notify(t('changesDiscarded'))
               }}
             >

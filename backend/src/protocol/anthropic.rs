@@ -242,6 +242,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
         source_protocol: Protocol::Anthropic,
+        gemini_generation_extra: Default::default(),
     })
 }
 pub fn content_block_value(block: &ContentBlock) -> Value {

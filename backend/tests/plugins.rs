@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+#[path = "support/multipart.rs"]
+mod multipart;
+
 const WASM: &[u8] = include_bytes!("fixtures/echo.wasm");
 
 fn manifest_json() -> Value {
@@ -347,6 +350,57 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
     );
 }
 
+#[tokio::test]
+async fn multipart_install_requires_clean_eof_after_a_valid_package() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("multipart.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let post = || {
+        client
+            .post(format!("{base}/api/v1/plugins/install"))
+            .header(http::header::COOKIE, &cookie)
+    };
+    let package = package_bytes(&manifest_json(), Some("ok"));
+    let mut fields = b"--upload\r\nContent-Disposition: form-data; name=\"package\"; filename=\"plugin.zip\"\r\n\r\n".to_vec();
+    fields.extend_from_slice(&package);
+    let router = Router::new()
+        .nest("/api/v1", sepia_gateway::admin::router(state.clone()))
+        .with_state(state.clone());
+    multipart::assert_rejections(router, post(), fields, "package field required").await;
+
+    let (status, body) = post_install(&client, &base, &cookie, b"invalid archive".to_vec()).await;
+    assert_eq!(status, 400);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid zip")
+    );
+    // Registration precedes the worker that validates, migrates, stores and reloads.
+    assert!(state.plugin_install_jobs.get().is_none());
+    assert!(state.plugin_install_jobs.get_for("echo").is_none());
+    assert!(store.plugin_records().await.unwrap().is_empty());
+
+    let form = reqwest::multipart::Form::new()
+        .text("package", "superseded")
+        .part(
+            "package",
+            reqwest::multipart::Part::bytes(package).file_name("plugin.zip"),
+        )
+        .text("extra", "ignored");
+    let response = post().multipart(form).send().await.unwrap();
+    assert_eq!(response.status(), 202);
+    let started = response.json().await.unwrap();
+    let done = wait_for_install(&client, &base, &cookie, &started).await;
+    assert_eq!(done["phase"], "done");
+    assert_eq!(store.plugin_records().await.unwrap().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_install_per_plugin_runs_at_a_time_and_keeps_its_own_job() {
     let directory = tempfile::tempdir().unwrap();
@@ -443,6 +497,175 @@ async fn one_install_per_plugin_runs_at_a_time_and_keeps_its_own_job() {
             .count(),
         1
     );
+}
+
+#[tokio::test]
+async fn plugin_preview_is_read_only_and_binds_the_package() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("review.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}/api/v1/plugins");
+    let (client, cookie) = admin(address, &state).await;
+    let mut manifest = manifest_json();
+    manifest["http_origins"] = json!(["https://one.example/", "http://two.example:8080"]);
+    let upload = |path: &str, bytes| {
+        client
+            .post(format!("{base}/install{path}"))
+            .header("cookie", &cookie)
+            .multipart(reqwest::multipart::Form::new().part(
+                "package",
+                reqwest::multipart::Part::bytes(bytes).file_name("plugin.zip"),
+            ))
+    };
+    let version = store.config_version().await.unwrap();
+    // Preview applies the same manifest validation as install: an origin
+    // install rejects is reported instead of offering a package that can
+    // never be installed.
+    let mut rejected = manifest.clone();
+    rejected["http_origins"] = json!(["https://one.example/", "https://other.example/path"]);
+    assert_eq!(
+        upload("/preview", package_bytes(&rejected, Some("ok")))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(state.plugin_install_jobs.get().is_none());
+    let package = package_bytes(&manifest, Some("ok"));
+    let preview: Value = upload("/preview", package.clone())
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        preview["http_origins"],
+        json!(["https://one.example", "http://two.example:8080"])
+    );
+    assert_eq!(preview["http_origins_invalid"], false);
+    assert!(preview.get("config").is_none());
+    assert_eq!(store.config_version().await.unwrap(), version);
+    let digest = preview["sha256"].as_str().unwrap();
+    let query = format!("?reviewed_version=1.0.0&reviewed_sha256={digest}");
+    let swapped = upload(&query, package_bytes(&manifest, Some("changed")))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(swapped.status(), 409);
+    assert!(state.plugin_install_jobs.get().is_none());
+    assert!(store.plugin("echo").await.unwrap().is_none());
+
+    let response = upload(&query, package).send().await.unwrap();
+    assert_eq!(response.status(), 202);
+    let job = response.json::<Value>().await.unwrap();
+    let done = wait_for_install(&client, &format!("http://{address}"), &cookie, &job).await;
+    assert_eq!(done["phase"], "done");
+    let listed: Value = client
+        .get(&base)
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed[0]["http_origins"], preview["http_origins"]);
+    let enable = |query: &str| {
+        client
+            .post(format!("{base}/echo/enabled{query}"))
+            .header("cookie", &cookie)
+            .json(&json!({"enabled": true}))
+    };
+    let stale = format!("?reviewed_version=2.0.0&reviewed_sha256={digest}");
+    assert_eq!(enable(&stale).send().await.unwrap().status(), 409);
+    assert!(!store.plugin("echo").await.unwrap().unwrap().enabled);
+    assert_eq!(enable(&query).send().await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn upgrade_review_binds_the_installed_package_and_enabled_state() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("upgrade-review.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let old = package_bytes(&manifest_json(), Some("old"));
+    let mut manifest = manifest_json();
+    manifest["version"] = json!("2.0.0");
+    let candidate = package_bytes(&manifest, Some("new"));
+    let digest = sepia_gateway::plugin::parse_package(&candidate)
+        .unwrap()
+        .sha256;
+    let upload = |review: &str| {
+        client
+            .post(format!("{base}/api/v1/plugins/install?reviewed_version=2.0.0&reviewed_sha256={digest}{review}"))
+            .header("cookie", &cookie)
+            .multipart(reqwest::multipart::Form::new().part(
+                "package",
+                reqwest::multipart::Part::bytes(candidate.clone()).file_name("plugin.zip"),
+            ))
+    };
+
+    install_stored(&client, &base, &cookie, old).await;
+    let installed = store.plugin("echo").await.unwrap().unwrap();
+    let hash = format!("&reviewed_installed_sha256={}", installed.sha256);
+    let disabled = format!("{hash}&reviewed_installed_enabled=false");
+    let enabled = format!("{hash}&reviewed_installed_enabled=true");
+    // Another administrator enables the same package after a disabled preview.
+    store
+        .set_plugin_enabled("echo", true, "enabled")
+        .await
+        .unwrap();
+    let wrong = format!("&reviewed_installed_sha256={digest}&reviewed_installed_enabled=true");
+    for stale in ["", &hash, &disabled, &wrong] {
+        let response = upload(stale).send().await.unwrap();
+        assert_eq!(response.status(), 409);
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(body["error"]["code"], "plugin_review_changed");
+    }
+    assert_eq!(
+        state.plugin_install_jobs.get().unwrap().snapshot().version,
+        "1.0.0"
+    );
+
+    // Pause validation and flip the switch after acceptance in both directions.
+    for (review, next, status, reason) in [
+        (&enabled, false, "disabled", "before migration"),
+        (&disabled, true, "enabled", "during installation"),
+    ] {
+        let runtime = state.plugins.write().await;
+        let accepted = upload(review).send().await.unwrap();
+        assert_eq!(accepted.status(), 202);
+        let job = accepted.json::<Value>().await.unwrap();
+        store
+            .set_plugin_enabled("echo", next, status)
+            .await
+            .unwrap();
+        drop(runtime);
+        let failed = wait_for_install(&client, &base, &cookie, &job).await;
+        assert_eq!(failed["phase"], "failed");
+        assert!(failed["error"].as_str().unwrap().contains(reason));
+        let retained = store.plugin("echo").await.unwrap().unwrap();
+        assert_eq!(retained.sha256, installed.sha256);
+        assert_eq!(retained.enabled, next);
+    }
+
+    let accepted = upload(&enabled).send().await.unwrap();
+    assert_eq!(accepted.status(), 202);
+    let job = accepted.json::<Value>().await.unwrap();
+    let done = wait_for_install(&client, &base, &cookie, &job).await;
+    assert_eq!(done["phase"], "done", "{done}");
+    let upgraded = store.plugin("echo").await.unwrap().unwrap();
+    assert_eq!(upgraded.sha256, digest);
+    assert!(upgraded.enabled);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

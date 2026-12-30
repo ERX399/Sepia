@@ -13,7 +13,10 @@ const MAX_EMPTY_POLLS = 3
 // the same plugin (ours ended between two polls and it was installed again)
 // is not ours to report; a missing snapshot can be transient.
 export function nextInstallPoll(job: InstallJob, next: InstallJob | null, emptyPolls: number) {
-  if (next) return next.startedAt === job.startedAt ? { job: next, emptyPolls: 0 } : null
+  if (next) {
+    if (next.startedAt !== job.startedAt || (job.pluginId && next.pluginId !== job.pluginId)) return null
+    return { job: next, emptyPolls: 0 }
+  }
   if (emptyPolls + 1 >= MAX_EMPTY_POLLS) return null
   return { job, emptyPolls: emptyPolls + 1 }
 }

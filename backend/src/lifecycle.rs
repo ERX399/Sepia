@@ -8,10 +8,13 @@ pub struct RequestGuard {
     reservation: String,
     admitted: bool,
     streaming_attempt: bool,
+    // Disconnects can race the last usage frame or the settlement transaction.
+    stream_usage: (u64, u64, Option<i64>),
     started: std::time::Instant,
     completed: AtomicBool,
     events: crate::events::Events,
     observer: Option<CompletionObserver>,
+    realtime: Option<crate::realtime::SharedSession>,
 }
 
 struct CompletionObserver {
@@ -91,9 +94,11 @@ impl RequestGuard {
             started: std::time::Instant::now(),
             admitted: true,
             streaming_attempt: false,
+            stream_usage: (0, 0, None),
             completed: AtomicBool::new(false),
             events,
             observer: None,
+            realtime: None,
         }
     }
     pub fn observe_completion(
@@ -128,6 +133,47 @@ impl RequestGuard {
         result
     }
 
+    pub(crate) fn track_realtime(
+        &mut self,
+        summary: crate::realtime::SessionSummary,
+    ) -> crate::realtime::SharedSession {
+        let session = std::sync::Arc::new(std::sync::Mutex::new(summary));
+        self.realtime = Some(session.clone());
+        session
+    }
+
+    // Snapshot synchronously, including when a send or the commit itself was
+    // cancelled. A retry must use the original reservation and terminal status.
+    fn pending_outcome(&self) -> Outcome<'static> {
+        // A cancelled stream keeps the usage it already reported.
+        let (input_tokens, output_tokens, cost_micros) = self.stream_usage;
+        let mut outcome = Outcome {
+            status: "cancelled",
+            input_tokens,
+            output_tokens,
+            cost_micros,
+            latency_ms: self.elapsed_ms(),
+            streaming_attempt: self.streaming_attempt,
+            realtime: None,
+        };
+        if let Some(session) = &self.realtime {
+            let snapshot = session
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .settlement();
+            outcome.status = snapshot.status;
+            outcome.input_tokens = snapshot.input_tokens;
+            outcome.output_tokens = snapshot.output_tokens;
+            outcome.cost_micros = snapshot.cost_micros;
+            outcome.realtime = Some(Box::new(snapshot));
+        }
+        outcome
+    }
+
+    pub(crate) async fn complete_realtime(&self) -> Result<(), String> {
+        self.commit(self.pending_outcome(), None).await
+    }
+
     pub async fn complete(
         &self,
         status: &str,
@@ -135,29 +181,91 @@ impl RequestGuard {
         output_tokens: u64,
         cost_micros: Option<i64>,
     ) -> Result<(), String> {
+        self.complete_in(status, (input_tokens, output_tokens, cost_micros), None)
+            .await
+    }
+
+    pub(crate) fn remember_stream_usage(&mut self, input: u64, output: u64, cost: Option<i64>) {
+        self.stream_usage = (input, output, cost);
+    }
+
+    pub(crate) async fn complete_stream(
+        &self,
+        status: &str,
+        response: Option<crate::database::DatabaseTransaction<'_>>,
+    ) -> Result<(), String> {
+        let Err(cause) = self.complete_in(status, self.stream_usage, response).await else {
+            return Ok(());
+        };
+        // Log before awaiting the fallback: the downstream may disconnect.
+        eprintln!(
+            "stream settlement failed for {} ({status}): {}",
+            self.request_id,
+            crate::db_settings::sanitize_error(&cause)
+        );
+        // Retry the rolled-back charge once, without the success outcome.
+        // A second failure must leave the reservation intact, not trigger a
+        // third settlement as a client cancellation on Drop.
+        let fallback = match status {
+            "cancelled" => "cancelled",
+            _ => "failed",
+        };
+        if let Err(retry) = self.complete_in(fallback, self.stream_usage, None).await {
+            self.completed.store(true, Ordering::Release);
+            eprintln!(
+                "stream settlement fallback failed for {}: {}",
+                self.request_id,
+                crate::db_settings::sanitize_error(&retry)
+            );
+        }
+        Err(cause)
+    }
+
+    async fn complete_in(
+        &self,
+        status: &str,
+        (input_tokens, output_tokens, cost_micros): (u64, u64, Option<i64>),
+        response: Option<crate::database::DatabaseTransaction<'_>>,
+    ) -> Result<(), String> {
+        self.commit(
+            Outcome {
+                status,
+                input_tokens,
+                output_tokens,
+                cost_micros,
+                latency_ms: self.elapsed_ms(),
+                streaming_attempt: self.streaming_attempt,
+                realtime: None,
+            },
+            response,
+        )
+        .await
+    }
+
+    async fn commit(
+        &self,
+        outcome: Outcome<'_>,
+        response: Option<crate::database::DatabaseTransaction<'_>>,
+    ) -> Result<(), String> {
         if self.completed.load(Ordering::Acquire) {
             return Ok(());
         }
-        let outcome = Outcome {
-            status,
-            input_tokens,
-            output_tokens,
-            cost_micros,
-            latency_ms: self.elapsed_ms(),
-            streaming_attempt: self.streaming_attempt,
-        };
-        outcome
+        let committed = outcome
             .commit(
                 &self.store,
                 &self.request_id,
                 &self.reservation,
                 self.admitted,
+                response,
             )
             .await?;
         self.completed.store(true, Ordering::Release);
+        if !committed {
+            return Err("request missing or already settled".into());
+        }
         self.events.publish(crate::events::REQUESTS_CHANGED);
         if let Some(observer) = &self.observer {
-            observer.observe(&self.request_id, status);
+            observer.observe(&self.request_id, outcome.status);
         }
         Ok(())
     }
@@ -172,6 +280,7 @@ struct Outcome<'a> {
     cost_micros: Option<i64>,
     latency_ms: i64,
     streaming_attempt: bool,
+    realtime: Option<Box<crate::realtime::Settlement>>,
 }
 
 impl Outcome<'_> {
@@ -181,17 +290,19 @@ impl Outcome<'_> {
         id: &str,
         reservation: &str,
         admitted: bool,
+        response: Option<crate::database::DatabaseTransaction<'_>>,
     ) -> Result<bool, String> {
-        let mut tx = store
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(|e| e.to_string())?;
-        let usage = self
-            .input_tokens
-            .checked_add(self.output_tokens)
-            .and_then(|n| i64::try_from(n).ok())
-            .ok_or("invalid actual usage")?;
+        let mut tx = match response {
+            Some(tx) => tx,
+            None => store
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| e.to_string())?,
+        };
+        let input = i64::try_from(self.input_tokens).map_err(|_| "invalid actual usage")?;
+        let output = i64::try_from(self.output_tokens).map_err(|_| "invalid actual usage")?;
+        let usage = input.checked_add(output).ok_or("invalid actual usage")?;
         if !Store::settle_quota_tx(
             &mut tx,
             reservation,
@@ -226,10 +337,15 @@ impl Outcome<'_> {
             self.latency_ms,
         )
         .await?;
+        if let Some(realtime) = &self.realtime {
+            realtime.finish_on(&mut tx, id).await?;
+        }
         if self.streaming_attempt {
             sqlx::query(
-                "UPDATE attempts SET status = 'cancelled' WHERE request_id = ? AND status = 'streaming'",
+                "UPDATE attempts SET status = 'cancelled', input_tokens = ?, output_tokens = ? WHERE request_id = ? AND status = 'streaming'",
             )
+            .bind(input)
+            .bind(output)
             .bind(id)
             .execute(&mut tx)
             .await
@@ -246,14 +362,7 @@ impl Drop for RequestGuard {
             return;
         }
         let admitted = self.admitted;
-        let outcome = Outcome {
-            status: "cancelled",
-            input_tokens: 0,
-            output_tokens: 0,
-            cost_micros: None,
-            latency_ms: self.elapsed_ms(),
-            streaming_attempt: self.streaming_attempt,
-        };
+        let outcome = self.pending_outcome();
         let store = self.store.clone();
         let request_id = self.request_id.clone();
         let reservation = self.reservation.clone();
@@ -263,20 +372,30 @@ impl Drop for RequestGuard {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _activity = activity;
-                match outcome
-                    .commit(&store, &request_id, &reservation, admitted)
-                    .await
-                {
+                // On cancellation this can be the first settlement attempt.
+                // Retry the same snapshot and reservation only on write failure.
+                let commit = || outcome.commit(&store, &request_id, &reservation, admitted, None);
+                let mut result = commit().await;
+                if outcome.realtime.is_some() {
+                    for delay_ms in [50, 200] {
+                        if result.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        result = commit().await;
+                    }
+                }
+                match result {
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(cause) => {
-                        eprintln!("request cancellation failed for {request_id}: {cause}");
+                        eprintln!("request settlement failed for {request_id}: {cause}");
                         return;
                     }
                 }
                 events.publish(crate::events::REQUESTS_CHANGED);
                 if let Some(observer) = observer {
-                    observer.observe(&request_id, "cancelled");
+                    observer.observe(&request_id, outcome.status);
                 }
             });
         }

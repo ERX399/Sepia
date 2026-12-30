@@ -14,6 +14,9 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+#[path = "support/multipart.rs"]
+mod multipart;
+
 #[derive(Clone, Default)]
 struct Hits(Arc<Mutex<Vec<(String, String)>>>);
 
@@ -96,15 +99,23 @@ async fn upstream() -> (SocketAddr, Hits) {
                 )
                     .into_response();
             }
-            if path.ends_with("/audio/transcriptions") {
+            if path.ends_with("/audio/transcriptions")
+                || path.ends_with("/audio/translations")
+                || path.ends_with("/images/edits")
+            {
                 assert!(
                     content_type.starts_with("multipart/form-data"),
                     "multipart content type must be forwarded: {content_type}"
                 );
                 let text = String::from_utf8_lossy(&body);
                 assert!(text.contains("whisper-1"), "model field forwarded");
+                let data = if path.ends_with("/images/edits") {
+                    b"FAKEIMAGE"
+                } else {
+                    b"FAKEAUDIO"
+                };
                 assert!(
-                    body.windows(9).any(|w| w == b"FAKEAUDIO"),
+                    body.windows(data.len()).any(|w| w == data),
                     "file bytes forwarded"
                 );
                 return axum::Json(json!({"text":"hello"})).into_response();
@@ -753,12 +764,11 @@ async fn terminal_upstream_error_passes_through_verbatim() {
 }
 
 #[tokio::test]
-async fn multipart_transcription_forwards_model_and_file() {
-    let (upstream, _hits) = upstream().await;
+async fn multipart_uploads_only_forward_model_and_file_after_clean_eof() {
+    let (upstream, hits) = upstream().await;
     let directory = tempfile::tempdir().unwrap();
-    let store = Store::connect(&directory.path().join("multipart.db"))
-        .await
-        .unwrap();
+    let path = directory.path().join("multipart.db");
+    let store = Store::connect(&path).await.unwrap();
     let keys = KeyStore::testing();
     let provider = store
         .create_provider(
@@ -779,28 +789,66 @@ async fn multipart_transcription_forwards_model_and_file() {
         .unwrap();
     default_route(&store, vec![(provider.id, "whisper-1".into())]).await;
     let plaintext = client_key(&store, vec!["*".into()]).await;
-    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
     let client = reqwest::Client::new();
 
-    let form = reqwest::multipart::Form::new()
-        .text("model", "aux-route")
-        .part(
-            "file",
-            reqwest::multipart::Part::bytes(b"FAKEAUDIO".to_vec())
-                .file_name("clip.wav")
-                .mime_str("audio/wav")
-                .unwrap(),
+    let audio = ("file", "clip.wav", "audio/wav", "FAKEAUDIO");
+    let image = ("image", "edit.png", "image/png", "FAKEIMAGE");
+    let routes = [
+        ("audio/transcriptions", audio),
+        ("audio/translations", audio),
+        ("images/edits", image),
+    ];
+    let post = |route: &str| {
+        client
+            .post(format!("http://{address}/v1/{route}"))
+            .bearer_auth(&plaintext)
+    };
+    let router = sepia_gateway::auxiliary::router().with_state(state);
+    for (route, (name, file, mime, data)) in routes {
+        let fields = format!(
+            "--upload\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\naux-route\
+             \r\n--upload\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{file}\"\
+             \r\nContent-Type: {mime}\r\n\r\n{data}"
         );
-    let response = client
-        .post(format!("http://{address}/v1/audio/transcriptions"))
-        .bearer_auth(&plaintext)
-        .multipart(form)
-        .send()
+        multipart::assert_rejections(
+            router.clone(),
+            post(route),
+            fields.into_bytes(),
+            "model is required",
+        )
+        .await;
+    }
+    assert!(hits.0.lock().unwrap().is_empty());
+    assert!(store.requests().await.unwrap().is_empty());
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
         .await
         .unwrap();
-    assert_eq!(response.status(), 200);
-    let body: Value = response.json().await.unwrap();
-    assert_eq!(body["text"], "hello");
+    let attempts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attempts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(attempts, 0);
+
+    for (index, (route, (name, file, mime, data))) in routes.into_iter().enumerate() {
+        let form = reqwest::multipart::Form::new()
+            .text("model", "aux-route")
+            .part(
+                name,
+                reqwest::multipart::Part::bytes(data.as_bytes())
+                    .file_name(file)
+                    .mime_str(mime)
+                    .unwrap(),
+            );
+        let response = post(route).multipart(form).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["text"], "hello");
+        let calls = hits.0.lock().unwrap();
+        assert_eq!(calls.len(), index + 1);
+        assert_eq!(calls[index].0, format!("/v1/{route}"));
+    }
 }
 
 #[tokio::test]
@@ -1657,4 +1705,272 @@ async fn unlimited_auxiliary_terminates_on_an_all_unsupported_round() {
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].status, "retry");
     assert_eq!(requests[0].status, "failed");
+}
+
+mod privacy {
+    use super::*;
+    use axum::http::StatusCode;
+    use sepia_gateway::observability::RequestRecord;
+
+    struct Observed {
+        response: reqwest::Response,
+        sent: Vec<String>,
+        record: RequestRecord,
+        bodies: Option<(String, Option<String>)>,
+    }
+
+    async fn send(
+        action: Option<&str>,
+        log: bool,
+        path: &str,
+        body: &str,
+        replies: &[u16],
+    ) -> Observed {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let replies = replies.to_vec();
+        let observed = sent.clone();
+        let binary = path == "audio/speech";
+        let upstream = serve(Router::new().fallback(move |body: String| {
+            let mut calls = observed.lock().unwrap();
+            let status = StatusCode::from_u16(replies[calls.len()]).unwrap();
+            calls.push(body.clone());
+            async move {
+                if binary {
+                    return vec![1_u8, 2, 3].into_response();
+                }
+                let value: Value = serde_json::from_str(&body).unwrap();
+                (status, axum::Json(json!({"message":value["input"]}))).into_response()
+            }
+        }))
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&directory.path().join("privacy.db"))
+            .await
+            .unwrap();
+        let mut candidates = Vec::new();
+        for model in ["vector", "fallback"] {
+            let provider = store
+                .create_provider(
+                    NewProvider {
+                        name: model.into(),
+                        protocol: ProviderProtocol::OpenAI,
+                        endpoint: format!("http://{upstream}/v1"),
+                        models: vec![model.into()],
+                        plugin_id: None,
+                        mode: "single".into(),
+                        rewrite: Default::default(),
+                    },
+                    &uuid::Uuid::new_v4().to_string(),
+                    &[],
+                    &KeyStore::testing(),
+                )
+                .await
+                .unwrap();
+            candidates.push((provider.id, model.into()));
+        }
+        default_route(&store, candidates).await;
+        store
+            .set_settings_batch(&std::collections::HashMap::from([
+                ("privacy_enabled".into(), json!(action.is_some())),
+                ("privacy_action".into(), json!(action.unwrap_or("redact"))),
+                ("privacy_kinds".into(), json!(["email", "account"])),
+                (
+                    "privacy_custom_rules".into(),
+                    json!([
+                        {"kind":"email","pattern":"marigold"},
+                        {"kind":"account","pattern":"^(4242[.]00|7{30})$"}
+                    ]),
+                ),
+                ("log_bodies".into(), json!(log)),
+                ("max_attempts".into(), json!(2)),
+            ]))
+            .await
+            .unwrap();
+        let client = client_key(&store, vec!["vector".into()]).await;
+        let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+        let response = reqwest::Client::new()
+            .post(format!("http://{address}/v1/{path}"))
+            .bearer_auth(client)
+            .body(body.to_owned())
+            .send()
+            .await
+            .unwrap();
+        let mut requests = store.requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let record = requests.pop().unwrap();
+        let bodies = store.request_bodies(&record.id).await.unwrap();
+        let sent = sent.lock().unwrap().clone();
+        Observed {
+            response,
+            sent,
+            record,
+            bodies,
+        }
+    }
+
+    const INPUT: &str = r#"{ "model": "vector", "input": "marigold" }"#;
+
+    #[tokio::test]
+    async fn block_precedes_body_logging_and_attempts() {
+        let result = send(Some("block"), true, "embeddings", INPUT, &[200]).await;
+        assert_eq!(result.response.status(), 400);
+        assert!(!result.response.text().await.unwrap().contains("marigold"));
+        assert_eq!(result.record.status, "denied");
+        assert_eq!(
+            result.record.privacy,
+            Some(json!({"decision":"block","findings":{"email":1}}))
+        );
+        assert!(result.sent.is_empty());
+        assert!(result.bodies.is_none());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_json_cannot_forward_or_log_uninspected_fields() {
+        let body = r#"{"model":"vector","input":[{"text":"marigold","te\u0078t":"other"}]}"#;
+        for action in ["warn", "block", "redact"] {
+            let result = send(Some(action), true, "embeddings", body, &[200]).await;
+            assert_eq!(result.response.status(), 400);
+            assert!(result.record.privacy.is_none());
+            assert!(result.sent.is_empty());
+            assert!(result.bodies.is_none());
+        }
+        let result = send(None, true, "embeddings", body, &[200]).await;
+        assert_eq!(result.response.status(), 200);
+        assert!(result.record.privacy.is_none());
+        assert_eq!(result.sent, [body]);
+        assert_eq!(result.bodies.unwrap().0, body);
+    }
+
+    #[tokio::test]
+    async fn original_numbers_are_checked_before_logging_and_forwarding() {
+        for body in [
+            r#"{"model":"vector","input":[1],"metadata":{"input":4242.00}}"#,
+            r#"{"model":"vector","input":["text",777777777777777777777777777777]}"#,
+        ] {
+            let result = send(Some("warn"), true, "embeddings", body, &[200]).await;
+            assert_eq!(result.response.status(), 200);
+            assert_eq!(
+                result.response.headers()["x-sepia-privacy-warning"],
+                "accountx1"
+            );
+            assert_eq!(
+                result.record.privacy,
+                Some(json!({"decision":"warn","findings":{"account":1}}))
+            );
+            assert_eq!(result.sent, [body]);
+            assert!(result.bodies.is_none());
+
+            for action in ["block", "redact"] {
+                let result = send(Some(action), true, "embeddings", body, &[200]).await;
+                assert_eq!(result.response.status(), 400);
+                assert_eq!(
+                    result.record.privacy,
+                    Some(json!({"decision":"block","findings":{"account":1}}))
+                );
+                assert!(result.sent.is_empty());
+                assert!(result.bodies.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn redact_once_before_logging_model_rewrite_and_failover() {
+        let result = send(Some("redact"), true, "embeddings", INPUT, &[500, 200]).await;
+        assert_eq!(result.response.status(), 200);
+        assert_eq!(
+            result.record.privacy,
+            Some(json!({"decision":"redact","findings":{"email":1}}))
+        );
+        let (logged, reply) = result.bodies.unwrap();
+        assert!(!logged.contains("marigold"));
+        let checked: Value = serde_json::from_str(&logged).unwrap();
+        assert_eq!(checked["model"], "vector");
+        assert!(checked["input"].as_str().unwrap().starts_with("<email_"));
+        assert_eq!(result.sent.len(), 2);
+        for (body, model) in result.sent.iter().zip(["vector", "fallback"]) {
+            let value: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(value["model"], model);
+            assert_eq!(value["input"], checked["input"]);
+        }
+        let reply: Value = serde_json::from_str(&reply.unwrap()).unwrap();
+        assert_eq!(reply["message"], checked["input"]);
+        assert_eq!(result.response.json::<Value>().await.unwrap(), reply);
+    }
+
+    #[tokio::test]
+    async fn redact_before_truncating_the_request_log() {
+        let body = json!({"model":"vector","input":format!("marigold {}", "a".repeat(1024*1024))});
+        let result = send(
+            Some("redact"),
+            true,
+            "embeddings",
+            &body.to_string(),
+            &[200],
+        )
+        .await;
+        assert_eq!(result.response.status(), 200);
+        let (logged, _) = result.bodies.unwrap();
+        assert!(logged.contains("[truncated"));
+        assert!(logged.contains("<email_"));
+        assert!(!logged.contains("marigold"));
+        assert!(result.sent[0].len() > logged.len());
+        assert!(!result.sent[0].contains("marigold"));
+    }
+
+    #[tokio::test]
+    async fn warn_keeps_input_and_header_but_omits_echoes_from_logs() {
+        for (path, replies, status) in [
+            ("embeddings", &[200][..], 200),
+            ("audio/speech", &[200][..], 200),
+            ("embeddings", &[400][..], 400),
+            ("embeddings", &[500, 500][..], 503),
+        ] {
+            let result = send(Some("warn"), true, path, INPUT, replies).await;
+            assert_eq!(result.response.status(), status);
+            assert_eq!(
+                result.response.headers()["x-sepia-privacy-warning"],
+                "emailx1"
+            );
+            assert_eq!(
+                result.record.privacy,
+                Some(json!({"decision":"warn","findings":{"email":1}}))
+            );
+            assert!(result.bodies.is_none());
+            assert!(
+                result
+                    .record
+                    .errors
+                    .iter()
+                    .all(|error| !error.contains("marigold"))
+            );
+            assert_eq!(result.sent.len(), replies.len());
+            for body in result.sent {
+                let value: Value = serde_json::from_str(&body).unwrap();
+                assert_eq!(value["input"], "marigold");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn logging_and_privacy_switches_are_independent() {
+        for (action, input) in [
+            (None, INPUT),
+            (Some("redact"), r#"{ "model":"vector", "input":[1,2] }"#),
+            (
+                Some("redact"),
+                r#"{ "model":"vector", "in\u0070ut" : [[4242.00]] }"#,
+            ),
+            (Some("redact"), r#"{ "model":"vector", "input":"a\":b" }"#),
+        ] {
+            let result = send(action, true, "embeddings", input, &[200]).await;
+            assert_eq!(result.response.status(), 200);
+            assert!(result.record.privacy.is_none());
+            assert_eq!(result.bodies.unwrap().0, input);
+            assert_eq!(result.sent, [input]);
+        }
+        let result = send(Some("redact"), false, "embeddings", INPUT, &[200]).await;
+        assert_eq!(result.response.status(), 200);
+        assert!(!result.sent[0].contains("marigold"));
+        assert!(result.bodies.is_none());
+    }
 }

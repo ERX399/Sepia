@@ -1,5 +1,5 @@
 import { plazaSyncReportPhase } from '../plazaSyncReportPhase'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpRight,
   AudioLines,
@@ -58,6 +58,12 @@ import { currencyCode } from '../display-format.ts'
 
 const METADATA_SYNC_PATH = '/api/v1/models/metadata/sync'
 const metadataSyncRunning = (job: MetadataSyncJob) => job.phase === 'fetching' || job.phase === 'writing'
+type SyncState = {
+  id: number
+  phase: 'idle' | 'request' | 'polling' | 'refreshing' | 'stale'
+  job: MetadataSyncJob | null
+}
+
 const kindIcons: Record<PlazaKind, typeof MessageSquareText> = {
   chat: MessageSquareText,
   image: ImageIcon,
@@ -208,9 +214,14 @@ export function PlazaView() {
   const [tab, setTab] = useState<'models' | 'providers'>('models')
   const [catalog, setCatalog] = useState<CatalogResponse | null>(null)
   const [loadError, setLoadError] = useState('')
-  const [syncJob, setSyncJob] = useState<MetadataSyncJob | null>(null)
-  const [syncStarting, setSyncStarting] = useState(false)
-  const [syncWarnings, setSyncWarnings] = useState<string[]>([])
+  const syncId = useRef(0)
+  const [sync, setSync] = useState<SyncState>({ id: 0, phase: 'idle', job: null })
+  const syncJob = sync.job
+  const syncWarnings = syncJob?.result?.warnings ?? []
+  const syncActive = sync.phase !== 'idle' && sync.phase !== 'stale'
+  const reporter = useRef({ t, notify })
+  useLayoutEffect(() => { reporter.current = { t, notify } }, [t, notify])
+  useLayoutEffect(() => () => { ++syncId.current }, [])
   const [query, setQuery] = useState('')
   const [kind, setKind] = useState<'all' | PlazaKind>('all')
   const [groupId, setGroupId] = useState('all')
@@ -253,21 +264,27 @@ export function PlazaView() {
     settings.normalizePrefixes, settings.normalizeSuffixes, settings.normalizeMappings,
   ])
 
-  // Reports how a metadata sync ended, once: an applied catalog gives the same
-  // summary as before and re-reads the lists it changed, anything else says why.
-  const settleMetadataSync = async (job: MetadataSyncJob) => {
+  // A completed write survives a failed read. Retry only the affected lists,
+  // leaving the catalog's own loading and retry state independent.
+  const refreshMetadata = async (job: MetadataSyncJob) => {
     const result = job.result
-    const phase = plazaSyncReportPhase(job.phase, result)
-    if (phase === 'cancelled') {
-      notify(t('plazaSyncCancelled'))
+    if (!result) return
+    const id = ++syncId.current
+    setSync({ id, phase: 'refreshing', job })
+    let committed: boolean
+    try {
+      committed = await refresh(undefined, ['providers', 'routes'], { background: true })
+    } catch (cause) {
+      if (id !== syncId.current) return
+      const expired = cause instanceof ApiError && cause.status === 401
+      setSync({ id, phase: expired ? 'idle' : 'stale', job })
       return
     }
-    if (phase !== 'done' || !result) {
-      notify(job.error || t('plazaSyncFailed'))
-      return
-    }
+    if (id !== syncId.current) return
+    setSync({ id, phase: committed ? 'idle' : 'stale', job })
+    if (!committed) return
+    const { notify, t } = reporter.current
     const warnings = result.warnings ?? []
-    setSyncWarnings(warnings)
     const summary =
       result.prices_filled > 0
         ? `${t('plazaSyncDone', { count: result.count })} ${t('plazaSyncPricesFilled', {
@@ -279,66 +296,59 @@ export function PlazaView() {
         ? `${summary} · ${t('plazaSyncDegraded', { count: warnings.length })}`
         : summary,
     )
-    await refresh(undefined, ['providers', 'routes'])
   }
-  // The polling effect outlives renders; it settles through the latest reporter.
-  const settleMetadataSyncRef = useRef(settleMetadataSync)
-  settleMetadataSyncRef.current = settleMetadataSync
-  // Follows a job: a running one keeps being read, one that already ended is reported now.
-  const trackMetadataSync = (job: MetadataSyncJob) => {
-    setSyncJob(job)
-    const running = metadataSyncRunning(job)
-    if (!running) void settleMetadataSyncRef.current(job)
-    return running
-  }
-  const syncMetadata = async () => {
-    setSyncStarting(true)
-    setSyncWarnings([])
-    try {
-      // The gateway runs the sync as a job: the request answers at once and
-      // the effect below follows the per-source progress. A gateway older
-      // than the job answers with the result itself.
-      const answer = await api<ApiMetadataSyncJob | ApiMetadataSyncResult>(METADATA_SYNC_PATH, { method: 'POST' })
-      trackMetadataSync(mapMetadataSyncAnswer(answer))
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setSyncStarting(false)
+  const trackMetadataSync = (id: number, job: MetadataSyncJob) => {
+    if (id !== syncId.current) return false
+    if (metadataSyncRunning(job)) {
+      setSync({ id, phase: 'polling', job })
+      return true
     }
+    const phase = plazaSyncReportPhase(job.phase, job.result)
+    if (phase === 'done' && job.result) {
+      void refreshMetadata(job)
+    } else {
+      setSync({ id: ++syncId.current, phase: 'idle', job })
+      const { notify, t } = reporter.current
+      notify(phase === 'cancelled' ? t('plazaSyncCancelled') : job.error || t('plazaSyncFailed'))
+    }
+    return false
   }
-  const cancelMetadataSync = async () => {
-    setSyncStarting(true)
+  const requestMetadataSync = async (method: 'POST' | 'DELETE') => {
+    // A DELETE retires an outstanding status GET immediately, even before
+    // React commits the disabled button and cleans up the polling effect.
+    if (method === 'DELETE' && sync.id !== syncId.current) return
+    const job = method === 'DELETE' ? syncJob : null
+    const id = ++syncId.current
+    setSync({ id, phase: 'request', job })
     try {
-      trackMetadataSync(mapMetadataSyncJob(await api<ApiMetadataSyncJob>(METADATA_SYNC_PATH, { method: 'DELETE' })))
+      const answer = await api<ApiMetadataSyncJob | ApiMetadataSyncResult>(METADATA_SYNC_PATH, { method })
+      trackMetadataSync(id, mapMetadataSyncAnswer(answer))
     } catch (cause) {
-      notify(cause instanceof ApiError && cause.status === 409
+      if (id !== syncId.current) return
+      setSync({ id, phase: job ? 'polling' : 'idle', job })
+      const { notify, t } = reporter.current
+      notify(job && cause instanceof ApiError && cause.status === 409
         ? t('syncCancelConflict')
         : cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      setSyncStarting(false)
     }
   }
-  const metadataSyncFollowed = syncJob !== null && metadataSyncRunning(syncJob)
-  // Busy while the request that starts (or cancels) the job is in flight and
-  // while the job itself runs.
-  const syncActive = syncStarting || metadataSyncFollowed
   useEffect(() => {
-    // Pause during DELETE so a conflict resumes with a fresh status read.
-    if (!metadataSyncFollowed || syncStarting) return
+    if (sync.phase !== 'polling') return
+    const { id } = sync
     return pollSyncJob(
       async () => {
         const job = await api<ApiMetadataSyncJob | null>(METADATA_SYNC_PATH)
         return job && mapMetadataSyncJob(job)
       },
-      trackMetadataSync,
+      job => trackMetadataSync(id, job),
       () => {
-        setSyncJob(null)
+        if (id !== syncId.current) return
+        setSync({ id: ++syncId.current, phase: 'idle', job: null })
+        const { notify, t } = reporter.current
         notify(t('syncStatusUnavailable'))
       },
     )
-    // `trackMetadataSync` only sets state and calls the ref above.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [metadataSyncFollowed, syncStarting])
+  }, [sync.id, sync.phase])
 
   const groupLabel = (id: string) =>
     id === 'official'
@@ -367,6 +377,11 @@ export function PlazaView() {
   )
   const pageSize = layout === 'grid' ? 48 : 60
   const modelPage = paginateFamilies(visible, page, pageSize)
+  // Keep a later catalog expansion from restoring a page that disappeared.
+  useEffect(() => {
+    if (page !== modelPage.page) setPage(modelPage.page)
+  }, [page, modelPage.page])
+
   // Vendor mode keeps the family pagination and only inserts one heading per
   // vendor in front of that vendor's families, so page size stays stable.
   const gridItems = useMemo(() => {
@@ -446,7 +461,7 @@ export function PlazaView() {
         title={t('plaza')}
         description={t('plazaSubtitle')}
         action={tab === 'models' && session?.can_edit && (
-          <button type="button" className="button secondary plaza-sync" onClick={syncMetadata} disabled={syncActive}>
+          <button type="button" className="button secondary plaza-sync" onClick={() => void requestMetadataSync('POST')} disabled={syncActive}>
             <RefreshCw size={15} className={syncActive ? 'spin' : ''} />
             {t('plazaSyncMetadata')}
           </button>
@@ -457,7 +472,7 @@ export function PlazaView() {
         <div className="plaza-sync-progress" role="status">
           <div className="plaza-sync-progress-head">
             <span>{t(syncJob.phase === 'writing' ? 'plazaSyncWriting' : 'plazaSyncFetching')}</span>
-            <button type="button" className="button secondary plaza-sync-cancel" onClick={cancelMetadataSync} disabled={syncStarting}>
+            <button type="button" className="button secondary plaza-sync-cancel" onClick={() => void requestMetadataSync('DELETE')} disabled={sync.phase === 'request'}>
               {t('plazaSyncCancel')}
             </button>
           </div>
@@ -473,6 +488,22 @@ export function PlazaView() {
               </li>
             ))}
           </ul>
+        </div>
+      )}
+
+      {sync.phase === 'stale' && syncJob && (
+        <div className="empty-state glass-panel plaza-load-error" role="alert">
+          <strong>{t('plazaSyncRefreshFailed')}</strong>
+          <button
+            type="button"
+            className="button secondary"
+            onClick={() => {
+              if (sync.id === syncId.current) void refreshMetadata(syncJob)
+            }}
+          >
+            <RefreshCw size={14} />
+            {t('plazaRetry')}
+          </button>
         </div>
       )}
 

@@ -122,7 +122,7 @@ curl http://127.0.0.1:5000/api/v1/auth/status
 
 打开 [http://127.0.0.1:5000](http://127.0.0.1:5000)，按页面显示的初始化令牌设置至少 8 位的管理员密码并完成登录。命名卷 `sepia-data` 在容器替换后保留数据库与初始化状态。
 
-也可以直接运行镜像（版本标签示例：`ghcr.io/lingyuins/sepia:v0.3.9`、`lingyuins/sepia:0.3.9`）：
+也可以直接运行镜像（版本标签示例：`ghcr.io/lingyuins/sepia:v0.3.10`、`lingyuins/sepia:0.3.10`）：
 
 ```sh
 docker pull ghcr.io/lingyuins/sepia:latest
@@ -176,7 +176,7 @@ GitHub Release 为 Windows x64、Linux x64 和 Linux ARM64 提供 `.tar.gz` 及�
 
 Compose 将端口仅绑定到本机回环地址，并要求在 `.env` 中提供 `SEPIA_MASTER_KEY`（密钥与数据分离，推荐）。直接 `docker run` 可以不传该变量：容器内没有持久 OS Keyring，网关会自动生成主密钥并持久化到数据卷内的 `master-key` 文件（0600 权限），重启后继续使用，不会丢失。此时密钥与加密数据同在一个卷中，请保护并备份整个 `sepia-data` 卷；显式设置 `SEPIA_MASTER_KEY` 则密钥与数据分离，更安全，但必须与卷一起备份且不能轮换——丢失或更换主密钥会使已有上游凭据无法解密。已有桌面条目和 OS Keyring 密钥不会自动迁入容器。
 
-远程或局域网部署必须使用 HTTPS 反向代理，设置 `SEPIA_TRUSTED_PROXY=true`，并在容器环境中移除 `SEPIA_HTTP_LOOPBACK_COOKIE`，使管理员 Cookie 保持 `Secure`。不要把容器的 5000 端口直接暴露到不受信网络。镜像不内置主密钥、管理员密码、初始化令牌或供应商凭据。
+远程或局域网部署必须使用 HTTPS 反向代理，设置 `SEPIA_TRUSTED_PROXY=true`，并在容器环境中移除 `SEPIA_HTTP_LOOPBACK_COOKIE`，使管理员 Cookie 保持 `Secure`。不要把未启用 HTTPS 的网关端口直接暴露到不受信网络。镜像不内置主密钥、管理员密码、初始化令牌或供应商凭据。
 
 开启 `SEPIA_TRUSTED_PROXY=true` 后，网关按 `X-Forwarded-For`（取最左侧合法地址，缺失时回退 `X-Real-IP`）识别真实客户端 IP，请求记录的 `client_ip` 与客户端密钥的 IP 白名单都按它判定；关闭时忽略这些请求头，只使用 TCP 直连地址。仅在网关前确有受信代理时开启，直接暴露端口时开启会允许客户端伪造来源 IP。Docker 自身的 `-p` 端口映射不会附加转发头，记录的仍是桥接网关地址；需要真实 IP 时请在容器前部署 nginx / Caddy 等转发 `X-Forwarded-For` 的代理。**代理必须覆写（而非追加）转发头**：网关取最左侧地址，若代理把客户端自带的 `X-Forwarded-For` 原样保留在左侧（如 nginx 默认的 `$proxy_add_x_forwarded_for` 追加语义），客户端即可伪造来源 IP 绕过密钥 IP 白名单。nginx 应使用 `proxy_set_header X-Forwarded-For $remote_addr;`（Caddy 的 `reverse_proxy` 默认覆写，无需额外配置）。
 
@@ -210,7 +210,7 @@ vmess/vless/trojan/ss 节点由本机 sing-box 子进程提供回环 SOCKS5H 入
 | `SEPIA_BOOTSTRAP_TOKEN` | 为自动化部署显式指定一次性初始化令牌 |
 | `SEPIA_MASTER_KEY` | Base64 编码 32 字节生产主密钥；优先于 OS Keyring 与数据目录密钥文件，不能轮换；容器可选（缺省时自动生成并持久化到数据目录 `master-key`） |
 | `SEPIA_FRONTEND_DIR` | 可选的控制台构建目录绝对路径；容器已设置 |
-| `SEPIA_HTTP_LOOPBACK_COOKIE=true` | 仅允许 `0.0.0.0:5000` 的本机 HTTP 容器映射省略 `Secure`；远程部署必须移除 |
+| `SEPIA_HTTP_LOOPBACK_COOKIE=true` | 允许监听在 `0.0.0.0` 任意端口的本机/受信局域网 HTTP 容器映射省略 `Secure`；远程部署必须移除 |
 | `SEPIA_TRUSTED_PROXY=true` | 非回环监听所必需；由受信代理终止 TLS，并按 `X-Forwarded-For` / `X-Real-IP` 识别真实客户端 IP |
 | `SEPIA_DEV_INSECURE_KEYSTORE=1` | 仅 debug 构建使用文件测试密钥；禁止用于生产 |
 | `SEPIA_GATEWAY_URL` | Vite 开发代理目标，不是浏览器管理 API 的跨域地址 |
@@ -352,7 +352,7 @@ cargo run --release --manifest-path backend/Cargo.toml
 
 将客户端基础地址指向 Sepia，而不是上游供应商，并使用控制台创建的客户端密钥。
 
-网关发往上游的请求默认携带 `User-Agent: Sepia/<版本号>`（如 `Sepia/0.3.9`）；出站请求已通过改写规则或插件设置 User-Agent 时使用该值。客户端原始 User-Agent 单独记录在请求日志中，不会因默认出站头而丢失。
+网关发往上游的请求默认携带 `User-Agent: Sepia/<版本号>`（如 `Sepia/0.3.10`）；出站请求已通过改写规则或插件设置 User-Agent 时使用该值。客户端原始 User-Agent 单独记录在请求日志中，不会因默认出站头而丢失。
 
 ### OpenAI Chat Completions
 
@@ -751,7 +751,7 @@ curl http://127.0.0.1:5000/api/v1/auth/status
 
 Open [http://127.0.0.1:5000](http://127.0.0.1:5000), use the bootstrap token shown on the page to choose an administrator password of at least 8 characters, and sign in. The `sepia-data` named volume persists the database and initialization state across container replacements.
 
-You can also pull the image directly (version examples: `ghcr.io/lingyuins/sepia:v0.3.9`, `lingyuins/sepia:0.3.9`):
+You can also pull the image directly (version examples: `ghcr.io/lingyuins/sepia:v0.3.10`, `lingyuins/sepia:0.3.10`):
 
 ```sh
 docker pull ghcr.io/lingyuins/sepia:latest
@@ -805,7 +805,7 @@ Each package contains `README.md`, `LICENSE`, `bin/sepia-gateway[.exe]`, and `fr
 
 Compose binds the port only to the local loopback address and requires `SEPIA_MASTER_KEY` in `.env` (key kept separate from data, recommended). Plain `docker run` may omit it: containers have no persistent OS keyring, so the gateway generates a master key and persists it to the `master-key` file inside the data volume (mode 0600), reusing it across restarts. The key then lives beside the encrypted data — protect and back up the whole `sepia-data` volume. An explicit `SEPIA_MASTER_KEY` keeps key and data separate (more secure) but must be backed up with the volume and cannot be rotated: losing or changing the key makes existing upstream credentials undecryptable. Existing desktop data and OS-keyring keys are not imported automatically.
 
-For remote or LAN deployment, use an HTTPS reverse proxy, set `SEPIA_TRUSTED_PROXY=true`, and remove `SEPIA_HTTP_LOOPBACK_COOKIE` from the container environment so administrator cookies remain `Secure`. Do not expose port 5000 directly to untrusted networks. Images contain no master key, administrator password, bootstrap token, or provider credentials.
+For remote or LAN deployment, use an HTTPS reverse proxy, set `SEPIA_TRUSTED_PROXY=true`, and remove `SEPIA_HTTP_LOOPBACK_COOKIE` from the container environment so administrator cookies remain `Secure`. Do not expose an unencrypted gateway port directly to untrusted networks. Images contain no master key, administrator password, bootstrap token, or provider credentials.
 
 With `SEPIA_TRUSTED_PROXY=true` the gateway resolves the real client IP from `X-Forwarded-For` (leftmost valid address, falling back to `X-Real-IP`); the recorded `client_ip` and client-key IP whitelists both use it. When disabled these headers are ignored and the TCP peer stands. Enable it only when a trusted proxy really fronts the gateway — on a directly exposed port it lets clients spoof their source address. Docker's own `-p` publishing adds no forwarding headers, so the recorded IP stays the bridge gateway address; run nginx/Caddy (or another proxy that sets `X-Forwarded-For`) in front of the container to see real addresses. **The proxy must overwrite (not append) the forwarding header**: the gateway reads the leftmost address, so a proxy that keeps a client-supplied `X-Forwarded-For` on the left (e.g. nginx's default `$proxy_add_x_forwarded_for` append semantics) lets clients spoof their source IP and bypass key IP whitelists. Use `proxy_set_header X-Forwarded-For $remote_addr;` in nginx (Caddy's `reverse_proxy` overwrites by default).
 
@@ -829,7 +829,7 @@ Pools cover bound-provider inference, discovery and probes, plus default-pool pl
 | `SEPIA_BOOTSTRAP_TOKEN` | Explicit one-time bootstrap token for automation |
 | `SEPIA_MASTER_KEY` | Base64-encoded 32-byte production master key; takes precedence over the OS keyring and the data-directory key file and cannot be rotated; optional in containers (auto-generated and persisted to `master-key` in the data directory when unset) |
 | `SEPIA_FRONTEND_DIR` | Optional absolute path to the built console; set in the container image |
-| `SEPIA_HTTP_LOOPBACK_COOKIE=true` | Omits `Secure` only for a local HTTP container mapping on `0.0.0.0:5000`; must be removed for remote deployments |
+| `SEPIA_HTTP_LOOPBACK_COOKIE=true` | Omits `Secure` for local/trusted-LAN HTTP container mappings on any `0.0.0.0` port; must be removed for remote deployments |
 | `SEPIA_TRUSTED_PROXY=true` | Required for non-loopback listening; TLS terminates at a trusted proxy, whose `X-Forwarded-For` / `X-Real-IP` supply the client IP |
 | `SEPIA_DEV_INSECURE_KEYSTORE=1` | Debug builds only; uses a file test key and must never protect production secrets |
 | `SEPIA_GATEWAY_URL` | Vite development proxy target, not a cross-origin browser management API setting |
@@ -946,7 +946,7 @@ The console's System page shows the running gateway version, checks the latest G
 
 Point clients at Sepia instead of the upstream provider and use a client key created in the console.
 
-Outbound upstream requests carry a default `User-Agent: Sepia/<version>` (e.g. `Sepia/0.3.9`). An outbound User-Agent set by rewrite rules or plugins takes precedence; the client's original User-Agent is recorded separately in request logs.
+Outbound upstream requests carry a default `User-Agent: Sepia/<version>` (e.g. `Sepia/0.3.10`). An outbound User-Agent set by rewrite rules or plugins takes precedence; the client's original User-Agent is recorded separately in request logs.
 
 ### OpenAI Chat Completions
 

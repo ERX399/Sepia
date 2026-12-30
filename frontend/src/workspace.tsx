@@ -20,7 +20,7 @@ export function useLocale() {
 }
 
 export type ProviderKeyScope = { id: number; models: string[] | null; endpointId?: number }
-export type ProviderEndpoint = { id: number; endpoint: string; keys: ProviderKeyScope[] }
+export type ProviderEndpoint = { id: number; endpoint: string; endpointRequiresEdit?: boolean; keys: ProviderKeyScope[] }
 export type ProviderMonitor = {
   providerId: number
   enabled: boolean
@@ -52,6 +52,7 @@ export type Provider = {
   color: string
   enabled: boolean
   endpoint: string
+  endpointRequiresEdit?: boolean
   mode: 'single' | 'unified'
   endpoints: ProviderEndpoint[]
   group: string
@@ -115,6 +116,8 @@ export type Plugin = {
   status: string
   events: string[]
   permissions: string[]
+  httpOrigins?: string[]
+  httpOriginsInvalid?: boolean
   priority: number
   hasUi: boolean
   uiTitle: string

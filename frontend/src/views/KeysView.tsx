@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Clock3, Copy, KeyRound, Lock, Pencil, Plus, ShieldCheck, Trash2 } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
-import { api, cachedApi, keyCreateInput, keyEditDraft, keyInput } from '../api'
+import { api, cachedApi, keyCreateInput, keyEditDraft, keyInput, type ApiClientKey } from '../api'
 import { keyActions } from '../key-actions'
 import type { KeyPolicy, KeyPolicyDraft } from '../key-policy'
 import { formatRequestDateTime } from '../analytics'
@@ -31,15 +31,16 @@ export function KeysView() {
   const { canCopy, canManage, managedKey, copyTarget } = keyActions(session, clientKeys)
   const [copyingKeyId, setCopyingKeyId] = useState<number | null>(null)
   const nextInstance = useRef(0)
-  const [editor, setEditor] = useState<{ id: number | null; instance: number } | null>(null)
-  const openEditor = (id: number | null) => setEditor({ id, instance: ++nextInstance.current })
+  // Compare edits with the key at open, even if a refresh changes its enabled state.
+  const [editor, setEditor] = useState<{ original: ApiClientKey | null; instance: number } | null>(null)
+  const openEditor = (original: ApiClientKey | null) => setEditor({ original, instance: ++nextInstance.current })
   // A save can outlive its form, including a reopen of the same key.
   const closeEditor = useCallback(() => {
     setEditor((current) => current?.instance === editor?.instance ? null : current)
   }, [editor])
   const [deletingKeyId, setDeletingKeyId] = useState<number | null>(null)
-  const editingKey = managedKey(editor?.id ?? null)
-  const editorOpen = canManage && editor !== null && (editor.id === null || !!editingKey)
+  const editingKey = editor?.original
+  const editorOpen = canManage && editor !== null && (!editingKey || !!managedKey(editingKey.id))
   const deletingKey = managedKey(deletingKeyId)
   const copyingKey = copyTarget(copyingKeyId)
 
@@ -123,7 +124,7 @@ export function KeysView() {
   }, [usageRefresh])
 
   const createKey = async (policy: KeyPolicy) => {
-    if (!canManage || editor?.id !== null) return
+    if (!editorOpen || editingKey) return
     const body = keyCreateInput(policy, providers)
     await run(() =>
       api<{ id: number }>('/api/v1/keys', {
@@ -136,7 +137,7 @@ export function KeysView() {
   }
 
   const updateKey = async (policy: KeyPolicy) => {
-    if (!editingKey) return
+    if (!editorOpen || !editingKey) return
     const id = editingKey.id
     const body = keyInput(policy, editingKey, providers)
     await run(() =>
@@ -281,7 +282,7 @@ export function KeysView() {
                           <button
                             type="button"
                             className="icon-button"
-                            onClick={() => openEditor(key.id)}
+                            onClick={() => openEditor({ ...key })}
                             aria-label={t('editNamed', { name: key.name })}
                             title={t('editNamed', { name: key.name })}
                           >

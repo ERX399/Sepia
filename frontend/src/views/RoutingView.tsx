@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   ArrowDown,
@@ -607,10 +607,15 @@ export function RoutingView() {
   const [open, setOpen] = useState(false)
   const [deleting, setDeleting] = useState<RouteRule | null>(null)
   const [aiOpen, setAiOpen] = useState(false)
-  const [testing, setTesting] = useState<RouteRule | null>(null)
-  const [testResults, setTestResults] = useState<RouteTestResponse | null>(null)
-  const [testError, setTestError] = useState('')
-  const [testRunning, setTestRunning] = useState(false)
+  const testRequest = useRef<AbortController | null>(null)
+  const [test, setTest] = useState<{
+    route: RouteRule
+    running: boolean
+    results?: RouteTestResponse
+    error?: string
+  } | null>(null)
+  const testing = test?.route
+  const testRunning = test?.running
   const [query, setQuery] = useState('')
   const [selectedId, setSelectedId] = useState<number>()
   const octopus = settings.themeSkin === 'octopus'
@@ -685,23 +690,38 @@ export function RoutingView() {
     setEditing(null)
   }
 
+  useLayoutEffect(() => {
+    if (!canEdit) setTest(null)
+    return () => {
+      testRequest.current?.abort()
+      testRequest.current = null
+    }
+  }, [canEdit])
+
   const closeTest = () => {
-    setTesting(null)
-    setTestResults(null)
-    setTestError('')
+    testRequest.current?.abort()
+    testRequest.current = null
+    setTest(null)
   }
 
   const runRouteTest = async (route: RouteRule) => {
-    setTesting(route)
-    setTestResults(null)
-    setTestError('')
-    setTestRunning(true)
+    if (!canEdit) return
+    // Each attempt owns the whole dialog, even when reopening the same route.
+    testRequest.current?.abort()
+    const request = new AbortController()
+    testRequest.current = request
+    setTest({ route, running: true })
     try {
-      setTestResults(await api<RouteTestResponse>(`/api/v1/routes/${route.id}/test`, { method: 'POST' }))
+      const results = await api<RouteTestResponse>(`/api/v1/routes/${route.id}/test`, {
+        method: 'POST', signal: request.signal,
+      })
+      if (testRequest.current === request) setTest({ route, running: false, results })
     } catch (cause) {
-      setTestError(cause instanceof Error ? cause.message : String(cause))
+      if (testRequest.current === request) {
+        setTest({ route, running: false, error: cause instanceof Error ? cause.message : String(cause) })
+      }
     } finally {
-      setTestRunning(false)
+      if (testRequest.current === request) testRequest.current = null
     }
   }
 
@@ -709,6 +729,7 @@ export function RoutingView() {
     if (!canEdit) return
     const latest = queue.peek(route)
     const patch = typeof edit === 'function' ? edit(latest) : edit
+    if (!Object.keys(patch).length) return
     const next = { ...latest, ...patch }
     // Candidate edits may legally empty a route (update_route accepts zero
     // candidates); only strategy/weight edits go through the same guard.
@@ -990,8 +1011,8 @@ export function RoutingView() {
               {t('routeTestRunning')}
             </p>
           )}
-          {testError && <p className="route-test-error">{testError}</p>}
-          {testResults?.candidates.map((candidate, index) => (
+          {test?.error && <p className="route-test-error">{test.error}</p>}
+          {test?.results?.candidates.map((candidate, index) => (
             <div className="test-step" key={`${candidate.provider_id}-${candidate.model}-${index}`}>
               <span className="tabular">{index + 1}</span>
               <div>

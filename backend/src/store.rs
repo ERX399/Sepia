@@ -1773,6 +1773,9 @@ impl Store {
         if endpoints.is_empty() {
             return Err("at least one endpoint required".into());
         }
+        for endpoint in endpoints {
+            Self::validate_endpoint_userinfo(endpoint)?;
+        }
         let addresses: Vec<_> = endpoints
             .iter()
             .map(|endpoint| (None, endpoint.as_str()))
@@ -1900,7 +1903,46 @@ impl Store {
             }
         }
         self.check_provider_group(id, input.group).await?;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        // Reserve the SQLite writer before checking the original addresses so
+        // a concurrent commit cannot invalidate the snapshot before UPDATE.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(entry) = endpoints.and_then(|entries| entries.first())
+            && entry.endpoint.trim().is_empty()
+        {
+            // Only a single plugin address may be blank. Check the original
+            // binding and the retained row before either is overwritten,
+            // even when the client omitted the editor's redaction flag.
+            let rows = sqlx::query(
+                "SELECT p.endpoint AS primary_endpoint, p.plugin_id, e.id AS endpoint_id, e.endpoint
+                 FROM providers p LEFT JOIN provider_endpoints e ON e.provider_id = p.id
+                 WHERE p.id = ? ORDER BY e.position, e.id",
+            )
+            .bind(id)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let first = rows.first().ok_or("provider not found")?;
+            let plugin: Option<String> = first.get("plugin_id");
+            let retained = match entry.id {
+                Some(Some(id)) => rows
+                    .iter()
+                    .find(|row| row.get::<Option<i64>, _>("endpoint_id") == Some(id)),
+                Some(None) => None,
+                None => Some(first),
+            };
+            let primary: String = first.get("primary_endpoint");
+            let address = retained.and_then(|row| row.get::<Option<String>, _>("endpoint"));
+            for original in std::iter::once(primary).chain(address) {
+                if crate::updates::validate_provider_endpoint(&original, plugin.as_deref()).is_err()
+                {
+                    return Err("provider endpoint requires editing".into());
+                }
+            }
+        }
         Self::update_provider_tx(&mut tx, input).await?;
         for key_id in key_updates
             .iter()
@@ -2086,11 +2128,21 @@ impl Store {
         }
         Ok(())
     }
+    // Direct address writes lack plugin context. Leave scheme and empty
+    // address rules to the full configuration paths.
+    fn validate_endpoint_userinfo(endpoint: &str) -> Result<(), String> {
+        if let Ok(parsed) = url::Url::parse(endpoint.trim()) {
+            crate::updates::validate_http_userinfo(&parsed)?;
+        }
+        Ok(())
+    }
+
     pub async fn append_provider_endpoint(
         &self,
         provider_id: i64,
         endpoint: &str,
     ) -> Result<i64, String> {
+        Self::validate_endpoint_userinfo(endpoint)?;
         let position = sqlx::query(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM provider_endpoints WHERE provider_id = ?",
         )
@@ -3893,23 +3945,27 @@ impl Store {
     }
     pub async fn plugin_records(&self) -> Result<Vec<PluginRecord>, String> {
         let rows = sqlx::query("SELECT id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at FROM plugins ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let column_error = |e: sqlx::Error| e.to_string();
         rows.into_iter()
             .map(|row| {
                 Ok(PluginRecord {
-                    id: row.get("id"),
-                    name: row.get("name"),
-                    version: row.get("version"),
-                    enabled: row.get("enabled"),
-                    status: row.get("status"),
-                    manifest: serde_json::from_str(row.get("manifest"))
+                    id: row.try_get("id").map_err(column_error)?,
+                    name: row.try_get("name").map_err(column_error)?,
+                    version: row.try_get("version").map_err(column_error)?,
+                    enabled: row.try_get("enabled").map_err(column_error)?,
+                    status: row.try_get("status").map_err(column_error)?,
+                    manifest: serde_json::from_str(row.try_get("manifest").map_err(column_error)?)
                         .map_err(|e| e.to_string())?,
-                    config: serde_json::from_str(row.get("config")).map_err(|e| e.to_string())?,
-                    wasm: row.get("wasm"),
-                    ui_bundle: serde_json::from_str(row.get("ui_bundle"))
+                    config: serde_json::from_str(row.try_get("config").map_err(column_error)?)
                         .map_err(|e| e.to_string())?,
-                    sha256: row.get("sha256"),
-                    installed_at: row.get("installed_at"),
-                    updated_at: row.get("updated_at"),
+                    wasm: row.try_get("wasm").map_err(column_error)?,
+                    ui_bundle: serde_json::from_str(
+                        row.try_get("ui_bundle").map_err(column_error)?,
+                    )
+                    .map_err(|e| e.to_string())?,
+                    sha256: row.try_get("sha256").map_err(column_error)?,
+                    installed_at: row.try_get("installed_at").map_err(column_error)?,
+                    updated_at: row.try_get("updated_at").map_err(column_error)?,
                 })
             })
             .collect()
@@ -3922,11 +3978,34 @@ impl Store {
             .find(|record| record.id == id))
     }
     pub async fn insert_plugin(&self, record: &PluginRecord, replace: bool) -> Result<(), String> {
+        self.insert_plugin_checked(record, replace, None).await
+    }
+    pub(crate) async fn reviewed_plugin_is_enabled(
+        &self,
+        id: &str,
+        sha256: &str,
+    ) -> Result<bool, String> {
+        Ok(sqlx::query("SELECT 1 FROM plugins WHERE id = ? AND sha256 = ? AND enabled = 1 AND status <> 'uninstalling'")
+            .bind(id)
+            .bind(sha256)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some())
+    }
+    pub(crate) async fn insert_plugin_checked(
+        &self,
+        record: &PluginRecord,
+        replace: bool,
+        reviewed_sha256: Option<&str>,
+    ) -> Result<(), String> {
         let manifest = serde_json::to_string(&record.manifest).map_err(|e| e.to_string())?;
         let config = serde_json::to_string(&record.config).map_err(|e| e.to_string())?;
         let ui_bundle = serde_json::to_string(&record.ui_bundle).map_err(|e| e.to_string())?;
         if replace {
-            sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ?")
+            // A concurrent enable during validation must not activate an upgrade
+            // reviewed as disabled. The replacement inherits record.enabled.
+            let result = sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND (? OR (sha256 = ? AND enabled = ? AND status <> 'uninstalling'))")
                 .bind(&record.name)
                 .bind(&record.version)
                 .bind(&record.status)
@@ -3936,9 +4015,15 @@ impl Store {
                 .bind(&record.sha256)
                 .bind(&record.updated_at)
                 .bind(&record.id)
+                .bind(reviewed_sha256.is_none())
+                .bind(reviewed_sha256.unwrap_or_default())
+                .bind(record.enabled)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| e.to_string())?;
+            if reviewed_sha256.is_some() && result.rows_affected() == 0 {
+                return Err("plugin changed during installation, review it again".into());
+            }
         } else {
             sqlx::query("INSERT INTO plugins (id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(&record.id)
@@ -3958,6 +4043,22 @@ impl Store {
                 .map_err(|e| e.to_string())?;
         }
         Ok(())
+    }
+    // An upgrade can replace the package between the review check and this write.
+    pub(crate) async fn enable_reviewed_plugin(
+        &self,
+        id: &str,
+        sha256: &str,
+    ) -> Result<bool, String> {
+        let result = sqlx::query("UPDATE plugins SET enabled = ?, status = 'enabled', updated_at = ? WHERE id = ? AND sha256 = ? AND status <> 'uninstalling'")
+            .bind(true)
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .bind(sha256)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected() > 0)
     }
     pub async fn set_plugin_enabled(
         &self,
@@ -4074,6 +4175,25 @@ impl Store {
         sqlx::query("DELETE FROM plugin_secrets WHERE plugin_id = ? AND key = ?")
             .bind(plugin_id)
             .bind(key)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Expiry cleanup must not remove a replacement issued after the read.
+    pub(crate) async fn plugin_secret_delete_if_unchanged(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        nonce: &str,
+        ciphertext: &str,
+    ) -> Result<(), String> {
+        sqlx::query("DELETE FROM plugin_secrets WHERE plugin_id = ? AND key = ? AND nonce = ? AND ciphertext = ?")
+            .bind(plugin_id)
+            .bind(key)
+            .bind(nonce)
+            .bind(ciphertext)
             .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;

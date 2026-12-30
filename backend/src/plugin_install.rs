@@ -16,12 +16,35 @@ use serde::Serialize;
 
 use crate::{plugin::Package, server::AppState, store::PluginRecord};
 
+/// The installed package the console showed alongside the candidate.
+pub enum InstalledReview {
+    Unreviewed,
+    Absent,
+    Present { sha256: String, enabled: bool },
+}
+
+impl InstalledReview {
+    fn matches(&self, existing: Option<&PluginRecord>) -> bool {
+        match self {
+            Self::Unreviewed => true,
+            Self::Absent => existing.is_none(),
+            Self::Present { sha256, enabled } => existing.is_some_and(|record| {
+                record.sha256 == *sha256
+                    && record.enabled == *enabled
+                    && record.status != "uninstalling"
+            }),
+        }
+    }
+}
+
 /// Why a package was refused before its installation started.
 #[derive(Debug)]
 pub enum InstallRefusal {
     /// Another installation of this plugin is running in this process; the
     /// package is checked again once that one has stored its outcome.
     Busy,
+    /// The installed package or its enabled state changed after review.
+    ReviewChanged,
     /// The package does not fit the plugin as installed (a downgrade).
     Rejected(String),
     /// The installed plugin could not be read.
@@ -186,19 +209,19 @@ fn install_record(
 /// the one other consoles need.
 ///
 /// One installation of a plugin runs at a time. The installed record is read
-/// once the slot is claimed, so the package is checked against what an
-/// installation that finished meanwhile stored, never against the version
-/// the uploading console had seen; a package offered while one runs is
-/// refused rather than queued behind it.
+/// once the slot is claimed. Check the review against the very same record
+/// that determines whether the replacement will run a migration.
 pub async fn start_install(
     state: &AppState,
     parsed: Package,
+    review: InstalledReview,
 ) -> Result<Arc<PluginInstallJob>, InstallRefusal> {
     let plugin_id = parsed.manifest.id.clone();
     if !state.plugin_install_jobs.claim(&plugin_id) {
         return Err(InstallRefusal::Busy);
     }
     let prepared = match state.store.plugin(&plugin_id).await {
+        Ok(existing) if !review.matches(existing.as_ref()) => Err(InstallRefusal::ReviewChanged),
         Ok(existing) => {
             let previous_version = existing.as_ref().map(|record| record.version.clone());
             match install_record(existing, &parsed) {
@@ -218,7 +241,7 @@ pub async fn start_install(
     let job = Arc::new(PluginInstallJob {
         plugin_id,
         version: parsed.manifest.version.clone(),
-        from_version: previous_version.clone(),
+        from_version: previous_version,
         started_at: chrono::Utc::now().to_rfc3339(),
         progress: Progress {
             phase: "validating",
@@ -237,7 +260,7 @@ pub async fn start_install(
             &parsed.wasm,
             &record,
             replace,
-            previous_version.as_deref(),
+            &review,
         )
         .await;
         let done = outcome.is_ok();
@@ -262,16 +285,29 @@ async fn run(
     wasm: &[u8],
     record: &PluginRecord,
     replace: bool,
-    previous_version: Option<&str>,
+    review: &InstalledReview,
 ) -> Result<(), String> {
+    let reviewed_sha256 = match review {
+        InstalledReview::Present { sha256, .. } => Some(sha256.as_str()),
+        _ => None,
+    };
     job.set_phase("validating");
     state.plugins.read().await.validate_module(wasm)?;
     // The migration runs the NEW module against the installed record before
     // anything is stored: when it fails, the previous version stays active.
     if replace && record.enabled {
-        job.set_phase("migrating");
         let runtime = state.plugins.read().await;
         let selection = crate::plugin::host_http_client(state).await;
+        // Validation can take long enough for another administrator to disable the plugin.
+        if let Some(sha256) = reviewed_sha256
+            && !state
+                .store
+                .reviewed_plugin_is_enabled(&record.id, sha256)
+                .await?
+        {
+            return Err("plugin changed before migration, review it again".into());
+        }
+        job.set_phase("migrating");
         runtime
             .invoke_module(
                 &state.store,
@@ -280,14 +316,17 @@ async fn run(
                 record,
                 wasm,
                 "plugin.migrate",
-                serde_json::json!({"from_version": previous_version.unwrap_or_default()}),
+                serde_json::json!({"from_version": job.from_version.as_deref().unwrap_or_default()}),
                 None,
             )
             .await
             .map_err(|message| format!("plugin migration failed: {message}"))?;
     }
     job.set_phase("storing");
-    state.store.insert_plugin(record, replace).await?;
+    state
+        .store
+        .insert_plugin_checked(record, replace, reviewed_sha256)
+        .await?;
     job.set_phase("reloading");
     state.plugins.write().await.reload(&state.store).await
 }

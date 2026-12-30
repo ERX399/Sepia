@@ -333,6 +333,7 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
         .unwrap();
     assert_eq!(before[0]["auto_sync_models"], false);
     assert!(store.due_provider_model_syncs().await.unwrap().is_empty());
+    let before_toggle = store.config_version().await.unwrap();
     let enabled = client
         .put(format!("{base}/model-sync"))
         .header("cookie", &cookie)
@@ -341,6 +342,7 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
         .await
         .unwrap();
     assert_eq!(enabled.status(), 200);
+    assert_eq!(store.config_version().await.unwrap(), before_toggle + 1);
     assert_eq!(
         store.due_provider_model_syncs().await.unwrap(),
         vec![provider.id]
@@ -422,6 +424,83 @@ async fn provider_model_sync_reconciles_removed_and_matching_models() {
     );
     assert_eq!(provider_after.models, ["claude-new", "existing", "gpt-new"]);
     assert!(store.due_provider_model_syncs().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn provider_model_sync_advances_version_even_if_snapshot_refresh_fails() {
+    let upstream = serve(Router::new().route(
+        "/v1/models",
+        get(|| async { Json(json!({"data":[{"id":"gpt-new"}]})) }),
+    ))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("model-sync-refresh.db");
+    let store = Store::connect(&path).await.unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "catalog source".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["gpt-old".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "test-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let before = store.config_version().await.unwrap();
+    let mut events = state.events.subscribe();
+
+    // Break only the snapshot read, not the catalog write or new-model backfill.
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    // A replica can pull immediately on a new version. Check the sync status
+    // it would see at that point, not just the final state of the database.
+    sqlx::query("CREATE TABLE announced_status (status TEXT NOT NULL)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TRIGGER capture_status AFTER INSERT ON site_replication BEGIN \
+         INSERT INTO announced_status SELECT last_error FROM provider_model_sync; END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("ALTER TABLE provider_monitor RENAME TO hidden_provider_monitor")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let result = sepia_gateway::model_sync::sync_provider(&state, provider.id).await;
+    sqlx::query("ALTER TABLE hidden_provider_monitor RENAME TO provider_monitor")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result.unwrap_err(),
+        "models were saved but the runtime snapshot could not be refreshed"
+    );
+    assert_eq!(
+        store.provider(provider.id).await.unwrap().models,
+        ["gpt-new"]
+    );
+    assert_eq!(state.snapshots.get().providers[0].models, ["gpt-old"]);
+    assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+    assert!(events.is_empty());
+    assert_eq!(store.config_version().await.unwrap(), before + 1);
+    let announced: String = sqlx::query_scalar("SELECT status FROM announced_status")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(announced, "", "do not mirror a stale in-progress status");
 }
 
 #[tokio::test]
@@ -1019,6 +1098,7 @@ async fn manual_sync_runs_as_a_job_with_per_key_progress_and_can_be_cancelled() 
         provider.id
     );
 
+    let version = store.config_version().await.unwrap();
     // Before this process synced the provider there is no job to report.
     let idle: Value = client
         .get(&url)
@@ -1069,6 +1149,8 @@ async fn manual_sync_runs_as_a_job_with_per_key_progress_and_can_be_cancelled() 
     let again: Value = again.json().await.unwrap();
     assert_eq!(again["started_at"], started["started_at"]);
 
+    // Neither starting a job nor joining it commits a catalog.
+    assert_eq!(store.config_version().await.unwrap(), version);
     // Cancelling ends the job and leaves the catalog untouched.
     let cancelled = client
         .delete(&url)
@@ -1079,6 +1161,7 @@ async fn manual_sync_runs_as_a_job_with_per_key_progress_and_can_be_cancelled() 
     assert_eq!(cancelled.status(), axum::http::StatusCode::ACCEPTED);
     let job = wait_for_job(&client, &url, &cookie, |job| job["phase"] != "running").await;
     assert_eq!(job["phase"], "cancelled");
+    assert_eq!(store.config_version().await.unwrap(), version);
     assert_eq!(job["keys"][0]["state"], "cancelled");
     assert_eq!(job["result"], Value::Null);
     assert_eq!(
@@ -1138,6 +1221,7 @@ async fn manual_sync_runs_as_a_job_with_per_key_progress_and_can_be_cancelled() 
     let mut stored = store.provider(provider.id).await.unwrap().models;
     stored.sort();
     assert_eq!(stored, ["fast-model", "slow-model"]);
+    assert_eq!(store.config_version().await.unwrap(), version + 1);
     // The finished job stays readable.
     let finished: Value = client
         .get(&url)

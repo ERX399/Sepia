@@ -121,6 +121,43 @@ test('create seeds both catalogs on open after shrink or growth and retains in-p
   }
 })
 
+test('renaming an open key cannot undo a remote disable, with or without a list refresh', async () => {
+  for (const refresh of [false, true]) {
+    const { workspace, requests, edit, form } = fixture()
+    edit('A')
+    const render = form()
+    const name = nameField(render())
+    const disabled = { ...workspace.clientKeys[0], enabled: false }
+    if (refresh) workspace.clientKeys = [disabled]
+    name.onChange('renamed')
+    await submit(render())
+    const [{ url, body }] = requests
+    assert.equal(url, '/api/v1/keys/0')
+    assert.equal(body.name, 'renamed')
+    assert.equal('enabled' in body, false)
+    assert.equal({ ...disabled, ...body }.enabled, false)
+  }
+})
+
+test('explicit key toggles save in either direction, alone or with a rename', async () => {
+  for (const enabled of [false, true]) {
+    for (const rename of [false, true]) {
+      const { workspace, requests, edit, form } = fixture()
+      workspace.clientKeys[0].enabled = enabled
+      edit('A')
+      const render = form()
+      const toggle = findAll(render(), 'Toggle').find(({ props }) => props.label === 'keyEnabled')
+      assert.equal(toggle.props.checked, enabled)
+      toggle.props.onChange()
+      if (rename) nameField(render()).onChange('renamed')
+      await submit(render())
+      assert.equal(requests.length, 1)
+      assert.equal(requests[0].body.enabled, !enabled)
+      assert.equal(requests[0].body.name, rename ? 'renamed' : 'A')
+    }
+  }
+})
+
 test('refreshing an edit preserves the draft and grants outside both catalogs', async () => {
   const { workspace, requests, editor, edit, form } = fixture()
   edit('A')

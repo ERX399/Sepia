@@ -205,3 +205,29 @@ test('a failed cancellation leaves polling active and a foreign cancellation can
   assert.deepEqual(state.settled, [])
   assert.deepEqual(state.messages, ['Request failed (503)'])
 })
+
+test('deleting a subscription or pool retires pending starts and polls without reviving them', async () => {
+  const start = Promise.withResolvers()
+  const poll = Promise.withResolvers()
+  const { tracker, state } = setup((url, { method }) => {
+    const id = Number(url.split('/').at(-2))
+    if (method === 'GET' && id === 1) return poll.promise
+    if (id === 3) return start.promise
+    return Promise.resolve(Response.json(snapshot(id, { pool_id: id === 4 ? 2 : 1 })))
+  })
+  await tracker.start(1, 1)
+  await tracker.start(1, 2)
+  await tracker.start(2, 4)
+  const pending = tracker.start(1, 3)
+  await tracker.poll()
+  tracker.forget(1, 1)
+  assert.deepEqual(Object.keys(state.jobs), ['2', '3', '4'])
+  tracker.forget(1)
+  start.resolve(Response.json(snapshot(3)))
+  poll.resolve(Response.json(snapshot(1, { phase: 'done' })))
+  await pending
+  await flush()
+  assert.deepEqual(state.settled, [])
+  assert.deepEqual(state.messages, [])
+  assert.deepEqual(Object.keys(state.jobs), ['4'])
+})

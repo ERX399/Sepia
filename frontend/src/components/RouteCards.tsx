@@ -16,7 +16,6 @@ import { Dropdown } from './Dropdown'
 import {
   moveRouteCandidate,
   removeRouteCandidate,
-  reorderRouteCandidates,
   routeDisplayCandidates,
 } from '../route-display'
 import {
@@ -29,6 +28,7 @@ import {
   parseAttemptBudget,
 } from '../route-strategy'
 import { ModelAvatar } from '../model-brand'
+import { useRouteCandidateDrag } from '../use-route-candidate-drag'
 import type { RouteEdit } from '../route-persist'
 
 // Octopus-style collapsible route cards: collapsed header shows the first
@@ -57,6 +57,7 @@ export function RouteCards({
   onPersist: (route: RouteRule, edit: RouteEdit) => void
 }) {
   const t = useTranslation()
+  const drag = useRouteCandidateDrag(routes, canEdit ? onPersist : undefined)
   // Each card expands independently — opening one never collapses another
   // (same as the Octopus group cards).
   const [expandedIds, setExpandedIds] = useState<Set<number>>(() => new Set())
@@ -169,25 +170,14 @@ export function RouteCards({
                     <li
                       key={candidate.id}
                       onDragOver={(event) => event.preventDefault()}
-                      onDrop={(event) => {
-                        event.preventDefault()
-                        if (!canEdit) return
-                        const sourceId = event.dataTransfer.getData('text/plain')
-                        onPersist(route, (latest) => {
-                          const next = reorderRouteCandidates(
-                            latest.candidates ?? [],
-                            sourceId,
-                            candidate.id,
-                          )
-                          return next ? { candidates: next } : {}
-                        })
-                      }}
+                      onDrop={(event) => drag.drop(event, route, candidate)}
                     >
                       <span className="route-card-index tabular">{index + 1}</span>
                       <span
                         className="route-card-grip"
                         draggable={canEdit}
-                        onDragStart={(event) => event.dataTransfer.setData('text/plain', candidate.id)}
+                        onDragStart={(event) => drag.start(event, route, candidate)}
+                        onDragEnd={drag.end}
                         aria-hidden="true"
                       >
                         <GripVertical size={14} />

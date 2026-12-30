@@ -157,7 +157,7 @@ pub(crate) fn validate_provider_endpoint(
     if plugin_id.is_some() && endpoint.is_empty() {
         return Ok(());
     }
-    let parsed = url::Url::parse(endpoint).map_err(|error| error.to_string())?;
+    let parsed = url::Url::parse(endpoint).map_err(|_| "invalid provider endpoint")?;
     if plugin_id.is_some() && parsed.scheme() == "plugin" {
         if parsed.host_str().is_some_and(|host| !host.is_empty()) {
             return Ok(());
@@ -166,6 +166,15 @@ pub(crate) fn validate_provider_endpoint(
     }
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err("provider endpoint must be HTTP(S)".into());
+    }
+    validate_http_userinfo(&parsed)
+}
+
+pub(crate) fn validate_http_userinfo(parsed: &url::Url) -> Result<(), String> {
+    if matches!(parsed.scheme(), "http" | "https")
+        && (!parsed.username().is_empty() || parsed.password().is_some())
+    {
+        return Err("provider endpoint must not contain user information".into());
     }
     Ok(())
 }
@@ -781,5 +790,24 @@ mod tests {
     fn provider_endpoint_validation_rejects_invalid_unified_addresses() {
         assert!(validate_provider_endpoint("https://one.example", None).is_ok());
         assert!(validate_provider_endpoint("plugin://provider", None).is_err());
+    }
+
+    #[test]
+    fn provider_endpoint_checks_parsed_http_authority_only() {
+        for scheme in ["http", "https"] {
+            let mut url = url::Url::parse(&format!("{scheme}://example.org/a@b?q=@")).unwrap();
+            assert!(validate_provider_endpoint(url.as_str(), None).is_ok());
+            let value = uuid::Uuid::new_v4().to_string();
+            url.set_password(Some(&value)).unwrap();
+            assert!(validate_provider_endpoint(url.as_str(), Some("adapter")).is_err());
+            url.set_password(None).unwrap();
+            url.set_username(&value).unwrap();
+            assert!(
+                validate_provider_fields("name", url.as_str(), &models(), None, "single").is_err()
+            );
+        }
+        assert!(validate_provider_endpoint("", Some("adapter")).is_ok());
+        assert!(validate_provider_endpoint("plugin://adapter", Some("adapter")).is_ok());
+        assert!(validate_provider_endpoint("plugin:///path", Some("adapter")).is_err());
     }
 }

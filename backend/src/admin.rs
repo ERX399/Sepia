@@ -206,7 +206,8 @@ pub struct ProviderInput {
     proxy_pool_id: Option<Option<i64>>,
     #[serde(default = "default_mode")]
     mode: String,
-    /// Ordered addresses with optional stable identities, also used for single mode.
+    /// When supplied, the first address takes precedence over the legacy
+    /// top-level endpoint for both discovery and storage, even in single mode.
     #[serde(default)]
     endpoints: Vec<ProviderEndpointInput>,
     /// Built-in outbound request rewriting (headers/params/prompt/defaults).
@@ -256,6 +257,8 @@ pub struct ProviderEndpointInput {
     #[serde(default, deserialize_with = "double_option")]
     id: Option<Option<i64>>,
     endpoint: String,
+    #[serde(default)]
+    endpoint_requires_edit: bool,
     #[serde(default)]
     secrets: Vec<String>,
     #[serde(default)]
@@ -768,7 +771,7 @@ async fn site_pair(
     }
 }
 
-/// `PUT /api/v1/site/promote`: a replica stops mirroring and becomes a primary.
+/// `PUT /api/v1/site`: a replica stops mirroring and becomes a primary.
 async fn site_promote(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
@@ -804,44 +807,33 @@ async fn site_sync(
             "only a replica can sync with a primary",
         );
     }
-    // The answered snapshot is taken before the sync task is spawned, so it
-    // always shows the job as it started.
-    let snapshot = match state.site_sync_jobs.running() {
-        Some(job) => job.snapshot(),
-        None => {
-            let job = state.site_sync_jobs.insert();
-            let answer = job.snapshot();
-            let task_state = state.clone();
-            let task_session = session.clone();
-            let task_job = job.clone();
-            tokio::spawn(async move {
-                let outcome =
-                    crate::replication::sync_once(&task_state, true, Some(&task_job)).await;
-                let ok = match &outcome {
-                    Ok(_) => true,
-                    Err(failure) => {
-                        crate::replication::record_failure(&task_state, *failure).await;
-                        false
-                    }
-                };
-                // The failure is recorded first, so the value's link carries
-                // the code the console translates.
-                let value = site_value(&task_state, &task_session)
-                    .await
-                    .ok()
-                    .map(|mut value| {
-                        value["ok"] = json!(ok);
-                        value
-                    });
-                task_job.end(
-                    if ok { "done" } else { "failed" },
-                    value,
-                    outcome.err().map(|failure| failure.code()),
-                );
-            });
-            answer
+    let snapshot = state.site_sync_jobs.start(|task_job| {
+        let task_state = state.clone();
+        async move {
+            let outcome = crate::replication::sync_once(&task_state, true, Some(&task_job)).await;
+            let ok = match &outcome {
+                Ok(_) => true,
+                Err(failure) => {
+                    crate::replication::record_failure(&task_state, *failure).await;
+                    false
+                }
+            };
+            // The failure is recorded first, so the value's link carries
+            // the code the console translates.
+            let value = site_value(&task_state, &session)
+                .await
+                .ok()
+                .map(|mut value| {
+                    value["ok"] = json!(ok);
+                    value
+                });
+            task_job.end(
+                if ok { "done" } else { "failed" },
+                value,
+                outcome.err().map(|failure| failure.code()),
+            );
         }
-    };
+    });
     (StatusCode::ACCEPTED, Json(snapshot)).into_response()
 }
 
@@ -1247,7 +1239,7 @@ async fn backup_import_begin(
         return error(status, message);
     }
     let dir = state.data_directory.join("backups");
-    if std::fs::create_dir_all(&dir).is_err() {
+    if crate::private_file::ensure_directory(&dir).is_err() {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "backup directory unavailable",
@@ -1612,7 +1604,41 @@ async fn providers(
         } else {
             crate::rewrite::redacted_headers(&provider.rewrite.headers)
         };
-        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"model_sync_status":crate::model_sync::SyncStatus::parse(&sync.2),"mode":mode,"monitor":monitor,"headers":headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
+        let project = |mut row: Value, endpoint: &str| {
+            if crate::updates::validate_provider_endpoint(endpoint, provider.plugin_id.as_deref())
+                .is_ok()
+            {
+                row["endpoint"] = json!(endpoint);
+            } else {
+                row["endpoint"] = json!("");
+                row["endpoint_requires_edit"] = json!(true);
+            }
+            row
+        };
+        let endpoints: Vec<_> = endpoints
+            .iter()
+            .map(|entry| {
+                let keys: Vec<_> = keys
+                    .iter()
+                    .filter(|key| key.endpoint_id == Some(entry.id))
+                    .map(|key| json!({"id":key.id, "models":key.models}))
+                    .collect();
+                project(json!({"id":entry.id, "keys":keys}), &entry.endpoint)
+            })
+            .collect();
+        let row = json!({
+            "id":provider.id, "name":provider.name, "protocol":provider.protocol,
+            "models":provider.models, "key_count":provider.key_count, "group_id":provider.group_id,
+            "enabled":provider.enabled, "plugin_id":provider.plugin_id, "proxy_pool_id":provider.proxy_pool_id,
+            "auto_sync_models":sync.0, "model_sync_last_attempt_at":sync.1,
+            "model_sync_last_error":sync.2, "model_sync_status":crate::model_sync::SyncStatus::parse(&sync.2),
+            "mode":mode, "monitor":monitor, "headers":headers,
+            "param_replace":provider.rewrite.param_replace, "prompt_replace":provider.rewrite.prompt_replace,
+            "param_defaults":provider.rewrite.param_defaults,
+            "keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),
+            "endpoints":endpoints,
+        });
+        output.push(project(row, &provider.endpoint));
     }
     Json(output).into_response()
 }
@@ -1765,12 +1791,14 @@ async fn metadata_sync_job(State(state): State<AppState>) -> Response {
 /// Cancels the running metadata sync job: the sources still being fetched
 /// are released at once and no catalog is applied.
 async fn cancel_metadata_sync(State(state): State<AppState>) -> Response {
-    match state.metadata_sync_jobs.running() {
-        Some(job) => {
-            job.cancel();
+    match state.metadata_sync_jobs.get() {
+        Some(job) if job.try_cancel() => {
             (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
         }
-        None => error(StatusCode::CONFLICT, "no metadata sync in progress"),
+        Some(job) if job.is_running() => {
+            error(StatusCode::CONFLICT, "metadata sync is already writing")
+        }
+        _ => error(StatusCode::CONFLICT, "no metadata sync in progress"),
     }
 }
 /// Multi-source model metadata sync shared by the console's job and the MCP
@@ -1901,12 +1929,6 @@ pub(crate) async fn sync_model_metadata_value(
     }
     if let Some(job) = job {
         job.set_warnings(&warnings);
-        // A cancel that landed while the last sources were still being
-        // parsed applies nothing.
-        if job.is_cancelled() {
-            return Err(cancelled());
-        }
-        job.set_writing();
     }
     if entries.is_empty() {
         return Err((
@@ -1915,6 +1937,15 @@ pub(crate) async fn sync_model_metadata_value(
         ));
     }
     let source_label = labels.join(" + ");
+    if let Some(job) = job {
+        #[cfg(test)]
+        job.before_write.wait().await;
+        if !job.try_begin_write() {
+            return Err(cancelled());
+        }
+        #[cfg(test)]
+        job.writing.wait().await;
+    }
     let prices_filled = match state
         .store
         .replace_catalog(&source_label, &entries, &snapshots)
@@ -1923,6 +1954,13 @@ pub(crate) async fn sync_model_metadata_value(
         Ok(filled) => filled,
         Err(message) => return Err((StatusCode::INTERNAL_SERVER_ERROR, message)),
     };
+    // Both the console job and MCP bypass the HTTP mutation middleware.
+    // The catalog is committed; the callers already publish the console hints.
+    state.store.notify_replicas().await;
+    #[cfg(test)]
+    if let Some(job) = job {
+        job.committed.wait().await;
+    }
     // Prices/contexts feed cost-optimized and context-fit ordering.
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         eprintln!("management: runtime snapshot refresh failed: {message}");
@@ -2021,6 +2059,11 @@ async fn preview_provider_models(
     State(state): State<AppState>,
     Json(input): Json<ProviderPreviewInput>,
 ) -> Response {
+    if let Err(message) =
+        crate::updates::validate_provider_endpoint(&input.endpoint, input.plugin_id.as_deref())
+    {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
     let rewrite = crate::rewrite::RewriteConfig {
         headers: input.headers.unwrap_or_default(),
         ..Default::default()
@@ -2149,44 +2192,51 @@ async fn create_provider(
         return error(StatusCode::BAD_REQUEST, "single mode requires one endpoint");
     }
     let unified = mode == "unified";
-    let (endpoint, secret, secrets, key_models, extra_endpoints) = if unified
-        || !endpoints.is_empty()
-    {
-        let mut entries = endpoints;
-        for entry in &mut entries {
-            entry.secrets = entry
-                .secrets
-                .iter()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .collect();
-        }
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| !entry.endpoint.trim().is_empty() || (!unified && plugin_id.is_some()))
-            .collect();
-        if entries.is_empty() {
-            return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
-        }
-        for entry in &entries {
-            if entry.secrets.is_empty() {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "each unified endpoint needs at least one key",
-                );
+    let (endpoint, secret, secrets, key_models, extra_endpoints) =
+        if unified || !endpoints.is_empty() {
+            let mut entries = endpoints;
+            for entry in &mut entries {
+                entry.secrets = entry
+                    .secrets
+                    .iter()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .collect();
             }
+            if entries.is_empty()
+                || (unified && entries.iter().any(|entry| entry.endpoint.trim().is_empty()))
+            {
+                return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
+            }
+            for entry in &entries {
+                if entry.secrets.is_empty() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "each unified endpoint needs at least one key",
+                    );
+                }
+            }
+            let first = &entries[0];
+            (
+                first.endpoint.clone(),
+                first.secrets[0].clone(),
+                first.secrets[1..].to_vec(),
+                first.key_models.clone(),
+                entries[1..].to_vec(),
+            )
+        } else {
+            (endpoint, secret, secrets, key_models, Vec::new())
+        };
+    // Discovery must not run if even a later address would fail the save.
+    for address in
+        std::iter::once(&endpoint).chain(extra_endpoints.iter().map(|entry| &entry.endpoint))
+    {
+        if let Err(message) =
+            crate::updates::validate_provider_endpoint(address, plugin_id.as_deref())
+        {
+            return error(StatusCode::BAD_REQUEST, message);
         }
-        let first = &entries[0];
-        (
-            first.endpoint.clone(),
-            first.secrets[0].clone(),
-            first.secrets[1..].to_vec(),
-            first.key_models.clone(),
-            entries[1..].to_vec(),
-        )
-    } else {
-        (endpoint, secret, secrets, key_models, Vec::new())
-    };
+    }
     let key_scopes: Vec<(String, Vec<String>)> = key_models
         .into_iter()
         .map(|entry| (entry.secret, entry.models))
@@ -2391,6 +2441,9 @@ async fn refresh_runtime_after_write(
 ) -> Option<Response> {
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         eprintln!("management: runtime snapshot refresh failed: {message}");
+        // This write committed. The 500 below bypasses publish_mutation's
+        // success path, but a replica still needs to fetch the saved change.
+        state.store.notify_replicas().await;
         state.events.publish(domains);
         return Some(error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2541,6 +2594,12 @@ async fn update_provider(
             );
         }
         endpoint = input.endpoints[0].endpoint.trim().to_string();
+        if endpoint.is_empty() && input.endpoints[0].endpoint_requires_edit {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "provider endpoint requires editing",
+            );
+        }
         Some(
             input
                 .endpoints
@@ -3217,16 +3276,26 @@ async fn resolve_test_target(
         .endpoint
         .filter(|endpoint| !endpoint.trim().is_empty());
     let explicit_endpoint = endpoint_override.is_some();
-    if let Some(endpoint) = endpoint_override {
-        provider.endpoint = endpoint;
-    }
     if input.plugin_id.is_some() {
         provider.plugin_id = input.plugin_id;
+    }
+    if let Some(endpoint) = endpoint_override {
+        provider.endpoint = endpoint;
     }
     if let Some(binding) = input.proxy_pool_id {
         provider.proxy_pool_id = binding;
     }
+    // Validate the effective target, including a stored fallback. A draft
+    // override can still be tested while the stored address needs repair.
+    let validate_target = |provider: &crate::Provider| {
+        crate::updates::validate_provider_endpoint(
+            &provider.endpoint,
+            provider.plugin_id.as_deref(),
+        )
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    };
     if let Some(secret) = input.secret.filter(|secret| !secret.trim().is_empty()) {
+        validate_target(&provider)?;
         return Ok((provider, secret));
     }
     let addresses = state
@@ -3279,6 +3348,7 @@ async fn resolve_test_target(
             provider.endpoint = address.endpoint.clone();
         }
     }
+    validate_target(&provider)?;
     let secret = state
         .store
         .upstream_key_by_id(provider.id, key.id, &state.keys)
@@ -4094,7 +4164,8 @@ async fn list_plugins(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
 ) -> Response {
-    match plugin_list_value(&state, session.role == UserRole::Admin).await {
+    let admin = session.role == UserRole::Admin;
+    match plugin_list_projection(&state, admin, admin).await {
         Ok(records) => Json(records).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -4106,6 +4177,31 @@ async fn list_plugins(
 pub(crate) async fn plugin_list_value(
     state: &AppState,
     include_sensitive_config: bool,
+) -> Result<Vec<Value>, String> {
+    plugin_list_projection(state, include_sensitive_config, false).await
+}
+
+// Match host_http's exact origin comparison. Never return paths or queries
+// from declarations that cannot match a request.
+fn add_http_origins(value: &mut Value, declared: &[String]) {
+    let origins: Vec<_> = declared
+        .iter()
+        .filter_map(|raw| {
+            let url = url::Url::parse(raw).ok()?;
+            let origin = raw.trim_end_matches('/');
+            (matches!(url.scheme(), "http" | "https")
+                && url.origin().ascii_serialization() == origin)
+                .then_some(origin)
+        })
+        .collect();
+    value["http_origins_invalid"] = json!(origins.len() != declared.len());
+    value["http_origins"] = json!(origins);
+}
+
+async fn plugin_list_projection(
+    state: &AppState,
+    include_sensitive_config: bool,
+    include_http_origins: bool,
 ) -> Result<Vec<Value>, String> {
     Ok(state
         .store
@@ -4122,7 +4218,7 @@ pub(crate) async fn plugin_list_value(
             } else {
                 redact_plugin_schema_defaults(&record.manifest.config_schema)
             };
-            json!({
+            let mut value = json!({
                 "id": record.id,
                 "name": record.name,
                 "version": record.version,
@@ -4140,7 +4236,11 @@ pub(crate) async fn plugin_list_value(
                 "sha256": record.sha256,
                 "installed_at": record.installed_at,
                 "updated_at": record.updated_at,
-            })
+            });
+            if include_http_origins {
+                add_http_origins(&mut value, &record.manifest.http_origins);
+            }
+            value
         })
         .collect())
 }
@@ -4159,31 +4259,105 @@ fn redact_plugin_schema_defaults(value: &Value) -> Value {
         _ => value.clone(),
     }
 }
-async fn install_plugin(
-    State(state): State<AppState>,
+async fn read_plugin_package(
     mut multipart: axum::extract::Multipart,
-) -> Response {
-    let mut package: Option<Vec<u8>> = None;
-    while let Ok(Some(field)) = multipart.next_field().await {
+) -> Result<crate::plugin::Package, Box<Response>> {
+    let mut package = None;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return Err(Box::new(crate::server::multipart_error(err))),
+        };
         if field.name() == Some("package") {
             match field.bytes().await {
-                Ok(bytes) => package = Some(bytes.to_vec()),
-                Err(message) => return error(StatusCode::BAD_REQUEST, message.to_string()),
+                Ok(bytes) => package = Some(bytes),
+                Err(err) => return Err(Box::new(crate::server::multipart_error(err))),
             }
         }
     }
-    let Some(package) = package else {
-        return error(StatusCode::BAD_REQUEST, "package field required");
+    crate::plugin::parse_package(
+        &package
+            .ok_or_else(|| Box::new(error(StatusCode::BAD_REQUEST, "package field required")))?,
+    )
+    .map_err(|message| Box::new(error(StatusCode::BAD_REQUEST, message)))
+}
+
+// Parsing validates the archive and manifest without compiling or invoking the module.
+async fn preview_plugin(multipart: axum::extract::Multipart) -> Response {
+    let Ok(parsed) = read_plugin_package(multipart).await else {
+        return error(StatusCode::BAD_REQUEST, "invalid plugin package");
     };
-    let parsed = match crate::plugin::parse_package(&package) {
+    let mut value = json!({
+        "id": parsed.manifest.id,
+        "name": parsed.manifest.name,
+        "version": parsed.manifest.version,
+        "sha256": parsed.sha256,
+        "permissions": parsed.manifest.permissions,
+    });
+    add_http_origins(&mut value, &parsed.manifest.http_origins);
+    Json(value).into_response()
+}
+
+// Legacy clients may omit the entire review. With a reviewed candidate,
+// omitting both installed fields means the console saw a fresh install.
+#[derive(Deserialize)]
+struct PluginReview {
+    reviewed_version: Option<String>,
+    reviewed_sha256: Option<String>,
+    reviewed_installed_sha256: Option<String>,
+    reviewed_installed_enabled: Option<bool>,
+}
+
+impl PluginReview {
+    fn matches(&self, version: &str, sha256: &str) -> bool {
+        match (&self.reviewed_version, &self.reviewed_sha256) {
+            (None, None) => {
+                self.reviewed_installed_sha256.is_none()
+                    && self.reviewed_installed_enabled.is_none()
+            }
+            (Some(v), Some(hash)) => v == version && hash == sha256,
+            _ => false,
+        }
+    }
+}
+
+fn stale_plugin_review() -> Response {
+    coded_error(
+        StatusCode::CONFLICT,
+        "plugin_review_changed",
+        "plugin package or installed state changed since review",
+    )
+}
+
+async fn install_plugin(
+    State(state): State<AppState>,
+    Query(review): Query<PluginReview>,
+    multipart: axum::extract::Multipart,
+) -> Response {
+    let parsed = match read_plugin_package(multipart).await {
         Ok(parsed) => parsed,
-        Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        Err(response) => return *response,
+    };
+    if !review.matches(&parsed.manifest.version, &parsed.sha256) {
+        return stale_plugin_review();
+    }
+    use crate::plugin_install::InstalledReview;
+    let installed = match (
+        review.reviewed_installed_sha256,
+        review.reviewed_installed_enabled,
+    ) {
+        (None, None) if review.reviewed_sha256.is_none() => InstalledReview::Unreviewed,
+        (None, None) => InstalledReview::Absent,
+        (Some(sha256), Some(enabled)) => InstalledReview::Present { sha256, enabled },
+        _ => return stale_plugin_review(),
     };
     // Compiling the module, a `plugin.migrate` hook and the runtime reload
     // take as long as the WASM does; they run as a job (no cancellation, see
     // `plugin_install.rs`) the console follows through `plugin_install_status`.
-    let job = match crate::plugin_install::start_install(&state, parsed).await {
+    let job = match crate::plugin_install::start_install(&state, parsed, installed).await {
         Ok(job) => job,
+        Err(crate::plugin_install::InstallRefusal::ReviewChanged) => return stale_plugin_review(),
         Err(crate::plugin_install::InstallRefusal::Busy) => {
             return coded_error(
                 StatusCode::CONFLICT,
@@ -4225,6 +4399,7 @@ async fn plugin_install_status(
 async fn set_plugin_enabled(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(review): Query<PluginReview>,
     Json(input): Json<serde_json::Value>,
 ) -> Response {
     let enabled = input
@@ -4238,7 +4413,20 @@ async fn set_plugin_enabled(
         return error(StatusCode::CONFLICT, "plugin is uninstalling");
     }
     let status = if enabled { "enabled" } else { "disabled" };
-    if let Err(message) = state.store.set_plugin_enabled(&id, enabled, status).await {
+    if enabled && !review.matches(&record.version, &record.sha256) {
+        return stale_plugin_review();
+    }
+    if enabled && review.reviewed_sha256.is_some() {
+        match state
+            .store
+            .enable_reviewed_plugin(&id, &record.sha256)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return stale_plugin_review(),
+            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        }
+    } else if let Err(message) = state.store.set_plugin_enabled(&id, enabled, status).await {
         return error(StatusCode::BAD_REQUEST, message);
     }
     if let Err(message) = state.plugins.write().await.reload(&state.store).await {
@@ -4451,10 +4639,15 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if path.starts_with("/keys/") && path.ends_with("/copy") {
         return None;
     }
-    // The metadata sync job publishes providers+routes itself, once, when it
-    // has applied a catalog: starting, reading or cancelling it changes
-    // nothing an open console re-reads.
-    if path == "/models/metadata/sync" {
+    // Catalog jobs announce the committed change themselves, once, when they
+    // have applied a catalog: starting, reading, joining or cancelling one
+    // changes nothing an open console re-reads. The separate
+    // /providers/{id}/model-sync setting still uses this middleware. A package
+    // preview only parses the archive.
+    if path == "/models/metadata/sync"
+        || path == "/plugins/install/preview"
+        || (path.starts_with("/providers/") && path.ends_with("/models/sync"))
+    {
         return None;
     }
     // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe`,
@@ -4490,10 +4683,7 @@ async fn publish_mutation(
         && response.status().is_success()
         && let Some(domains) = mutation_domains(path, &method)
     {
-        // The write committed: announce a newer configuration to replicas.
-        if let Err(error) = state.store.bump_config_version().await {
-            eprintln!("config version bump failed: {error}");
-        }
+        state.store.notify_replicas().await;
         // An entry with no console domain (the AI service pool) changes
         // nothing an open console re-reads; an empty list would mean
         // "refresh everything".
@@ -4685,6 +4875,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/requests/{id}/attempts", get(attempts))
         .route("/requests/{id}/bodies", get(request_bodies))
         .route("/plugins", get(list_plugins))
+        .route("/plugins/install/preview", post(preview_plugin))
         .route(
             "/plugins/install",
             post(install_plugin).get(plugin_install_status),
@@ -5061,15 +5252,216 @@ async fn cancel_proxy_subscription_refresh(
     State(state): State<AppState>,
     Path((_, subscription_id)): Path<(i64, i64)>,
 ) -> Response {
-    match state.proxy_refresh_jobs.running(subscription_id) {
-        Some(job) => {
-            job.cancel();
+    match state.proxy_refresh_jobs.get(subscription_id) {
+        Some(job) if job.try_cancel() => {
             (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
         }
-        None => error(
+        Some(job) if job.is_running() => error(
+            StatusCode::CONFLICT,
+            "proxy subscription refresh is already merging",
+        ),
+        _ => error(
             StatusCode::CONFLICT,
             "no proxy subscription refresh in progress",
         ),
+    }
+}
+
+#[cfg(test)]
+mod proxy_refresh_tests {
+    use super::*;
+    use crate::job_test::{bounded, source};
+    use crate::proxy_refresh::{CANCELLED, start_refresh};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancel_before_or_during_subscription_merge() {
+        const NODE: &str = "http://192.0.2.1:8080";
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::job_test::state(dir.path()).await;
+        let store = &state.store;
+        let pool = store.create_proxy_pool("manual", 3, 60).await.unwrap().id;
+        let (url, mut downloads) = source().await;
+        let id = store
+            .create_proxy_subscription(pool, &url, "raw", 600, true)
+            .await
+            .unwrap()
+            .id;
+        let cancel = || cancel_proxy_subscription_refresh(State(state.clone()), Path((pool, id)));
+        let mut events = state.events.subscribe();
+
+        for (body, early, expected) in [
+            (NODE, true, "cancelled"),
+            ("", true, "cancelled"),
+            ("", false, "failed"),
+            (NODE, false, "done"),
+        ] {
+            let job = start_refresh(&state, pool, id, state.http());
+            let (ready, release) = if early {
+                job.before_merge.arm()
+            } else {
+                job.merging.arm()
+            };
+            bounded(downloads.recv()).await.unwrap().send(body).unwrap();
+            bounded(ready).await.unwrap();
+            if early {
+                assert_eq!(job.snapshot().phase, "parsing");
+                assert_eq!(cancel().await.status(), StatusCode::ACCEPTED);
+                assert_eq!(cancel().await.status(), StatusCode::ACCEPTED);
+            } else {
+                assert_eq!(job.snapshot().phase, "merging");
+                assert_eq!(cancel().await.status(), StatusCode::CONFLICT);
+                assert!(!job.is_cancelled());
+            }
+            release.send(()).unwrap();
+            let snapshot = bounded(async {
+                loop {
+                    let snapshot = job.snapshot();
+                    if !matches!(snapshot.phase, "parsing" | "merging") {
+                        break snapshot;
+                    }
+                    assert!(snapshot.result.is_none() && snapshot.error.is_none());
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            assert_eq!(snapshot.phase, expected);
+            assert_eq!(cancel().await.status(), StatusCode::CONFLICT);
+            let saved = store.proxy_subscription(pool, id).await.unwrap();
+            let entries = store.proxy_entries(pool).await.unwrap();
+            if early {
+                assert_eq!(snapshot.error.as_deref(), Some(CANCELLED));
+                assert!(saved.last_refreshed_at.is_none() && saved.last_error.is_empty());
+            } else if expected == "failed" {
+                assert!(!saved.last_error.is_empty());
+                assert_eq!(snapshot.error.as_deref(), Some(saved.last_error.as_str()));
+            } else {
+                assert_eq!(snapshot.result.as_ref().unwrap().last_imported, 1);
+                assert!(snapshot.error.is_none());
+                assert_eq!(
+                    bounded(events.recv()).await.unwrap(),
+                    ["providers", "routes"]
+                );
+            }
+            assert_eq!(snapshot.result.is_some(), expected == "done");
+            assert_eq!(entries.len(), usize::from(expected == "done"));
+            assert!(events.try_recv().is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod metadata_sync_tests {
+    use super::*;
+    use crate::job_test::{bounded, source};
+    use crate::metadata_sync::{MetadataSyncJob, MetadataSyncSnapshot, start_sync};
+
+    const CATALOG: &str = r#"{"data":[{"id":"sample-model"}]}"#;
+
+    async fn cancel(state: &AppState) -> StatusCode {
+        cancel_metadata_sync(State(state.clone())).await.status()
+    }
+
+    async fn terminal(job: &MetadataSyncJob) -> MetadataSyncSnapshot {
+        bounded(async {
+            loop {
+                let snapshot = job.snapshot();
+                match snapshot.phase {
+                    "fetching" | "writing" => {
+                        assert!(snapshot.result.is_none() && snapshot.error.is_none());
+                        tokio::task::yield_now().await;
+                    }
+                    "done" => {
+                        assert!(snapshot.result.is_some() && snapshot.error.is_none());
+                        return snapshot;
+                    }
+                    _ => {
+                        assert!(snapshot.result.is_none() && snapshot.error.is_some());
+                        return snapshot;
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn cancel_before_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::job_test::state(dir.path()).await;
+        let (url, mut requests) = source().await;
+        state.metadata_source = url;
+        let mut events = state.events.subscribe();
+        let job = start_sync(&state);
+        let (ready, release) = job.before_write.arm();
+        bounded(requests.recv())
+            .await
+            .unwrap()
+            .send(CATALOG)
+            .unwrap();
+        bounded(ready).await.unwrap();
+        assert_eq!(cancel(&state).await, StatusCode::ACCEPTED);
+        assert_eq!(cancel(&state).await, StatusCode::ACCEPTED);
+        release.send(()).unwrap();
+        assert_eq!(terminal(&job).await.phase, "cancelled");
+        assert_eq!(cancel(&state).await, StatusCode::CONFLICT);
+        assert!(state.store.model_metadata().await.unwrap().is_empty());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn commit_beats_late_cancel() {
+        for (fail_write, fail_refresh) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut state = crate::job_test::state(dir.path()).await;
+            let (url, mut requests) = source().await;
+            state.metadata_source = url;
+            let mut events = state.events.subscribe();
+            let job = start_sync(&state);
+            let (writing, write) = job.writing.arm();
+            let (committed, refresh) = job.committed.arm();
+            bounded(requests.recv())
+                .await
+                .unwrap()
+                .send(CATALOG)
+                .unwrap();
+            bounded(writing).await.unwrap();
+            assert_eq!(job.snapshot().phase, "writing");
+            assert_eq!(cancel(&state).await, StatusCode::CONFLICT);
+            assert!(!job.is_cancelled());
+            if fail_write {
+                state.store.pool.raw().close().await;
+            }
+            write.send(()).unwrap();
+            if !fail_write {
+                bounded(committed).await.unwrap();
+                assert_eq!(state.store.model_metadata().await.unwrap().len(), 1);
+                assert_eq!(cancel(&state).await, StatusCode::CONFLICT);
+                assert!(!job.is_cancelled());
+                assert!(events.try_recv().is_err());
+                if fail_refresh {
+                    state.store.pool.raw().close().await;
+                }
+                refresh.send(()).unwrap();
+            }
+            let snapshot = terminal(&job).await;
+            if fail_write || fail_refresh {
+                assert_eq!(snapshot.phase, "failed");
+                if fail_refresh {
+                    assert!(snapshot.error.unwrap().contains("configuration saved"));
+                }
+            } else {
+                assert_eq!(snapshot.phase, "done");
+                assert_eq!(snapshot.result.unwrap()["count"], 1);
+            }
+            assert_eq!(cancel(&state).await, StatusCode::CONFLICT);
+            if !fail_write {
+                assert_eq!(
+                    bounded(events.recv()).await.unwrap(),
+                    ["providers", "routes"]
+                );
+            }
+            assert!(events.try_recv().is_err());
+        }
     }
 }
 

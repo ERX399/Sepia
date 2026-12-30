@@ -4025,7 +4025,7 @@ dependencies = [
 
 [[package]]
 name = "sepia-gateway"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "aes-gcm 0.10.3",
  "arc-swap",
@@ -4041,9 +4041,11 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http",
+ "hyper",
  "hyper-util",
  "ipnet",
  "keyring",
+ "libc",
  "lmfpd",
  "p256",
  "percent-encoding",
@@ -4055,6 +4057,8 @@ dependencies = [
  "rmcp",
  "russh",
  "russh-sftp",
+ "rustls-native-certs",
+ "rustix 1.1.6",
  "semver",
  "serde",
  "serde_cbor_2",
@@ -4069,7 +4073,9 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
+ "tokio-util",
  "tower",
  "tower-http",
  "url",
@@ -4077,6 +4083,7 @@ dependencies = [
  "wasmtime",
  "wat",
  "webauthn-rs-core",
+ "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]

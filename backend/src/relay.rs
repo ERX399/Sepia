@@ -723,11 +723,42 @@ pub(crate) fn normalize_text_stream(
     })
 }
 
+// Preserve accounting data on local policy failures without retaining or
+// passing the unprocessed upstream payload through an error.
+pub(crate) struct ResponseUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+    pub written: u64,
+}
+
+impl From<ChatResponse> for ResponseUsage {
+    fn from(reply: ChatResponse) -> Self {
+        Self {
+            input: reply.input_tokens,
+            output: reply.output_tokens,
+            cached: reply.cached_tokens,
+            written: reply.cache_write_tokens,
+        }
+    }
+}
+
+pub(crate) enum StreamPreparationError {
+    SubscriptionsUnavailable(&'static str, Option<ResponseUsage>),
+    Other(String),
+}
+
+impl From<String> for StreamPreparationError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 pub(crate) async fn anthropic_replay(
     mut response: reqwest::Response,
     state: &crate::server::AppState,
     model: &str,
-) -> Result<StreamFeed, String> {
+) -> Result<StreamFeed, StreamPreparationError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -735,13 +766,26 @@ pub(crate) async fn anthropic_replay(
         .map_err(|error| format!("upstream body error: {error}"))?
     {
         if bytes.len().saturating_add(chunk.len()) > crate::stream_capture::RESPONSE_LIMIT {
-            return Err("Anthropic fake-stream body exceeds 16 MiB".into());
+            return Err(StreamPreparationError::Other(
+                "Anthropic fake-stream body exceeds 16 MiB".into(),
+            ));
         }
         bytes.extend_from_slice(&chunk);
     }
     let value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid upstream JSON: {error}"))?;
-    let value = crate::plugin::rewrite_response(state, model, &value).await?;
+    let value = match crate::plugin::rewrite_response(state, model, &value).await {
+        Ok(value) => value,
+        Err(crate::plugin::HookError::SubscriptionsUnavailable(event)) => {
+            let usage = crate::protocol::decode_response(Protocol::Anthropic, value)
+                .ok()
+                .map(ResponseUsage::from);
+            return Err(StreamPreparationError::SubscriptionsUnavailable(
+                event, usage,
+            ));
+        }
+        Err(crate::plugin::HookError::Execution(message)) => return Err(message.into()),
+    };
     let decoded = crate::protocol::decode_response(Protocol::Anthropic, value)?;
     let mut events: Vec<_> = decoded
         .content
@@ -757,6 +801,15 @@ pub(crate) async fn anthropic_replay(
     });
     events.push(StreamEvent::Stop(decoded.finish_reason));
     Ok(Box::pin(futures_util::stream::iter([Ok(events)])))
+}
+
+const STREAM_DECODE_PREFIX: &str = "upstream stream decode error: ";
+
+pub(crate) fn retryable_decode_error(protocol: Protocol, message: &str) -> bool {
+    let reason = message
+        .strip_prefix(STREAM_DECODE_PREFIX)
+        .unwrap_or(message);
+    protocol != Protocol::Gemini || reason != crate::protocol::UNSUPPORTED_GEMINI_SIGNATURE
 }
 
 pub(crate) fn upstream_events(
@@ -775,7 +828,7 @@ pub(crate) fn upstream_events(
             let chunk = chunk.map_err(|error| format!("upstream stream error: {error}"))?;
             let mut remaining = chunk.as_ref();
             while let Some(frame) = buffer.next(&mut remaining).map_err(str::to_owned)? {
-                let events = decoder.decode(&frame).map_err(|error| format!("upstream stream decode error: {error}"))?;
+                let events = decoder.decode(&frame).map_err(|error| format!("{STREAM_DECODE_PREFIX}{error}"))?;
                 if !events.is_empty() { yield events; }
             }
         }
@@ -832,6 +885,23 @@ pub(crate) async fn admit_stream(
     Err("upstream stream ended without text, reasoning or tool calls".into())
 }
 
+fn stream_error(inbound: &crate::server::InboundProtocol, message: &str) -> String {
+    if matches!(
+        inbound,
+        crate::server::InboundProtocol::Provider(Protocol::Anthropic)
+    ) {
+        format!(
+            "event: error\ndata: {}\n\n",
+            json!({"type":"error","error":{"type":"api_error","message":message}})
+        )
+    } else {
+        format!(
+            "data: {}\n\n",
+            json!({"error":{"type":"server_error","message":message}})
+        )
+    }
+}
+
 pub(crate) fn stream_response(
     inbound: crate::server::InboundProtocol,
     mut feed: StreamFeed,
@@ -886,6 +956,8 @@ pub(crate) fn stream_response(
         let mut stopped = false;
         let mut terminal = None;
         let mut usage = (0, 0, 0, 0, 0);
+        // Keep the configured-price snapshot even for streams without a usage frame.
+        context.guard.remember_stream_usage(0, 0, context.pricing.charge(0, 0, 0, 0));
         // Accumulated delta TEXT (Unicode code points), not tokens: OpenAI and
         // Responses upstreams report usage only in the final frame.
         let mut output_chars: u64 = 0;
@@ -923,9 +995,16 @@ pub(crate) fn stream_response(
                             terminal = Some(stop);
                         }
                         stopped |= terminal.is_some();
-                        for event in &events { if let StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens } = event { usage = (*input_tokens, *output_tokens, *cached_tokens, *cache_write_tokens, *reasoning_tokens); live_dirty = true; } }
                         for event in &events {
                             match event {
+                                StreamEvent::Usage { input_tokens, output_tokens, cached_tokens, cache_write_tokens, reasoning_tokens } => {
+                                    usage = (*input_tokens, *output_tokens, *cached_tokens, *cache_write_tokens, *reasoning_tokens);
+                                    // Save the admitted price and actual usage before yielding:
+                                    // the client can disconnect even on this frame.
+                                    let cost = context.pricing.charge(usage.0, usage.1, usage.2, usage.3);
+                                    context.guard.remember_stream_usage(usage.0, usage.1, cost);
+                                    live_dirty = true;
+                                }
                                 StreamEvent::Delta(text) | StreamEvent::Content(crate::protocol::ContentBlock::Text(text)) => { output_chars += text.chars().count() as u64; live_dirty = true; },
                                 _ => {}
                             }
@@ -957,6 +1036,7 @@ pub(crate) fn stream_response(
                     Err(error) => { failed = true; failure_reason = Some(error); break; },
                 }
         }
+        let terminal_start = recorded_events.len();
         let mut terminal_output = String::new();
         if !failed {
             let stop = terminal.unwrap_or(StreamEvent::Stop(crate::protocol::FinishReason::Other));
@@ -975,12 +1055,11 @@ pub(crate) fn stream_response(
                     record_response_events(&mut recorded_events, &encoded);
                     encoded
                 }
-                crate::server::InboundProtocol::Provider(Protocol::Anthropic) => format!("event: error\ndata: {}\n\n", json!({"type":"error","error":{"type":"api_error","message":message}})),
-                _ => format!("data: {}\n\n", json!({"error":{"type":"server_error","message":message}})),
+                _ => stream_error(&inbound, message),
             };
         }
         let mut status = if stopped && !failed && terminal_reason != Some(crate::protocol::FinishReason::Other) { "success" } else { "failed" };
-        let mut attempt_error = if status == "failed" {
+        let attempt_error = if status == "failed" {
             Some(failure_reason.unwrap_or_else(|| if terminal_reason == Some(crate::protocol::FinishReason::Other) { "upstream stream reported failure".into() } else { "upstream stream ended without a stop frame".into() }))
         } else {
             None
@@ -1002,43 +1081,72 @@ pub(crate) fn stream_response(
             response.reasoning_tokens = usage.4;
             response
         });
-        let mut logged_value = None;
-        if let (Some((client_key, id)), Some(response_context)) = (&context.response_state, &context.response_context)
-            && (response_context.store || response_context.background)
-        {
-            let id = id.strip_prefix("resp_").unwrap_or(id);
-            // Persist the very snapshot sent to the client, including the
-            // encoder's item identities and explicit failure/truncation state.
-            let mut value = recorded_events.last().expect("Responses emits a terminal event")["response"].clone();
+        // Attempt telemetry describes the upstream, not a local billing error.
+        // Finish these independent writes before opening the Responses transaction.
+        let _ = context.store.set_request_details(&context.request_id, context.request_first_byte_ms, usage.2, usage.3, usage.4).await;
+        let attempt_latency = context.started.elapsed().as_millis() as i64;
+        match context.attempt_id {
+            Some(attempt_id) => { let _ = context.store.conclude_attempt(attempt_id, status, attempt_error.as_deref(), usage.0, usage.1, attempt_latency).await; },
+            None => { let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: attempt_latency }).await; },
+        }
+        let mut terminal_error = None;
+        let stored_response = context.response_state.as_ref().map(|(key, id)| {
+            (*key, id.strip_prefix("resp_").unwrap_or(id))
+        });
+        let mut response_tx = None;
+        if let Some((client_key, id)) = stored_response {
+            let value = &recorded_events.last().expect("Responses emits a terminal event")["response"];
             let output = value["output"].as_array().expect("terminal response has output");
-            match context.store.update_response(*client_key, id, value.get("status").and_then(serde_json::Value::as_str).unwrap_or("failed"), &value, output, &recorded_events).await {
-                Ok(true) => response_guard.identity = None,
-                Ok(false) => {
-                    response_guard.identity = None;
+            let response_status = value["status"].as_str().unwrap_or("failed");
+            match context.store.prepare_response(client_key, id, response_status, value, output, &recorded_events).await {
+                Ok(Some(tx)) => response_tx = Some(tx),
+                Ok(None) => {
                     status = "cancelled";
                     terminal_output.clear();
                 }
-                Err(_) => {
+                Err(cause) => {
                     status = "failed";
-                    attempt_error = Some("response finalization failed".into());
-                    value["status"] = "failed".into();
-                    value["error"] = json!({"code":"server_error","message":"Response finalization failed"});
-                    value["output"] = json!([]);
-                    let mut terminal_events = Vec::new();
-                    record_response_events(&mut terminal_events, &terminal_output);
-                    let sequence = terminal_events.first().and_then(|event| event["sequence_number"].as_u64()).unwrap_or(recorded_events.len() as u64);
-                    recorded_events.retain(|event| event["sequence_number"].as_u64().is_some_and(|number| number < sequence));
-                    let event = json!({"type":"response.failed","sequence_number":sequence,"response":value});
-                    terminal_output = format!("event: response.failed\ndata: {event}\n\n");
-                    recorded_events.push(event);
-                    let _ = context.store.update_response(*client_key, id, "failed", &value, &[], &recorded_events).await;
+                    terminal_error = Some("Response finalization failed");
+                    eprintln!("response finalization failed for {id}: {}", crate::db_settings::sanitize_error(&cause));
                 }
             }
-            logged_value = Some(value);
+            // Preserve the existing Responses cancellation/finalization outcome
+            // on the same attempt row, never inserting a second attempt.
+            if response_tx.is_none() && let Some(attempt_id) = context.attempt_id {
+                let _ = context.store.conclude_attempt(attempt_id, status, terminal_error, usage.0, usage.1, attempt_latency).await;
+            }
         }
-        let _ = context.store.set_request_details(&context.request_id, context.request_first_byte_ms, usage.2, usage.3, usage.4).await;
+        if context.guard.complete_stream(status, response_tx).await.is_err() && status != "cancelled" {
+            terminal_error = Some("request settlement unavailable");
+        }
+        if let Some(message) = terminal_error {
+            if is_responses {
+                let mut value = recorded_events.last().expect("Responses emits a terminal event")["response"].clone();
+                value["status"] = "failed".into();
+                value["error"] = json!({"code":"server_error","message":message});
+                value["output"] = json!([]);
+                recorded_events.truncate(terminal_start);
+                let event = json!({"type":"response.failed","sequence_number":terminal_start,"response":value});
+                terminal_output = format!("event: response.failed\ndata: {event}\n\n");
+                recorded_events.push(event);
+                if let Some((client_key, id)) = stored_response {
+                    match context.store.update_response(client_key, id, "failed", &value, &[], &recorded_events).await {
+                        Ok(saved) => {
+                            response_guard.identity = None;
+                            if !saved { terminal_output.clear(); }
+                        }
+                        Err(cause) => eprintln!("failed to save response failure for {id}: {}", crate::db_settings::sanitize_error(&cause)),
+                    }
+                }
+            } else {
+                terminal_output = stream_error(&inbound, message);
+            }
+        } else {
+            response_guard.identity = None;
+        }
         if context.log_bodies {
             let response = response.as_ref().expect("body logging enables capture");
+            let logged_value = stored_response.and(recorded_events.last()).map(|event| event["response"].clone());
             let value = logged_value.unwrap_or_else(|| match context.inbound_protocol {
                 Protocol::OpenAIResponses => crate::responses::encode_response(response),
                 protocol => encode_response(protocol, response),
@@ -1048,15 +1156,6 @@ pub(crate) fn stream_response(
                 && !body.contains("…[truncated,") { body.push_str(&format!("\n…[truncated, {total} bytes total]")); }
             let _ = context.store.save_response_body(&context.request_id, &body).await;
         }
-        let attempt_latency = context.started.elapsed().as_millis() as i64;
-        match context.attempt_id {
-            Some(attempt_id) => { let _ = context.store.conclude_attempt(attempt_id, status, attempt_error.as_deref(), usage.0, usage.1, attempt_latency).await; },
-            None => { let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: attempt_latency }).await; },
-        }
-        // Shared-model input is normalized to include cached + cache-write for
-        // every upstream protocol (the Anthropic decoder adds the parts in).
-        let cost = context.pricing.charge(usage.0, usage.1, usage.2, usage.3);
-        let _ = context.guard.complete(status, usage.0, usage.1, cost).await;
         if !terminal_output.is_empty() { yield Ok(terminal_output); }
     };
     Response::builder()
@@ -1069,6 +1168,24 @@ pub(crate) fn stream_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_gemini_signature_rejections_stop_decode_retries() {
+        let reason = crate::protocol::UNSUPPORTED_GEMINI_SIGNATURE;
+        let stream = format!("{STREAM_DECODE_PREFIX}{reason}");
+        for message in [reason, stream.as_str()] {
+            assert!(!retryable_decode_error(Protocol::Gemini, message));
+            assert!(retryable_decode_error(Protocol::OpenAI, message));
+        }
+        assert!(retryable_decode_error(
+            Protocol::Gemini,
+            "missing completion candidate"
+        ));
+        assert!(retryable_decode_error(
+            Protocol::Gemini,
+            &format!("{STREAM_DECODE_PREFIX}{stream}")
+        ));
+    }
 
     fn provider(endpoint: &str, protocol: crate::ProviderProtocol) -> Provider {
         Provider {

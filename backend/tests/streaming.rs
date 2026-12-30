@@ -968,7 +968,7 @@ async fn assert_downstream_fragmented_tool_arguments(anthropic: bool) {
     let frames = [
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_weather","function":{"name":"weather","arguments":""}}]},"finish_reason":null}]}),
         json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"city\":"}}]},"finish_reason":null}]}),
-        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]},"finish_reason":null}]}),
+        json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_weather","function":{"name":"weather","arguments":"\"Paris\"}"}}]},"finish_reason":null}]}),
         json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
         json!({"choices":[],"usage":{"prompt_tokens":30,"completion_tokens":12}}),
     ];
@@ -1050,6 +1050,13 @@ async fn assert_downstream_fragmented_tool_arguments(anthropic: bool) {
         assert_eq!(starts.len(), 2, "{wire}");
         assert_eq!(starts[1]["index"], 1);
         assert_eq!(starts[1]["content_block"]["id"], "call_weather");
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|v| v["type"] == "content_block_stop" && v["index"] == 1)
+                .count(),
+            1
+        );
         let last = frames
             .iter()
             .rev()

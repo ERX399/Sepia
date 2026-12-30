@@ -124,6 +124,127 @@ async fn request(address: SocketAddr, key: &str, responses: bool) -> String {
         .unwrap()
 }
 
+async fn settlement_fixture(
+    reject: &[&str],
+    responses: bool,
+) -> (String, Store, sqlx::SqlitePool, tempfile::TempDir) {
+    let (address, store, key, directory) = gateway(delta("generated") + done(), false).await;
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("retention.db").display()
+    ))
+    .await
+    .unwrap();
+    let provider = store.providers().await.unwrap()[0].id;
+    store
+        .set_model_price(provider, "model", 1_000_000, 2_000_000, 0, 0)
+        .await
+        .unwrap();
+    for status in reject {
+        sqlx::query(&format!(
+            "CREATE TRIGGER reject_{status} BEFORE UPDATE OF status ON requests
+             WHEN NEW.status='{status}' BEGIN SELECT RAISE(ABORT, 'injected settlement failure'); END"
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let body = request(address, &key, responses).await;
+    // Drain the real asynchronous Drop guard before reading the ledger.
+    let _drained = store
+        .maintenance()
+        .enter(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert!(body.contains("generated"));
+    assert!(!body.contains("injected"));
+    (body, store, pool, directory)
+}
+
+#[tokio::test]
+async fn stream_settlement_gates_chat_success_and_bills_actual_usage_once() {
+    for reject in [false, true] {
+        let (body, store, pool, _directory) =
+            settlement_fixture(if reject { &["success"] } else { &[] }, false).await;
+        let row = store.requests().await.unwrap().remove(0);
+        let attempts = store.attempts(&row.id).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        let attempt = &attempts[0];
+        assert_eq!(attempt.status, "success");
+        assert_eq!((attempt.input_tokens, attempt.output_tokens), (3, 7));
+        let quota: (i64, i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT SUM(requests), SUM(tokens), SUM(amount_micros),
+                    (SELECT SUM(tokens) FROM quota_model_usage),
+                    (SELECT COUNT(*) FROM quota_reservations) FROM quota_usage",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                body.contains(r#""finish_reason":"stop""#),
+                body.contains("[DONE]"),
+                row.status.as_str(),
+                (row.input_tokens, row.output_tokens, row.cost_micros),
+                quota,
+            ),
+            (
+                !reject,
+                !reject,
+                if reject { "failed" } else { "success" },
+                (3, 7, 17),
+                (1, 10, 17, 10, 0),
+            )
+        );
+        assert_eq!(body.contains("request settlement unavailable"), reject);
+    }
+}
+
+#[tokio::test]
+async fn stream_settlement_never_refunds_when_the_failure_write_also_fails() {
+    let (body, store, pool, _directory) = settlement_fixture(&["success", "failed"], false).await;
+    let row = store.requests().await.unwrap().remove(0);
+    let attempt = store.attempts(&row.id).await.unwrap().remove(0);
+    assert_eq!((attempt.input_tokens, attempt.output_tokens), (3, 7));
+    assert!(matches!(row.status.as_str(), "routing" | "pending"));
+    let (reserved, counted): (i64, i64) = sqlx::query_as(
+        "SELECT token_estimate, (SELECT SUM(tokens) FROM quota_usage) FROM quota_reservations WHERE id = ?",
+    )
+    .bind(&row.id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(reserved > 0);
+    assert_eq!(reserved, counted);
+    assert!(body.contains("request settlement unavailable"));
+    assert!(!body.contains("[DONE]"));
+}
+
+#[tokio::test]
+async fn stream_settlement_failure_cannot_be_replayed_as_completed() {
+    let (body, store, _pool, _directory) = settlement_fixture(&["success"], true).await;
+    let row = store.requests().await.unwrap().remove(0);
+    let saved = store.response(1, &row.id).await.unwrap().unwrap();
+    assert_eq!(saved.status, "failed");
+    let events: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.last().unwrap()["type"], "response.failed");
+    assert!(!body.contains("response.completed"));
+    assert_eq!(saved.stream_events, events);
+    assert_eq!(
+        saved.response_json.unwrap(),
+        events.last().unwrap()["response"]
+    );
+    assert_eq!(row.status, "failed");
+    assert_eq!(
+        (row.input_tokens, row.output_tokens, row.cost_micros),
+        (3, 7, 17)
+    );
+}
+
 #[tokio::test]
 async fn oversized_unframed_sse_fails_with_a_reason_and_downstream_error() {
     let frames = format!(

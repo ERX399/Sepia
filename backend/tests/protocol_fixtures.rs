@@ -929,3 +929,237 @@ fn anthropic_usage_frame_waits_for_block_close_and_terminal() {
             "cache_read_input_tokens":5,"cache_creation_input_tokens":3})
     );
 }
+
+fn response_frame(event: Value) -> String {
+    format!("data: {event}\n\n")
+}
+
+fn message_done(index: usize, parts: Value) -> String {
+    response_frame(
+        json!({"type":"response.output_item.done","output_index":index,
+        "item":{"type":"message","content":parts}}),
+    )
+}
+
+#[test]
+fn responses_text_snapshots_recover_message_only_and_complete_once() {
+    use sepia_gateway::protocol::SseDecoder;
+    let part = json!({"type":"output_text","text":"全文"});
+    let added = response_frame(
+        json!({"type":"response.output_item.added","item":{"type":"message","content":[part]}}),
+    );
+    let delta = response_frame(json!({"type":"response.output_text.delta","delta":"全"}));
+    let done = response_frame(json!({"type":"response.output_text.done","text":"全文"}));
+    let item = message_done(0, json!([part]));
+    let terminal = response_frame(
+        json!({"type":"response.completed","response":{"status":"completed","output":[]}}),
+    );
+    for (frames, expected) in [
+        (vec![&item, &terminal], vec!["全文"]),
+        (vec![&added, &done, &item, &terminal], vec!["全文"]),
+        (vec![&delta, &done, &item, &terminal], vec!["全", "文"]),
+        (
+            vec![&delta, &item, &item, &done, &delta, &terminal],
+            vec!["全", "文"],
+        ),
+        (vec![&done, &done, &item, &delta, &terminal], vec!["全文"]),
+    ] {
+        let mut decoder = SseDecoder::new(Protocol::OpenAIResponses);
+        let mut wire = String::new();
+        let mut events = Vec::new();
+        for frame in frames {
+            wire.push_str(frame);
+            let step = decoder.decode(frame).unwrap();
+            if frame == &added {
+                assert!(step.is_empty());
+            }
+            events.extend(step);
+        }
+        assert_eq!(
+            events,
+            decode_sse(Protocol::OpenAIResponses, &wire).unwrap()
+        );
+        let mut expected: Vec<_> = expected
+            .into_iter()
+            .map(|text| StreamEvent::Delta(text.into()))
+            .collect();
+        expected.push(StreamEvent::Stop(FinishReason::Stop));
+        assert_eq!(events, expected);
+    }
+}
+
+#[test]
+fn responses_text_snapshots_keep_output_and_original_part_indices() {
+    let frames = [
+        response_frame(
+            json!({"type":"response.output_text.delta","output_index":8,"content_index":1,"delta":"α"}),
+        ),
+        response_frame(
+            json!({"type":"response.output_text.delta","output_index":2,"content_index":1,"delta":"B"}),
+        ),
+        response_frame(
+            json!({"type":"response.output_text.done","output_index":2,"content_index":1,"text":"B"}),
+        ),
+        message_done(
+            8,
+            json!([{"type":"refusal","refusal":"hidden"},{"type":"output_text","text":"αβ"},{"type":"output_text","text":"C"}]),
+        ),
+        message_done(
+            2,
+            json!([{"type":"output_text","text":"D"},{"type":"output_text","text":"B"}]),
+        ),
+    ];
+    let expected = ["α", "B", "β", "C", "D"].map(|s| StreamEvent::Delta(s.into()));
+    assert_eq!(
+        decode_sse(Protocol::OpenAIResponses, &frames.concat()).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn responses_text_output_index_is_checked_before_deduplication() {
+    let first = message_done(0, json!([{"type":"output_text","text":"甲"}]));
+    for mut event in [
+        json!({"type":"response.output_text.delta","delta":"乙"}),
+        json!({"type":"response.output_text.done","text":"乙"}),
+        json!({"type":"response.output_item.done","item":{"type":"message",
+            "content":[{"type":"output_text","text":"乙"}]}}),
+    ] {
+        let decode = |event: &Value| {
+            let wire = format!("{first}{}", response_frame(event.clone()));
+            decode_sse(Protocol::OpenAIResponses, &wire)
+        };
+        let first_only = [StreamEvent::Delta("甲".into())];
+        assert_eq!(decode(&event).unwrap(), first_only);
+        event["output_index"] = Value::Null;
+        assert_eq!(decode(&event).unwrap(), first_only);
+        event["output_index"] = json!(1);
+        assert_eq!(
+            decode(&event).unwrap(),
+            [
+                StreamEvent::Delta("甲".into()),
+                StreamEvent::Delta("乙".into())
+            ]
+        );
+        for invalid in [
+            json!("1"),
+            json!(-1),
+            json!(1.5),
+            json!(18446744073709551616.0),
+            #[cfg(target_pointer_width = "32")]
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            event["output_index"] = invalid;
+            assert!(
+                decode(&event).unwrap_err().contains("output_index"),
+                "{event}"
+            );
+        }
+    }
+}
+
+#[test]
+fn responses_text_rejects_invalid_output_index_only_before_terminal() {
+    use sepia_gateway::protocol::SseDecoder;
+
+    let message = json!({"type":"message","content":[{"type":"output_text","text":"全文"}]});
+    let frames = [
+        json!({"type":"response.output_text.delta","output_index":"1","delta":"全文"}),
+        json!({"type":"response.output_text.done","output_index":"1","text":"全文"}),
+        json!({"type":"response.output_item.done","output_index":"1","item":message}),
+        json!({"type":"response.output_item.added","output_index":"1","item":message}),
+    ]
+    .map(response_frame);
+    for frame in &frames {
+        assert!(
+            decode_sse(Protocol::OpenAIResponses, frame)
+                .unwrap_err()
+                .contains("output_index"),
+            "{frame}"
+        );
+    }
+
+    let delta = response_frame(json!({"type":"response.output_text.delta","delta":"全文"}));
+    for (terminal, reason) in [
+        (
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+            FinishReason::Stop,
+        ),
+        (
+            json!({"type":"response.incomplete","response":{"status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"}}}),
+            FinishReason::Length,
+        ),
+    ] {
+        let mut decoder = SseDecoder::new(Protocol::OpenAIResponses);
+        let terminal = response_frame(terminal);
+        assert_eq!(
+            decoder.decode(&delta).unwrap(),
+            [StreamEvent::Delta("全文".into())]
+        );
+        assert_eq!(
+            decoder.decode(&terminal).unwrap(),
+            [StreamEvent::Stop(reason)]
+        );
+        for frame in &frames {
+            assert_eq!(decoder.decode(frame), Ok(Vec::new()), "{terminal} {frame}");
+        }
+        assert!(decoder.decode(&terminal).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn responses_text_snapshots_reject_bad_parts_and_conflicting_prefixes() {
+    let prefix = response_frame(json!({"type":"response.output_text.delta","delta":"abc"}));
+    for bad in [
+        response_frame(json!({"type":"response.output_text.done","text":"ab"})),
+        message_done(0, json!([{"type":"output_text","text":"ABC"}])),
+        message_done(0, json!([{"type":"output_text","text":false}])),
+        message_done(0, json!([{"type":"output_text"}])),
+    ] {
+        assert!(decode_sse(Protocol::OpenAIResponses, &format!("{prefix}{bad}")).is_err());
+    }
+}
+
+#[test]
+fn responses_text_snapshots_bound_live_prefixes_and_completed_parts() {
+    use sepia_gateway::protocol::SseDecoder;
+    let mut decoder = SseDecoder::new(Protocol::OpenAIResponses);
+    let chunk = "x".repeat(512 * 1024);
+    let delta = |index| {
+        response_frame(
+            json!({"type":"response.output_text.delta","output_index":index,"delta":chunk}),
+        )
+    };
+    let first = delta(0);
+    let second = delta(1);
+    decoder.decode(&first).unwrap();
+    for _ in 0..31 {
+        decoder.decode(&second).unwrap();
+    }
+    decoder
+        .decode(&response_frame(
+            json!({"type":"response.output_text.done","text":chunk}),
+        ))
+        .unwrap();
+    decoder.decode(&second).unwrap();
+    assert!(decoder.decode(&second).is_err_and(|e| e.contains("limit")));
+    let mut decoder = SseDecoder::new(Protocol::OpenAIResponses);
+    for i in 0..4096 {
+        decoder
+            .decode(&message_done(
+                i,
+                json!([{"type":"output_text","text":"ok"}]),
+            ))
+            .unwrap();
+    }
+    assert!(
+        decoder
+            .decode(&message_done(
+                4096,
+                json!([{"type":"output_text","text":"more"}])
+            ))
+            .unwrap_err()
+            .contains("limit")
+    );
+}

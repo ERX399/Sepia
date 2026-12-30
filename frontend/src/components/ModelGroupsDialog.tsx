@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import { Check, Layers, Pencil, Plus, Search, Trash2, X } from 'lucide-react'
+import { useDeleteConfirmation } from './DeleteConfirmation'
 import { api } from '../api'
 import { ALL_ROUTES_GROUP_ID, scopedModels, setVisibleMembers } from '../key-models'
 import { modelGroupEditorControls } from '../model-group-editor'
@@ -83,14 +84,11 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
       setError(cause instanceof Error ? cause.message : String(cause))
     }
   }
-  const remove = async (id: number) => {
-    try {
-      await run(() => api(`/api/v1/model-groups/${id}`, { method: 'DELETE' }), ['modelGroups'])
-      notify(t('modelGroupDeleted'))
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    }
-  }
+  const deletion = useDeleteConfirmation()
+  const remove = (id: number, name: string) => deletion.request(name, 'modelGroupDeleteWarning', async () => {
+    await run(() => api(`/api/v1/model-groups/${id}`, { method: 'DELETE' }), ['modelGroups'])
+    notify(t('modelGroupDeleted'))
+  })
 
   if (editor) {
     const { draftDisabled, bulkDisabled } = modelGroupEditorControls(busy, visibleOptions.length)
@@ -186,7 +184,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
               </div>
               <div className="model-group-row-actions">
                 <button type="button" className="icon-button" onClick={() => startEdit(group)} aria-label={t('modelGroupEdit')}><Pencil size={15} /></button>
-                <button type="button" className="icon-button danger-icon" onClick={() => remove(group.id)} aria-label={t('deleteNamed', { name: group.name })}><Trash2 size={15} /></button>
+                <button type="button" className="icon-button danger-icon" disabled={deletion.busy} onClick={() => remove(group.id, group.name)} aria-label={t('deleteNamed', { name: group.name })}><Trash2 size={15} /></button>
               </div>
             </div>
           ))}
@@ -201,6 +199,7 @@ export default function ModelGroupsDialog({ open, onClose }: { open: boolean; on
           <button type="button" className="button secondary" onClick={onClose}>{t('close')}</button>
         </div>
       </div>
+      {deletion.dialog}
     </Modal>
   )
 }

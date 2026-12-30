@@ -6,21 +6,25 @@
 //! file is written in the version 2 list layout only; the flat single-S3 file
 //! an older gateway wrote is read in place and migrates on the first change.
 use base64::Engine;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use hmac::{Hmac, Mac};
-use rand::RngCore;
 use russh::keys::HashAlg;
+use russh_sftp::{
+    client::{RawSftpSession, rawsession::PendingWrite},
+    protocol::{FileAttributes, SftpHandle},
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, LazyLock, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::{Instant, timeout, timeout_at};
 
 use super::{RemoteResult, blocking, file_sha256, private_create, remote_path};
 use crate::KeyStore;
@@ -29,6 +33,8 @@ use crate::KeyStore;
 const REMOTE_FILE_LIMIT: usize = 32 * 1024;
 /// One whole upload or download may take this long.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+const CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
+const SFTP_GRACE: Duration = Duration::from_secs(1);
 /// Reading a host key stops here, with or without an answer.
 const HOST_KEY_TIMEOUT: Duration = Duration::from_secs(15);
 const TRANSFER_CHUNK: usize = 64 * 1024;
@@ -705,12 +711,10 @@ fn validate_local(
             RemoteRejected::new(LOCAL_MISSING, "local copy directory does not exist").into(),
         );
     }
-    let mut random = [0u8; 4];
-    rand::rng().fill_bytes(&mut random);
-    let probe = canonical.join(format!(".sepia-write-probe-{}", hex::encode(random)));
-    let writable = fs::write(&probe, b"").and_then(|_| fs::remove_file(&probe));
+    // Exercise the same creation and cleanup primitives as an actual copy.
+    let writable = LocalTemp::create(&canonical, &temporary_name("probe"))
+        .and_then(|temporary| temporary.finish(None));
     if writable.is_err() {
-        let _ = fs::remove_file(&probe);
         return Err(
             RemoteRejected::new(LOCAL_UNWRITABLE, "local copy directory is not writable").into(),
         );
@@ -951,8 +955,8 @@ impl RemoteFailureCode {
 pub(super) enum Destination {
     S3(S3Dest),
     Webdav(WebdavDest),
-    // Boxed: the decoded private key makes this by far the largest variant.
-    Sftp(Box<SftpDest>),
+    // Cleanup may need to reconnect after the caller has been cancelled.
+    Sftp(Arc<SftpDest>),
     Local(LocalDest),
 }
 
@@ -968,6 +972,7 @@ impl Destination {
                     )
                 })
         };
+        let destination_id = &stored.id;
         Ok(match &stored.target {
             RemoteTarget::S3(stored) => Destination::S3(S3Dest {
                 endpoint: stored.endpoint.clone(),
@@ -982,7 +987,8 @@ impl Destination {
                 username: stored.username.clone(),
                 password: unseal(&stored.secret_nonce, &stored.secret_ciphertext)?,
             }),
-            RemoteTarget::Sftp(stored) => Destination::Sftp(Box::new(SftpDest {
+            RemoteTarget::Sftp(stored) => Destination::Sftp(Arc::new(SftpDest {
+                destination_id: destination_id.clone(),
                 host: stored.host.clone(),
                 port: stored.port,
                 path: stored.path.clone(),
@@ -1012,6 +1018,7 @@ impl Destination {
                 },
             })),
             RemoteTarget::Local(stored) => Destination::Local(LocalDest {
+                destination_id: destination_id.clone(),
                 directory: PathBuf::from(&stored.directory),
             }),
         })
@@ -1019,28 +1026,26 @@ impl Destination {
 
     /// Copies the archive `source` to the destination as `{id}.sepia`,
     /// counting in `sent` every byte read for the copy.
-    pub(super) async fn store(
+    async fn store(
         &self,
         id: &str,
         source: &Path,
+        expected: u64,
         sent: &Arc<AtomicU64>,
+        publishing: &mut Option<LocalPublication>,
     ) -> Result<(), RemoteFailure> {
-        let copy = async {
-            match self {
-                Self::S3(dest) => dest.store(id, source, sent).await,
-                Self::Webdav(dest) => dest.store(id, source, sent).await,
-                Self::Sftp(dest) => dest.store(id, source, sent).await,
-                Self::Local(dest) => dest.store(id, source, sent).await,
+        let deadline = Instant::now() + TRANSFER_TIMEOUT;
+        match self {
+            Self::S3(dest) => {
+                transfer_until(deadline, dest.store(id, source, expected, sent)).await
             }
-        };
-        tokio::time::timeout(TRANSFER_TIMEOUT, copy)
-            .await
-            .unwrap_or_else(|_| {
-                Err(RemoteFailure::new(
-                    RemoteFailureCode::Timeout,
-                    "remote copy timed out",
-                ))
-            })
+            Self::Webdav(dest) => transfer_until(deadline, dest.store(id, source, sent)).await,
+            Self::Sftp(dest) => dest.store_until(id, source, sent, deadline).await,
+            Self::Local(dest) => {
+                dest.store_until(id, source, sent, deadline, publishing)
+                    .await
+            }
+        }
     }
 
     /// Copies the destination's `{id}.sepia` into `staging`, never more than
@@ -1072,13 +1077,13 @@ impl Destination {
 
 /// Uploads one archive to one destination, retrying transient failures up to
 /// three times (1 s, then 2 s), and reports the outcome for the backup record.
-/// `sent` counts the bytes read for the current attempt; it restarts at 0
-/// with every retry.
+/// `sent` restarts at 0 only when beginning a new copy.
 pub(super) async fn replicate(
     stored: &RemoteStored,
     keys: &KeyStore,
     id: &str,
     source: &Path,
+    expected: u64,
     sent: &Arc<AtomicU64>,
 ) -> RemoteResult {
     let mut result = RemoteResult {
@@ -1100,10 +1105,17 @@ pub(super) async fn replicate(
             return result;
         }
     };
+    // A late publication belongs only to this archive and destination.
+    let mut publishing = None;
     for attempt in 1..=3u8 {
         result.attempts = attempt;
-        sent.store(0, Ordering::Relaxed);
-        match destination.store(id, source, sent).await {
+        if publishing.is_none() {
+            sent.store(0, Ordering::Relaxed);
+        }
+        match destination
+            .store(id, source, expected, sent, &mut publishing)
+            .await
+        {
             Ok(()) => {
                 result.remote = "uploaded".into();
                 result.code.clear();
@@ -1166,40 +1178,94 @@ fn remote_http_client() -> Result<reqwest::Client, RemoteFailure> {
         })
 }
 
-/// A file streamed as a request body without holding it in memory, counting
-/// in `sent` the bytes read for it so far.
+fn upload_unavailable(_: io::Error) -> RemoteFailure {
+    RemoteFailure::new(
+        RemoteFailureCode::LocalUnavailable,
+        "backup file unavailable",
+    )
+}
+
 async fn streaming_body(path: &Path, sent: Arc<AtomicU64>) -> Result<reqwest::Body, RemoteFailure> {
-    let mut file = tokio::fs::File::open(path).await.map_err(|_| {
-        RemoteFailure::new(
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(upload_unavailable)?;
+    Ok(counted_body(file, sent, None))
+}
+
+async fn s3_body(
+    path: &Path,
+    expected: u64,
+    sent: Arc<AtomicU64>,
+) -> Result<(reqwest::Body, Arc<AtomicBool>), RemoteFailure> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(upload_unavailable)?;
+    let metadata = file.metadata().await.map_err(upload_unavailable)?;
+    if !metadata.is_file() {
+        return Err(RemoteFailure::new(
             RemoteFailureCode::LocalUnavailable,
-            "backup file unavailable",
-        )
-    })?;
+            "backup is not a regular file",
+        ));
+    }
+    // Every attempt must send the length recorded when the archive was created.
+    if metadata.len() != expected {
+        return Err(RemoteFailure::new(
+            RemoteFailureCode::LocalUnavailable,
+            "backup file length changed",
+        ));
+    }
+    let failed = Arc::new(AtomicBool::new(false));
+    let body = counted_body(file, sent, Some((expected, failed.clone())));
+    Ok((body, failed))
+}
+
+fn read_limit(remaining: Option<u64>) -> usize {
+    remaining.unwrap_or(u64::MAX).min(TRANSFER_CHUNK as u64) as usize
+}
+
+/// WebDAV reads to EOF. S3 must deliver exactly the advertised byte count.
+fn counted_body(
+    mut file: tokio::fs::File,
+    sent: Arc<AtomicU64>,
+    fixed: Option<(u64, Arc<AtomicBool>)>,
+) -> reqwest::Body {
     let stream = async_stream::stream! {
         let mut buffer = vec![0; TRANSFER_CHUNK];
-        loop {
-            match file.read(&mut buffer).await {
-                Ok(0) => break,
+        let mut remaining = fixed.as_ref().map(|(length, _)| *length);
+        while remaining != Some(0) {
+            match file.read(&mut buffer[..read_limit(remaining)]).await {
+                Ok(0) => {
+                    if let Some((_, failed)) = &fixed {
+                        failed.store(true, Ordering::Release);
+                        yield Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    break;
+                }
                 Ok(n) => {
+                    remaining = remaining.map(|left| left - n as u64);
                     sent.fetch_add(n as u64, Ordering::Relaxed);
-                    yield Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(&buffer[..n]));
+                    yield Ok(bytes::Bytes::copy_from_slice(&buffer[..n]));
                 }
                 Err(error) => {
+                    if let Some((_, failed)) = &fixed {
+                        failed.store(true, Ordering::Release);
+                    }
                     yield Err(error);
                     break;
                 }
             }
         }
     };
-    Ok(reqwest::Body::wrap_stream(stream))
+    reqwest::Body::wrap_stream(stream)
 }
 
-/// Copies `source` over `temporary` in 64 KiB blocks, counting in `sent` the
-/// bytes read: the copy's size is what the caller reports as its progress.
-async fn copy_counting(source: &Path, temporary: &Path, sent: &AtomicU64) -> Result<(), io::Error> {
+/// Copies into an exclusively created temporary file, syncing it before publication.
+async fn copy_counting(
+    source: &Path,
+    mut output: tokio::fs::File,
+    sent: &AtomicU64,
+) -> Result<(), io::Error> {
     let mut input = tokio::fs::File::open(source).await?;
-    let mut output =
-        tokio::fs::File::from_std(private_create(temporary).map_err(io::Error::other)?);
     let mut buffer = vec![0; TRANSFER_CHUNK];
     loop {
         let n = input.read(&mut buffer).await?;
@@ -1362,11 +1428,11 @@ impl S3Dest {
         &self,
         method: reqwest::Method,
         id: &str,
-        body: Option<(&Path, &Arc<AtomicU64>)>,
+        body: Option<(&Path, u64, &Arc<AtomicU64>)>,
     ) -> Result<reqwest::Response, RemoteFailure> {
         let (host, base, path) = self.target(id)?;
         let payload_hash = match body {
-            Some((file, _)) => {
+            Some((file, _, _)) => {
                 let file = file.to_path_buf();
                 blocking(move || file_sha256(&file))
                     .await
@@ -1405,12 +1471,24 @@ impl S3Dest {
             .header("x-amz-date", stamp)
             .header("x-amz-content-sha256", payload_hash)
             .header("authorization", authorization);
-        if let Some((file, sent)) = body {
-            request = request.body(streaming_body(file, sent.clone()).await?);
+        let mut read_failed = None;
+        if let Some((file, expected, sent)) = body {
+            let (body, failed) = s3_body(file, expected, sent.clone()).await?;
+            read_failed = Some(failed);
+            request = request
+                .header(reqwest::header::CONTENT_LENGTH, expected)
+                .body(body);
         }
-        request
-            .send()
-            .await
+        let response = request.send().await;
+        // reqwest can wrap a body error as a transport failure. Retrying a
+        // short read would sign a different, truncated archive.
+        if read_failed.is_some_and(|failed| failed.load(Ordering::Acquire)) {
+            return Err(RemoteFailure::new(
+                RemoteFailureCode::LocalUnavailable,
+                "backup file could not be read",
+            ));
+        }
+        response
             .map_err(|_| RemoteFailure::new(RemoteFailureCode::Unreachable, "S3 request failed"))
     }
 
@@ -1418,10 +1496,11 @@ impl S3Dest {
         &self,
         id: &str,
         source: &Path,
+        expected: u64,
         sent: &Arc<AtomicU64>,
     ) -> Result<(), RemoteFailure> {
         let response = self
-            .request(reqwest::Method::PUT, id, Some((source, sent)))
+            .request(reqwest::Method::PUT, id, Some((source, expected, sent)))
             .await?;
         let status = response.status();
         match status.is_success() {
@@ -1522,11 +1601,131 @@ impl WebdavDest {
     }
 }
 
+fn transfer_timeout() -> RemoteFailure {
+    RemoteFailure::new(RemoteFailureCode::Timeout, "remote copy timed out")
+}
+
+async fn transfer_until<T>(
+    deadline: Instant,
+    operation: impl Future<Output = Result<T, RemoteFailure>>,
+) -> Result<T, RemoteFailure> {
+    timeout_at(deadline, operation)
+        .await
+        .map_err(|_| transfer_timeout())?
+}
+
+fn temporary_name(id: &str) -> String {
+    let suffix = hex::encode(rand::random::<[u8; 8]>());
+    format!(".{id}.sepia.{suffix}.tmp")
+}
+
+fn cleanup_unconfirmed(destination_id: &str, name: &str, code: RemoteFailureCode) {
+    #[cfg(test)]
+    temporary_tests::UNCONFIRMED.with(|count| count.set(count.get() + 1));
+    // Only the generated basename and destination id are safe to log.
+    eprintln!(
+        "backup temporary file cleanup unconfirmed: destination={destination_id:?} temporary={name:?} code={}",
+        code_name(code)
+    );
+}
+
+/// Owns just this attempt's temporary name. The cleanup task survives cancellation
+/// even if the caller is cancelled while waiting for explicit error cleanup.
+struct TempGuard {
+    runtime: tokio::runtime::Handle,
+    cleanup: Option<futures_util::future::BoxFuture<'static, ()>>,
+}
+
+impl TempGuard {
+    fn new(
+        destination_id: &str,
+        name: &str,
+        remove: impl Future<Output = Result<(), RemoteFailureCode>> + Send + 'static,
+    ) -> Self {
+        let destination_id = destination_id.to_owned();
+        let name = name.to_owned();
+        let cleanup = async move {
+            let code = match timeout(CLEANUP_TIMEOUT, remove).await {
+                Ok(Ok(())) => return,
+                Ok(Err(code)) => code,
+                Err(_) => RemoteFailureCode::Timeout,
+            };
+            cleanup_unconfirmed(&destination_id, &name, code);
+        };
+        Self {
+            runtime: tokio::runtime::Handle::current(),
+            cleanup: Some(Box::pin(cleanup)),
+        }
+    }
+
+    fn start_cleanup(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        let task = self.cleanup.take()?;
+        Some(self.runtime.spawn(task))
+    }
+
+    async fn cleanup(mut self) {
+        if let Some(task) = self.start_cleanup() {
+            let _ = task.await;
+        }
+    }
+
+    async fn complete(mut self, outcome: Result<(), RemoteFailure>) -> Result<(), RemoteFailure> {
+        if outcome.is_ok() {
+            self.cleanup = None;
+        } else {
+            self.cleanup().await;
+        }
+        outcome
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        drop(self.start_cleanup());
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Local or mounted directory
 // ---------------------------------------------------------------------------
 
+mod local_temp;
+use local_temp::LocalTemp;
+
+async fn remove_local(temporary: Arc<LocalTemp>) -> Result<(), RemoteFailureCode> {
+    tokio::task::spawn_blocking(move || temporary.finish(None))
+        .await
+        .map_err(|_| RemoteFailureCode::LocalUnavailable)?
+        .map_err(|_| RemoteFailureCode::LocalUnavailable)
+}
+
+fn local_copy_failure() -> RemoteFailure {
+    RemoteFailure::new(RemoteFailureCode::LocalUnavailable, "local copy failed")
+}
+
+type LocalPublication = tokio::task::JoinHandle<(TempGuard, Result<(), RemoteFailure>)>;
+
+// A timeout cannot stop a running linkat. Keep its exact result across
+// attempts, so a retry never races it or mistakes a foreign file for success.
+async fn publish_local_until(
+    publishing: &mut Option<LocalPublication>,
+    deadline: Instant,
+    start: impl Future<Output = Result<LocalPublication, RemoteFailure>>,
+) -> Result<(), RemoteFailure> {
+    let task = match publishing {
+        Some(task) => task,
+        None => publishing.insert(start.await?),
+    };
+    let result = timeout_at(deadline, task)
+        .await
+        .map_err(|_| transfer_timeout())?;
+    *publishing = None;
+    let (guard, outcome) = result.map_err(|_| local_copy_failure())?;
+    guard.complete(outcome).await
+}
+
 pub(super) struct LocalDest {
+    destination_id: String,
     directory: PathBuf,
 }
 
@@ -1535,52 +1734,126 @@ impl LocalDest {
         self.directory.join(format!("{id}.sepia"))
     }
 
-    fn temporary_path(&self, id: &str) -> PathBuf {
-        let mut random = [0u8; 8];
-        rand::rng().fill_bytes(&mut random);
-        self.directory
-            .join(format!(".{id}.sepia.{}.tmp", hex::encode(random)))
-    }
-
-    async fn store(
+    async fn store_until(
         &self,
         id: &str,
         source: &Path,
         sent: &Arc<AtomicU64>,
+        deadline: Instant,
+        publishing: &mut Option<LocalPublication>,
     ) -> Result<(), RemoteFailure> {
-        let unavailable =
-            |detail: &str| RemoteFailure::new(RemoteFailureCode::LocalUnavailable, detail);
+        publish_local_until(
+            publishing,
+            deadline,
+            self.start_store(id, source, sent, deadline),
+        )
+        .await
+    }
+
+    async fn start_store(
+        &self,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+        deadline: Instant,
+    ) -> Result<LocalPublication, RemoteFailure> {
         // Restoring settings can move the archive directory, and symlinks
         // can change since setup. Use the checked directory for both paths.
-        let backups = source
-            .parent()
-            .ok_or_else(|| unavailable("local copy failed"))?;
-        let backups = tokio::fs::canonicalize(backups)
-            .await
-            .map_err(|_| unavailable("local copy failed"))?;
-        let directory = tokio::fs::canonicalize(&self.directory)
-            .await
-            .map_err(|_| unavailable("local copy failed"))?;
-        if directory.starts_with(&backups) {
-            return Err(unavailable(LOCAL_OUTSIDE_REQUIRED));
-        }
-        let destination = Self { directory };
-        let temporary = destination.temporary_path(id);
-        let copy = destination.copy_path(id);
-        let outcome = async {
-            copy_counting(source, &temporary, sent)
+        let destination = transfer_until(deadline, async {
+            let backups = source.parent().ok_or_else(local_copy_failure)?;
+            let backups = tokio::fs::canonicalize(backups)
                 .await
-                .map_err(|_| unavailable("local copy failed"))?;
-            // A retry replaces the copy an interrupted attempt left behind.
-            tokio::fs::rename(&temporary, &copy)
+                .map_err(|_| local_copy_failure())?;
+            let directory = tokio::fs::canonicalize(&self.directory)
                 .await
-                .map_err(|_| unavailable("local copy failed"))
-        }
+                .map_err(|_| local_copy_failure())?;
+            if directory.starts_with(&backups) {
+                return Err(RemoteFailure::new(
+                    RemoteFailureCode::LocalUnavailable,
+                    LOCAL_OUTSIDE_REQUIRED,
+                ));
+            }
+            Ok(Self {
+                destination_id: self.destination_id.clone(),
+                directory,
+            })
+        })
+        .await?;
+        destination
+            .start_publish(id, temporary_name(id), deadline, |output| {
+                copy_counting(source, output, sent)
+            })
+            .await
+    }
+
+    async fn start_publish<F: Future<Output = io::Result<()>>>(
+        &self,
+        id: &str,
+        name: String,
+        deadline: Instant,
+        write: impl FnOnce(tokio::fs::File) -> F,
+    ) -> Result<LocalPublication, RemoteFailure> {
+        let directory = self.directory.clone();
+        let destination_id = self.destination_id.clone();
+        // Install ownership in the blocking operation itself. If the caller
+        // leaves during create, dropping its late result still schedules removal.
+        let mut opening = tokio::task::spawn_blocking(move || {
+            let temporary =
+                Arc::new(LocalTemp::create(&directory, &name).map_err(|_| local_copy_failure())?);
+            let guard = if local_temp::ANONYMOUS {
+                // The descriptor itself is the cleanup guard, even if a
+                // blocking write finishes after cancellation.
+                TempGuard {
+                    runtime: tokio::runtime::Handle::current(),
+                    cleanup: None,
+                }
+            } else {
+                TempGuard::new(&destination_id, &name, remove_local(temporary.clone()))
+            };
+            let file = temporary
+                .file
+                .try_clone()
+                .map_err(|_| local_copy_failure())?;
+            Ok::<_, RemoteFailure>((file, temporary, guard))
+        });
+        let (output, temporary, mut guard) = match timeout_at(deadline, &mut opening).await {
+            Ok(result) => result.map_err(|_| local_copy_failure())??,
+            Err(_) => {
+                // Abort if still queued. An already running filesystem call
+                // cannot be interrupted, so give it the cleanup budget to settle.
+                opening.abort();
+                let _ = timeout(CLEANUP_TIMEOUT, async {
+                    if let Ok(Ok((file, _, guard))) = opening.await {
+                        drop(file);
+                        guard.cleanup().await;
+                    }
+                })
+                .await;
+                return Err(transfer_timeout());
+            }
+        };
+        let written = transfer_until(deadline, async {
+            write(tokio::fs::File::from_std(output))
+                .await
+                .map_err(|_| local_copy_failure())
+        })
         .await;
-        if outcome.is_err() {
-            let _ = tokio::fs::remove_file(&temporary).await;
+        if let Err(failure) = written {
+            guard.cleanup().await;
+            return Err(failure);
         }
-        outcome
+        // A blocking publication can outlive the caller. Move the guard into that
+        // operation so cancellation cannot run cleanup against it concurrently.
+        let target = format!("{id}.sepia");
+        Ok(tokio::task::spawn_blocking(move || {
+            let outcome = temporary
+                .finish(Some(&target))
+                .map_err(|_| local_copy_failure());
+            if outcome.is_ok() {
+                guard.cleanup = None;
+            }
+            (guard, outcome)
+        }))
     }
 
     async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
@@ -1622,6 +1895,7 @@ impl LocalDest {
 // ---------------------------------------------------------------------------
 
 pub(super) struct SftpDest {
+    destination_id: String,
     host: String,
     port: u16,
     path: String,
@@ -1679,15 +1953,28 @@ impl russh::client::Handler for HostKeyReader {
     }
 }
 
-/// An authenticated SSH session with an open SFTP channel.
+/// Uploads need WRITE receipts independently of the optional FSYNC.
 struct SftpConnection {
-    session: russh::client::Handle<SftpClient>,
-    sftp: russh_sftp::client::SftpSession,
+    // In-memory protocol tests use a duplex stream without an SSH transport.
+    session: Option<russh::client::Handle<SftpClient>>,
+    sftp: RawSftpSession,
     path: String,
+    fsync: bool,
+    posix_rename: bool,
+    packet_limit: u64,
+    write_limit: u64,
 }
 
 impl SftpDest {
-    async fn connect(&self) -> Result<SftpConnection, RemoteFailure> {
+    async fn channel(
+        &self,
+    ) -> Result<
+        (
+            russh::client::Handle<SftpClient>,
+            russh::Channel<russh::client::Msg>,
+        ),
+        RemoteFailure,
+    > {
         let mut config = russh::client::Config::default();
         config.keepalive_interval = Some(Duration::from_secs(15));
         config.keepalive_max = 3;
@@ -1745,111 +2032,55 @@ impl SftpDest {
             .request_subsystem(true, "sftp")
             .await
             .map_err(ssh_failure)?;
+        Ok((session, channel))
+    }
+
+    async fn connect(&self) -> Result<SftpConnection, RemoteFailure> {
+        let (session, channel) = self.channel().await?;
+        SftpConnection::new(Some(session), channel.into_stream(), self.path.clone()).await
+    }
+
+    async fn store_until(
+        self: &Arc<Self>,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+        deadline: Instant,
+    ) -> Result<(), RemoteFailure> {
+        let connection = transfer_until(deadline, self.connect()).await?;
+        let destination = self.clone();
+        connection
+            .publish_until(
+                &self.destination_id,
+                id,
+                source,
+                sent,
+                deadline,
+                async move { destination.connect().await },
+            )
+            .await
+    }
+
+    async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
+        let (session, channel) = self.channel().await?;
         let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
             .await
             .map_err(sftp_failure)?;
-        Ok(SftpConnection {
-            session,
-            sftp,
-            path: self.path.clone(),
-        })
+        let path = format!("{}/{id}.sepia", self.path);
+        let outcome = Self::fetch_file(&sftp, &path, limit, staging).await;
+        let _ = session
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
+        outcome
     }
 
-    async fn store(
-        &self,
-        id: &str,
-        source: &Path,
-        sent: &Arc<AtomicU64>,
+    async fn fetch_file(
+        sftp: &russh_sftp::client::SftpSession,
+        path: &str,
+        limit: u64,
+        staging: &Path,
     ) -> Result<(), RemoteFailure> {
-        let connection = self.connect().await?;
-        let outcome = connection.store(id, source, sent).await;
-        connection.finish().await;
-        outcome
-    }
-
-    async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
-        let connection = self.connect().await?;
-        let outcome = connection.fetch(id, limit, staging).await;
-        connection.finish().await;
-        outcome
-    }
-}
-
-impl SftpConnection {
-    fn remote_path(&self, name: &str) -> String {
-        format!("{}/{}", self.path, name)
-    }
-
-    /// Opens `path` for writing, creating the destination directory once when
-    /// it is what the server reports missing.
-    async fn create(&self, path: &str) -> Result<russh_sftp::client::fs::File, RemoteFailure> {
-        match self.sftp.create(path).await {
-            Ok(file) => Ok(file),
-            Err(russh_sftp::client::error::Error::Status(status))
-                if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
-            {
-                let _ = self.sftp.create_dir(&self.path).await;
-                self.sftp.create(path).await.map_err(sftp_failure)
-            }
-            Err(error) => Err(sftp_failure(error)),
-        }
-    }
-
-    async fn store(
-        &self,
-        id: &str,
-        source: &Path,
-        sent: &Arc<AtomicU64>,
-    ) -> Result<(), RemoteFailure> {
-        let mut random = [0u8; 8];
-        rand::rng().fill_bytes(&mut random);
-        let temporary = self.remote_path(&format!(".{id}.sepia.{}.tmp", hex::encode(random)));
-        let final_path = self.remote_path(&format!("{id}.sepia"));
-        let io_failure = |error: io::Error| {
-            RemoteFailure::new(RemoteFailureCode::RemoteError, format!("SFTP: {error}"))
-        };
-        let outcome = async {
-            let mut file = self.create(&temporary).await?;
-            let mut input = tokio::fs::File::open(source)
-                .await
-                .map_err(|_| staging_failure("backup file unavailable"))?;
-            let mut buffer = vec![0; TRANSFER_CHUNK];
-            loop {
-                let n = input
-                    .read(&mut buffer)
-                    .await
-                    .map_err(|_| staging_failure("backup file could not be read"))?;
-                if n == 0 {
-                    break;
-                }
-                sent.fetch_add(n as u64, Ordering::Relaxed);
-                file.write_all(&buffer[..n]).await.map_err(io_failure)?;
-            }
-            file.flush().await.map_err(io_failure)?;
-            file.close().await.map_err(io_failure)?;
-            let replaced = self
-                .sftp
-                .posix_rename(&temporary, &final_path)
-                .await
-                .map_err(sftp_failure)?;
-            if !replaced {
-                self.sftp
-                    .rename(&temporary, &final_path)
-                    .await
-                    .map_err(sftp_failure)?;
-            }
-            Ok(())
-        }
-        .await;
-        if outcome.is_err() {
-            let _ = self.sftp.remove_file(&temporary).await;
-        }
-        outcome
-    }
-
-    async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
-        let path = self.remote_path(&format!("{id}.sepia"));
-        match self.sftp.metadata(&path).await {
+        match sftp.metadata(path).await {
             Ok(metadata) if metadata.size.is_some_and(|size| size > limit) => {
                 return Err(too_large());
             }
@@ -1863,18 +2094,270 @@ impl SftpConnection {
             }
             _ => {}
         }
-        let file = self.sftp.open(&path).await.map_err(sftp_failure)?;
+        let file = sftp.open(path).await.map_err(sftp_failure)?;
         copy_into_staging(file, limit, staging, |error| {
             RemoteFailure::new(RemoteFailureCode::RemoteError, format!("SFTP: {error}"))
         })
         .await
     }
+}
 
-    async fn finish(self) {
-        let _ = self
-            .session
-            .disconnect(russh::Disconnect::ByApplication, "", "")
-            .await;
+impl SftpConnection {
+    async fn new(
+        session: Option<russh::client::Handle<SftpClient>>,
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+        path: String,
+    ) -> Result<Self, RemoteFailure> {
+        use russh_sftp::{client::Config, extensions};
+
+        let mut sftp = RawSftpSession::new(stream);
+        let version = sftp.init().await.map_err(sftp_failure)?;
+        let supports = |name: &str| version.extensions.get(name).is_some_and(|v| v == "1");
+        let limits = if supports(extensions::LIMITS) {
+            sftp.limits().await.map_err(sftp_failure)?.into()
+        } else {
+            Default::default()
+        };
+        sftp.set_limits(limits);
+        let config = Config::default();
+        let packet_limit = u64::from(config.max_write_packet_len.min(config.max_packet_len));
+        Ok(Self {
+            session,
+            sftp,
+            path,
+            fsync: supports(extensions::FSYNC),
+            posix_rename: supports(extensions::POSIX_RENAME),
+            packet_limit: packet_limit.min(limits.packet_len.unwrap_or(u64::MAX)),
+            write_limit: limits.write_len.unwrap_or(u64::MAX),
+        })
+    }
+
+    fn remote_path(&self, name: &str) -> String {
+        format!("{}/{}", self.path, name)
+    }
+
+    async fn remove_temporary(&self, path: &str) -> Result<(), RemoteFailureCode> {
+        match self.sftp.remove(path).await.map_err(sftp_failure) {
+            Ok(_) => Ok(()),
+            Err(e) if e.code == RemoteFailureCode::NotFound => Ok(()),
+            Err(e) => Err(e.code),
+        }
+    }
+
+    async fn publish_until(
+        self,
+        destination_id: &str,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+        deadline: Instant,
+        reconnect: impl Future<Output = Result<Self, RemoteFailure>> + Send + 'static,
+    ) -> Result<(), RemoteFailure> {
+        let connection = Arc::new(self);
+        let name = temporary_name(id);
+        let temporary = connection.remote_path(&name);
+        let original = connection.clone();
+        let path = temporary.clone();
+        let source = source.to_owned();
+        let sent = sent.clone();
+        let destination_id = destination_id.to_owned();
+        // Dropping the caller stops copying but cannot retract a sent OPEN or
+        // CLOSE. Keep their original waiters and connection alive until settled.
+        let (caller, mut stopped) = tokio::sync::watch::channel(());
+        let mut cancel_copy = stopped.clone();
+        let preparing = tokio::spawn(async move {
+            let prepare = async {
+                let file = original
+                    .create(&path, &destination_id, &name, &mut cancel_copy)
+                    .await?;
+                // Keep pending receipts outside the cancellable copy. Unlike
+                // File::flush, draining them here never submits an FSYNC.
+                let mut pending = FuturesOrdered::new();
+                let mut written = tokio::select! {
+                    biased;
+                    _ = cancel_copy.changed() => Err(transfer_timeout()),
+                    result = original.write(&file, &source, &sent, &mut pending) => result,
+                };
+                while let Some(reply) = pending.next().await {
+                    written = written.and(reply.map(|_| ()).map_err(sftp_io_failure));
+                }
+                if written.is_ok() && original.fsync {
+                    written = tokio::select! {
+                        biased;
+                        _ = cancel_copy.changed() => Err(transfer_timeout()),
+                        reply = original.sftp.fsync(&file) => reply.map(|_| ()).map_err(sftp_io_failure),
+                    };
+                }
+                if let Err(error) = original.sftp.close(file).await {
+                    let failure = sftp_io_failure(error);
+                    cleanup_unconfirmed(&destination_id, &name, failure.code);
+                    return written.and(Err(failure));
+                }
+                // Only now can NotFound mean that the temporary is gone.
+                // A late result dropped by the caller still runs this guard.
+                let cleanup = original.clone();
+                let temporary = path.clone();
+                let guard = TempGuard::new(&destination_id, &name, async move {
+                    if matches!(
+                        timeout(SFTP_GRACE, cleanup.remove_temporary(&temporary)).await,
+                        Ok(Ok(()))
+                    ) {
+                        return Ok(());
+                    }
+                    let fresh = reconnect.await.map_err(|e| e.code)?;
+                    fresh.remove_temporary(&temporary).await
+                });
+                if let Err(failure) = written {
+                    guard.cleanup().await;
+                    return Err(failure);
+                }
+                Ok(guard)
+            };
+            tokio::pin!(prepare);
+            tokio::select! {
+                result = &mut prepare => result,
+                _ = stopped.changed() => {
+                    if timeout(CLEANUP_TIMEOUT, prepare).await.is_err() {
+                        cleanup_unconfirmed(&destination_id, &name, RemoteFailureCode::Timeout);
+                    }
+                    Err(transfer_timeout())
+                }
+            }
+        });
+        let guard = timeout_at(deadline, preparing)
+            .await
+            .map_err(|_| transfer_timeout())?
+            .map_err(|_| {
+                RemoteFailure::new(RemoteFailureCode::RemoteError, "SFTP upload interrupted")
+            })??;
+        drop(caller);
+        let outcome = transfer_until(deadline, connection.publish(id, &temporary)).await;
+        let outcome = guard.complete(outcome).await;
+        let _ = timeout(SFTP_GRACE, connection.finish()).await;
+        outcome
+    }
+
+    async fn create(
+        &self,
+        path: &str,
+        destination_id: &str,
+        name: &str,
+        cancelled: &mut tokio::sync::watch::Receiver<()>,
+    ) -> Result<SftpHandle, RemoteFailure> {
+        use russh_sftp::{
+            client::error::Error,
+            protocol::{OpenFlags, StatusCode},
+        };
+        let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+        let mut tried_mkdir = false;
+        loop {
+            if cancelled.has_changed().is_err() {
+                return Err(transfer_timeout());
+            }
+            match self.sftp.open(path, flags, FileAttributes::empty()).await {
+                Ok(file) => return Ok(file.handle),
+                Err(Error::Status(status)) => {
+                    if tried_mkdir || status.status_code != StatusCode::NoSuchFile {
+                        return Err(sftp_failure(Error::Status(status)));
+                    }
+                    tried_mkdir = true;
+                    tokio::select! {
+                        _ = cancelled.changed() => return Err(transfer_timeout()),
+                        _ = self.sftp.mkdir(&self.path, FileAttributes::empty()) => {}
+                    }
+                }
+                Err(error) => {
+                    // No handle and no definite rejection. Never guess ownership.
+                    let failure = sftp_failure(error);
+                    cleanup_unconfirmed(destination_id, name, failure.code);
+                    return Err(failure);
+                }
+            }
+        }
+    }
+
+    async fn write(
+        &self,
+        file: &SftpHandle,
+        source: &Path,
+        sent: &AtomicU64,
+        pending: &mut FuturesOrdered<PendingWrite>,
+    ) -> Result<(), RemoteFailure> {
+        // Framed WRITE: length, type, request id, handle length, offset and data length.
+        let overhead = 25 + file.as_bytes().len() as u64;
+        let chunk = self
+            .packet_limit
+            .saturating_sub(overhead)
+            .min(self.write_limit) as usize;
+        if chunk == 0 {
+            return Err(RemoteFailure::new(
+                RemoteFailureCode::RemoteError,
+                "SFTP write limit too small",
+            ));
+        }
+        let window = russh_sftp::client::Config::default().max_concurrent_writes;
+        let mut offset = 0;
+        let mut input = tokio::fs::File::open(source)
+            .await
+            .map_err(|_| staging_failure("backup file unavailable"))?;
+        let mut buffer = vec![0; TRANSFER_CHUNK];
+        loop {
+            let n = input
+                .read(&mut buffer)
+                .await
+                .map_err(|_| staging_failure("backup file could not be read"))?;
+            if n == 0 {
+                break;
+            }
+            sent.fetch_add(n as u64, Ordering::Relaxed);
+            for data in buffer[..n].chunks(chunk) {
+                if pending.len() >= window {
+                    pending
+                        .next()
+                        .await
+                        .expect("full write window")
+                        .map_err(sftp_io_failure)?;
+                }
+                let reply = self
+                    .sftp
+                    .write_nowait(file, offset, data)
+                    .map_err(sftp_io_failure)?;
+                pending.push_back(reply);
+                offset += data.len() as u64;
+            }
+        }
+        Ok(())
+    }
+
+    async fn publish(&self, id: &str, temporary: &str) -> Result<(), RemoteFailure> {
+        let final_path = self.remote_path(&format!("{id}.sepia"));
+        if self.posix_rename {
+            self.sftp.posix_rename(temporary, &final_path).await
+        } else {
+            self.sftp.rename(temporary, &final_path).await
+        }
+        .map(|_| ())
+        .map_err(sftp_failure)
+    }
+
+    async fn finish(&self) {
+        if let Some(session) = &self.session {
+            let _ = session
+                .disconnect(russh::Disconnect::ByApplication, "", "")
+                .await;
+        }
+    }
+}
+
+fn sftp_io_failure(error: russh_sftp::client::error::Error) -> RemoteFailure {
+    use russh_sftp::client::error::Error;
+    match error {
+        Error::Timeout => sftp_failure(error),
+        Error::Status(status) => RemoteFailure::new(
+            RemoteFailureCode::RemoteError,
+            format!("SFTP: {}", status.error_message),
+        ),
+        other => RemoteFailure::new(RemoteFailureCode::RemoteError, format!("SFTP: {other}")),
     }
 }
 
@@ -1905,8 +2388,1008 @@ fn sftp_failure(error: russh_sftp::client::error::Error) -> RemoteFailure {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/sftp_fixture.rs"]
+mod sftp_fixture;
+
+#[cfg(test)]
+mod temporary_tests {
+    use super::*;
+    use local_temp::ANONYMOUS;
+    use sftp_fixture::{MemorySftp, RequestPause, SftpStore};
+    use std::future::pending;
+
+    const WATCHDOG: Duration = Duration::from_secs(10);
+
+    // These tests run on separate current-thread runtimes.
+    thread_local! {
+        pub(super) static UNCONFIRMED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn assert_local_temporary(path: &Path) {
+        if ANONYMOUS {
+            assert!(!path.try_exists().unwrap());
+        } else {
+            assert!(path.is_file());
+        }
+    }
+
+    impl LocalDest {
+        async fn publish_until<F: Future<Output = io::Result<()>>>(
+            &self,
+            id: &str,
+            name: String,
+            deadline: Instant,
+            write: impl FnOnce(tokio::fs::File) -> F,
+        ) -> Result<(), RemoteFailure> {
+            publish_local_until(
+                &mut None,
+                deadline,
+                self.start_publish(id, name, deadline, write),
+            )
+            .await
+        }
+    }
+
+    #[tokio::test]
+    async fn local_timeout_removes_only_owned_temp() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = LocalDest {
+            destination_id: "local".into(),
+            directory: directory.path().into(),
+        };
+        let copy = dest.copy_path("item");
+        let other = directory.path().join("other.tmp");
+        fs::write(&copy, b"previous").unwrap();
+        fs::write(&other, b"other").unwrap();
+        let name = temporary_name("item");
+        let path = directory.path().join(&name);
+        let mut entered = false;
+        let outcome = dest
+            .publish_until(
+                "item",
+                name,
+                Instant::now() + Duration::from_millis(500),
+                |output| {
+                    entered = true;
+                    assert_local_temporary(&path);
+                    async move {
+                        let _output = output;
+                        pending().await
+                    }
+                },
+            )
+            .await;
+        assert!(entered);
+        assert!(outcome.unwrap_err().code == RemoteFailureCode::Timeout);
+        assert!(!path.exists());
+        let collision = dest
+            .publish_until(
+                "item",
+                "other.tmp".into(),
+                Instant::now() + WATCHDOG,
+                |_| async { Ok(()) },
+            )
+            .await;
+        assert!(collision.unwrap_err().code == RemoteFailureCode::LocalUnavailable);
+        assert_eq!(fs::read(&copy).unwrap(), b"previous");
+        assert_eq!(fs::read(&other).unwrap(), b"other");
+    }
+
+    #[tokio::test]
+    async fn local_cancel_and_io_failure_leave_a_clean_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = LocalDest {
+            destination_id: "local".into(),
+            directory: directory.path().into(),
+        };
+        let name = temporary_name("item");
+        let path = directory.path().join(&name);
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let deadline = Instant::now() + WATCHDOG;
+        {
+            let mut upload =
+                std::pin::pin!(
+                    dest.publish_until("item", name, deadline, |output| async move {
+                        started.send(()).unwrap();
+                        let _output = output;
+                        pending().await
+                    })
+                );
+            tokio::select! {
+                result = ready => result.unwrap(),
+                _ = &mut upload => panic!("copy did not reach the write barrier"),
+            }
+            assert_local_temporary(&path);
+        }
+        timeout_at(deadline, async {
+            while path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let source_dir = tempfile::tempdir().unwrap();
+        let source = source_dir.path().join("archive");
+        let sent = Arc::new(AtomicU64::new(0));
+        let error = dest
+            .store_until("item", &source, &sent, deadline, &mut None)
+            .await
+            .unwrap_err();
+        assert!(error.code == RemoteFailureCode::LocalUnavailable);
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+        fs::write(&source, b"data").unwrap();
+        assert!(
+            dest.store_until("item", &source, &sent, deadline, &mut None)
+                .await
+                .is_ok()
+        );
+        assert_eq!(fs::read(dest.copy_path("item")).unwrap(), b"data");
+        assert_eq!(sent.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_replacement_survives_timeout_cancellation_and_publication() {
+        use std::os::unix::fs::MetadataExt;
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum End {
+            Timeout,
+            Cancel,
+            Publish,
+        }
+        for end in [End::Timeout, End::Cancel, End::Publish] {
+            let directory = tempfile::tempdir().unwrap();
+            let dest = LocalDest {
+                destination_id: "local".into(),
+                directory: directory.path().into(),
+            };
+            let previous = dest.copy_path("item");
+            fs::write(&previous, b"previous").unwrap();
+            let name = temporary_name("item");
+            let path = directory.path().join(&name);
+            let saved = directory.path().join("saved");
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let limit = if end == End::Timeout {
+                Duration::from_millis(500)
+            } else {
+                WATCHDOG
+            };
+            let before = UNCONFIRMED.get();
+            let mut upload = Box::pin(dest.publish_until(
+                "item",
+                name,
+                Instant::now() + limit,
+                |output| async {
+                    let owned = output.metadata().await.unwrap();
+                    let identity = (owned.dev(), owned.ino());
+                    if ANONYMOUS {
+                        assert_eq!(owned.nlink(), 0);
+                        assert!(!path.try_exists().unwrap());
+                    } else {
+                        fs::rename(&path, &saved).unwrap();
+                        let moved = fs::metadata(&saved).unwrap();
+                        assert_eq!(identity, (moved.dev(), moved.ino()));
+                    }
+                    fs::write(&path, b"replacement").unwrap();
+                    let replaced = fs::symlink_metadata(&path).unwrap();
+                    assert_ne!(identity, (replaced.dev(), replaced.ino()));
+                    if end != End::Publish {
+                        started.send(()).unwrap();
+                        pending::<()>().await;
+                    }
+                    drop(output);
+                    Ok(())
+                },
+            ));
+            if end == End::Cancel {
+                tokio::select! {
+                    result = ready => result.unwrap(),
+                    _ = &mut upload => panic!("copy did not reach the replacement barrier"),
+                }
+                drop(upload);
+            } else {
+                let failure = upload.await.unwrap_err();
+                let expected = if end == End::Timeout {
+                    RemoteFailureCode::Timeout
+                } else {
+                    RemoteFailureCode::LocalUnavailable
+                };
+                assert!(failure.code == expected);
+            }
+            if ANONYMOUS {
+                assert_eq!(UNCONFIRMED.get(), before);
+            } else {
+                timeout(WATCHDOG, async {
+                    while UNCONFIRMED.get() == before {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(saved.is_file());
+            }
+            assert_eq!(fs::read(&path).unwrap(), b"replacement");
+            assert_eq!(fs::read(&previous).unwrap(), b"previous");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn local_retry_uses_the_timed_out_publication_result() {
+        for collision in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let dest = LocalDest {
+                destination_id: "local".into(),
+                directory: directory.path().into(),
+            };
+            let source_dir = tempfile::tempdir().unwrap();
+            let source = source_dir.path().join("archive");
+            fs::write(&source, b"uploaded").unwrap();
+            let target = dest.copy_path("item");
+            if collision {
+                fs::write(&target, b"previous").unwrap();
+            }
+            let sent = Arc::new(AtomicU64::new(0));
+            let deadline = Instant::now() + WATCHDOG;
+            let task = dest
+                .start_store("item", &source, &sent, deadline)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            // Hold the real publication result past the first deadline.
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let delayed = tokio::spawn(async move {
+                let result = task.await.unwrap();
+                blocked.await.unwrap();
+                result
+            });
+            let mut publishing = None;
+            let first =
+                publish_local_until(&mut publishing, Instant::now(), async { Ok(delayed) }).await;
+            assert!(first.unwrap_err().code == RemoteFailureCode::Timeout);
+            fs::remove_file(&source).unwrap();
+            release.send(()).unwrap();
+            let retry = dest
+                .store_until("item", &source, &sent, deadline, &mut publishing)
+                .await;
+            assert!(publishing.is_none());
+            assert_eq!(sent.load(Ordering::Relaxed), 8);
+            if collision {
+                assert!(retry.unwrap_err().code == RemoteFailureCode::LocalUnavailable);
+                assert_eq!(fs::read(target).unwrap(), b"previous");
+            } else {
+                assert!(retry.is_ok());
+                assert_eq!(fs::read(target).unwrap(), b"uploaded");
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn local_publication_links_the_open_inode_despite_extra_stage_entries() {
+        use std::os::unix::fs::MetadataExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let dest = LocalDest {
+            destination_id: "local".into(),
+            directory: directory.path().into(),
+        };
+        let name = temporary_name("item");
+        let stage = directory.path().join(&name);
+        let before = UNCONFIRMED.get();
+        let mut original = None;
+        let outcome = dest
+            .publish_until(
+                "item",
+                name,
+                Instant::now() + WATCHDOG,
+                |mut output| async {
+                    output.write_all(b"data").await?;
+                    output.flush().await?;
+                    let owned = output.metadata().await?;
+                    drop(output);
+                    original = Some((owned.dev(), owned.ino()));
+                    // Previously an extra entry made rmdir fail after a successful rename.
+                    fs::create_dir_all(&stage)?;
+                    fs::write(stage.join("other"), b"other")?;
+                    Ok(())
+                },
+            )
+            .await;
+        let published = fs::metadata(dest.copy_path("item")).unwrap();
+        assert_eq!(original, Some((published.dev(), published.ino())));
+        assert_eq!(fs::read(dest.copy_path("item")).unwrap(), b"data");
+        assert!(outcome.is_ok());
+        assert_eq!(fs::read(stage.join("other")).unwrap(), b"other");
+        assert_eq!(UNCONFIRMED.get(), before);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn local_cleanup_ignores_empty_directory_and_late_publish_collision() {
+        for publish in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let dest = LocalDest {
+                destination_id: "local".into(),
+                directory: directory.path().into(),
+            };
+            let name = temporary_name("item");
+            let stage = directory.path().join(&name);
+            let target = dest.copy_path("item");
+            let outcome = dest
+                .publish_until("item", name, Instant::now() + WATCHDOG, |output| {
+                    drop(output);
+                    fs::create_dir(&stage).unwrap();
+                    fs::write(&target, b"previous").unwrap();
+                    async {
+                        if publish {
+                            Ok(())
+                        } else {
+                            Err(io::ErrorKind::Interrupted.into())
+                        }
+                    }
+                })
+                .await;
+            assert!(outcome.unwrap_err().code == RemoteFailureCode::LocalUnavailable);
+            assert!(stage.is_dir());
+            assert_eq!(fs::read(&target).unwrap(), b"previous");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn local_cleanup_retains_exclusive_handle_after_writer_drops() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = LocalDest {
+            destination_id: "local".into(),
+            directory: directory.path().into(),
+        };
+        let name = temporary_name("item");
+        let path = directory.path().join(&name);
+        let previous = dest.copy_path("item");
+        fs::write(&previous, b"previous").unwrap();
+        let mut entered = false;
+        let result = dest
+            .publish_until("item", name, Instant::now() + WATCHDOG, |output| {
+                drop(output);
+                entered = true;
+                assert!(fs::rename(&path, directory.path().join("moved")).is_err());
+                assert!(fs::remove_file(&path).is_err());
+                async { Err(io::ErrorKind::Interrupted.into()) }
+            })
+            .await;
+        assert!(entered && result.is_err());
+        assert!(!path.exists());
+        assert_eq!(fs::read(previous).unwrap(), b"previous");
+    }
+
+    #[tokio::test]
+    async fn concurrent_local_uploads_publish_their_own_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let dest = LocalDest {
+            destination_id: "local".into(),
+            directory: directory.path().into(),
+        };
+        let barrier = tokio::sync::Barrier::new(2);
+        let publish = |id: &'static str| {
+            let barrier = &barrier;
+            dest.publish_until(
+                id,
+                temporary_name(id),
+                Instant::now() + WATCHDOG,
+                move |mut output| async move {
+                    output.write_all(id.as_bytes()).await?;
+                    output.flush().await?;
+                    barrier.wait().await;
+                    Ok(())
+                },
+            )
+        };
+        let (first, second) = tokio::join!(publish("first"), publish("second"));
+        assert!(first.is_ok() && second.is_ok());
+        for id in ["first", "second"] {
+            assert_eq!(fs::read(dest.copy_path(id)).unwrap(), id.as_bytes());
+        }
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    type Store = Arc<tokio::sync::Mutex<SftpStore>>;
+
+    async fn connect_memory(store: Store) -> Result<SftpConnection, RemoteFailure> {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(server, MemorySftp::new(store)).await;
+        memory_client(client).await
+    }
+
+    async fn memory_client(
+        client: tokio::io::DuplexStream,
+    ) -> Result<SftpConnection, RemoteFailure> {
+        SftpConnection::new(None, client, "/copies".into()).await
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum PendingReply {
+        Refused,
+        Open,
+        Close,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Interruption {
+        Cancel,
+        Deadline,
+        Disconnect,
+    }
+
+    async fn interrupt_sftp(reply: PendingReply, interruption: Interruption) {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("empty");
+        fs::write(&source, []).unwrap();
+        let gate = Arc::new(RequestPause::default());
+        let mut initial = SftpStore {
+            collide: reply == PendingReply::Refused,
+            // A cancelled OPEN must skip FSYNC even if the server advertises it.
+            fsync_delay: (reply == PendingReply::Open).then_some(CLEANUP_TIMEOUT + SFTP_GRACE),
+            ..Default::default()
+        };
+        match reply {
+            PendingReply::Refused | PendingReply::Open => initial.pause_open = Some(gate.clone()),
+            PendingReply::Close => initial.pause_close = Some(gate.clone()),
+        }
+        let final_path = "/copies/item.sepia";
+        initial
+            .files
+            .insert(final_path.into(), b"previous".to_vec());
+        let store: Store = Arc::new(initial.into());
+        let (client, mut upstream) = tokio::io::duplex(64 * 1024);
+        let (mut downstream, server) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(server, MemorySftp::new(store.clone())).await;
+        let bridge = tokio::spawn(async move {
+            let _ = tokio::io::copy_bidirectional(&mut upstream, &mut downstream).await;
+        });
+        let connection = memory_client(client)
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.detail));
+        let reconnect = connect_memory(store.clone());
+        let upload = tokio::spawn(async move {
+            let limit = if interruption == Interruption::Deadline {
+                Duration::from_millis(350)
+            } else {
+                WATCHDOG
+            };
+            connection
+                .publish_until(
+                    "sftp",
+                    "item",
+                    &source,
+                    &Arc::new(AtomicU64::new(0)),
+                    Instant::now() + limit,
+                    reconnect,
+                )
+                .await
+        });
+        gate.entered.notified().await;
+        assert!(!upload.is_finished());
+        if interruption == Interruption::Deadline {
+            assert!(upload.await.unwrap().unwrap_err().code == RemoteFailureCode::Timeout);
+        } else {
+            upload.abort();
+            assert!(matches!(upload.await, Err(e) if e.is_cancelled()));
+        }
+        if interruption == Interruption::Disconnect {
+            bridge.abort();
+            let _ = bridge.await;
+        } else if interruption == Interruption::Deadline {
+            // Let the original fallback window elapse before OPEN/CLOSE takes
+            // effect. No fresh session can yet establish absence.
+            tokio::time::sleep(SFTP_GRACE + Duration::from_millis(50)).await;
+        }
+        assert!(store.lock().await.removes.is_empty());
+        gate.release.notify_one();
+        // Wait for both the server handler and any reconnect future to exit.
+        while Arc::strong_count(&store) > 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let state = store.lock().await;
+        assert_eq!(state.files[final_path], b"previous");
+        assert_eq!(state.fsyncs, 0);
+        if reply == PendingReply::Refused {
+            assert!(state.removes.is_empty());
+            assert_eq!(state.files.len(), 2);
+            assert!(state.files.values().any(|bytes| bytes == b"other"));
+        } else if interruption == Interruption::Disconnect {
+            // The server processed CLOSE, but the reply can never arrive.
+            assert!(state.removes.is_empty());
+            assert_eq!(state.files.len(), 2);
+        } else {
+            assert_eq!(state.removes.len(), 1);
+            assert!(state.removes[0].starts_with("/copies/.item.sepia."));
+            assert_eq!(state.files.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_delayed_exclusive_refusal_never_removes_another_file() {
+        timeout(WATCHDOG, async {
+            tokio::join!(
+                interrupt_sftp(PendingReply::Refused, Interruption::Deadline),
+                interrupt_sftp(PendingReply::Refused, Interruption::Cancel),
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_late_open_and_close_settle_before_removal() {
+        timeout(WATCHDOG, async {
+            tokio::join!(
+                interrupt_sftp(PendingReply::Open, Interruption::Deadline),
+                interrupt_sftp(PendingReply::Open, Interruption::Cancel),
+                interrupt_sftp(PendingReply::Close, Interruption::Deadline),
+                interrupt_sftp(PendingReply::Close, Interruption::Cancel),
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_syncs_once_and_cleans_up_on_sync_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("archive");
+        let data: Vec<u8> = (0..=255).cycle().take(TRANSFER_CHUNK * 18).collect();
+        fs::write(&source, &data).unwrap();
+        for delay in [Duration::ZERO, Duration::from_millis(1300)] {
+            let initial = SftpStore {
+                fsync_delay: Some(delay),
+                ..Default::default()
+            };
+            let store: Store = Arc::new(initial.into());
+            let connection = connect_memory(store.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            connection.sftp.set_timeout(1);
+            let outcome = connection
+                .publish_until(
+                    "sftp",
+                    "item",
+                    &source,
+                    &Arc::new(AtomicU64::new(0)),
+                    Instant::now() + WATCHDOG,
+                    connect_memory(store.clone()),
+                )
+                .await;
+            let state = store.lock().await;
+            assert_eq!(state.fsyncs, 1);
+            if delay.is_zero() {
+                assert!(outcome.is_ok());
+                assert_eq!(state.files["/copies/item.sepia"], data);
+                assert!(state.removes.is_empty());
+            } else {
+                assert!(outcome.unwrap_err().code == RemoteFailureCode::Timeout);
+                assert_eq!(state.removes.len(), 1);
+                assert!(state.files.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sftp_consecutive_write_refusals_keep_first_error_and_wait_for_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("archive");
+        // One local read queues multiple SFTP packets before the first flush.
+        fs::write(&source, vec![0; TRANSFER_CHUNK]).unwrap();
+        let gate = Arc::new(RequestPause::default());
+        let final_path = "/copies/item.sepia";
+        let mut initial = SftpStore {
+            write_errors: ["first refusal", "second refusal"].into(),
+            fsync_delay: Some(Duration::ZERO),
+            pause_close: Some(gate.clone()),
+            ..Default::default()
+        };
+        initial
+            .files
+            .insert(final_path.into(), b"previous".to_vec());
+        let store: Store = Arc::new(initial.into());
+        let before = UNCONFIRMED.get();
+        let connection = connect_memory(store.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.detail));
+        let sent = Arc::new(AtomicU64::new(0));
+        let upload = connection.publish_until(
+            "sftp",
+            "item",
+            &source,
+            &sent,
+            Instant::now() + WATCHDOG,
+            connect_memory(store.clone()),
+        );
+        tokio::pin!(upload);
+        tokio::select! {
+            _ = gate.entered.notified() => {}
+            _ = &mut upload => panic!("upload returned before CLOSE was acknowledged"),
+        }
+        {
+            let state = store.lock().await;
+            assert!(state.write_errors.is_empty());
+            assert_eq!(state.fsyncs, 0);
+            assert!(state.removes.is_empty());
+        }
+        gate.release.notify_one();
+        let failure = upload.await.unwrap_err();
+        assert!(failure.code == RemoteFailureCode::RemoteError);
+        assert_eq!(failure.detail, "SFTP: first refusal");
+        let state = store.lock().await;
+        assert_eq!(state.removes.len(), 1);
+        assert!(state.removes[0].starts_with("/copies/.item.sepia."));
+        assert_eq!(state.files.len(), 1);
+        assert_eq!(state.files[final_path], b"previous");
+        assert_eq!(UNCONFIRMED.get(), before);
+    }
+
+    #[tokio::test]
+    async fn sftp_disconnected_open_and_close_report_unconfirmed_without_removing() {
+        let before = UNCONFIRMED.get();
+        timeout(WATCHDOG, async {
+            tokio::join!(
+                interrupt_sftp(PendingReply::Refused, Interruption::Disconnect),
+                interrupt_sftp(PendingReply::Close, Interruption::Disconnect),
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(UNCONFIRMED.get(), before + 2);
+    }
+
+    async fn stalled_rename(plain_rename: bool, after_move: bool, cancel: bool) {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("archive");
+        fs::write(&source, b"data").unwrap();
+        let gate = Arc::new(RequestPause {
+            after_move,
+            ..Default::default()
+        });
+        let mut initial = SftpStore {
+            plain_rename,
+            pause: Some(gate.clone()),
+            ..Default::default()
+        };
+        let final_path = "/copies/item.sepia";
+        initial
+            .files
+            .insert(final_path.into(), b"previous".to_vec());
+        initial
+            .files
+            .insert("/copies/other.tmp".into(), b"other".to_vec());
+        let removed = initial.removed.clone();
+        let store: Store = Arc::new(initial.into());
+        let connection = connect_memory(store.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.detail));
+        assert_eq!(connection.posix_rename, !plain_rename);
+        let reconnect = connect_memory(store.clone());
+        let upload = tokio::spawn(async move {
+            let limit = if cancel {
+                WATCHDOG
+            } else {
+                Duration::from_secs(1)
+            };
+            connection
+                .publish_until(
+                    "sftp",
+                    "item",
+                    &source,
+                    &Arc::new(AtomicU64::new(0)),
+                    Instant::now() + limit,
+                    reconnect,
+                )
+                .await
+        });
+        gate.entered.notified().await;
+        assert!(!upload.is_finished());
+        let expected = if after_move {
+            b"data".as_slice()
+        } else {
+            b"previous".as_slice()
+        };
+        let temporary = {
+            let state = store.lock().await;
+            assert_eq!(state.files[final_path], expected);
+            let temp = state
+                .files
+                .keys()
+                .find(|p| p.starts_with("/copies/.item.sepia."))
+                .cloned();
+            if !after_move {
+                assert_eq!(state.files[temp.as_ref().unwrap()], b"data");
+            }
+            temp
+        };
+        if cancel {
+            upload.abort();
+            assert!(matches!(upload.await, Err(e) if e.is_cancelled()));
+            removed.notified().await;
+        } else {
+            let error = upload.await.unwrap().unwrap_err();
+            assert!(error.code == RemoteFailureCode::Timeout);
+        }
+        // The first session is still blocked. Only a fresh session can remove.
+        {
+            let state = store.lock().await;
+            assert_eq!(state.removes.len(), 1);
+            let removed = &state.removes[0];
+            assert!(removed.starts_with("/copies/.item.sepia.") && removed.ends_with(".tmp"));
+            if let Some(path) = temporary {
+                assert_eq!(removed, &path);
+            }
+            assert!(!state.files.contains_key(removed));
+        }
+        gate.release.notify_one();
+        gate.finished.notified().await;
+        let state = store.lock().await;
+        assert_eq!(state.files.len(), 2);
+        assert_eq!(state.files[final_path], expected);
+        assert_eq!(state.files["/copies/other.tmp"], b"other");
+    }
+
+    #[tokio::test]
+    async fn sftp_timeout_after_close_removes_temp() {
+        timeout(WATCHDOG, async {
+            tokio::join!(
+                stalled_rename(false, false, false),
+                stalled_rename(true, false, false)
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_lost_rename_ack_keeps_final() {
+        timeout(WATCHDOG, stalled_rename(false, true, false))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_cancel_after_close_removes_temp() {
+        timeout(WATCHDOG, stalled_rename(false, false, true))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_retries_use_distinct_names_and_respect_create_collisions() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("missing");
+        let store = Store::default();
+        let final_path = "/copies/item.sepia";
+        store
+            .lock()
+            .await
+            .files
+            .insert(final_path.into(), b"previous".to_vec());
+        let sent = Arc::new(AtomicU64::new(0));
+        for attempt in 0..4 {
+            store.lock().await.collide = attempt == 3;
+            let connection = connect_memory(store.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            let result = connection
+                .publish_until(
+                    "sftp",
+                    "item",
+                    &source,
+                    &sent,
+                    Instant::now() + WATCHDOG,
+                    connect_memory(store.clone()),
+                )
+                .await;
+            assert!(result.is_err());
+        }
+        let state = store.lock().await;
+        assert_eq!(state.removes.len(), 3);
+        assert_eq!(
+            state
+                .removes
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            3
+        );
+        assert_eq!(state.files.len(), 2);
+        assert_eq!(state.files[final_path], b"previous");
+        assert!(state.files.values().any(|bytes| bytes == b"other"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
+
+    // No status means truncate as soon as the first PUT headers arrive.
+    // A 503 changes the file only after a complete, valid first request.
+    async fn s3_failed_upload(first_status: Option<StatusCode>) -> RemoteResult {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive");
+        let expected = if first_status.is_none() {
+            16 * 1024 * 1024
+        } else {
+            103
+        };
+        fs::File::create(&path).unwrap().set_len(expected).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let puts = requests.clone();
+        let source = path.clone();
+        let handler = move |request: axum::extract::Request| {
+            let source = source.clone();
+            let puts = puts.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let length = parts.headers["content-length"]
+                    .to_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                let first = {
+                    let mut requests = puts.lock().unwrap();
+                    requests.push(length);
+                    requests.len() == 1
+                };
+                let truncate = || {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .open(&source)
+                        .unwrap()
+                        .set_len(23)
+                        .unwrap()
+                };
+                if first && first_status.is_none() {
+                    truncate();
+                }
+                let Ok(bytes) = axum::body::to_bytes(body, expected as usize).await else {
+                    return StatusCode::BAD_REQUEST;
+                };
+                if bytes.len() as u64 != length
+                    || parts.headers["x-amz-content-sha256"]
+                        != hex::encode(Sha256::digest(&bytes)).as_str()
+                {
+                    return StatusCode::FORBIDDEN;
+                }
+                if first && let Some(status) = first_status {
+                    if status == StatusCode::SERVICE_UNAVAILABLE {
+                        truncate();
+                    }
+                    return status;
+                }
+                // A retry signed over the fragment would be accepted.
+                StatusCode::OK
+            }
+        };
+        let app = axum::Router::new().route("/{*path}", axum::routing::put(handler));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let keys = KeyStore::testing();
+        let input = S3Input {
+            endpoint,
+            bucket: "copies".into(),
+            region: "us-east-1".into(),
+            prefix: String::new(),
+            access_key: hex::encode(rand::random::<[u8; 16]>()),
+            secret_key: hex::encode(rand::random::<[u8; 32]>()),
+        };
+        let stored = RemoteStored {
+            id: "s3".into(),
+            name: "S3".into(),
+            enabled: true,
+            target: validate_s3(&input, None, &keys).unwrap(),
+        };
+        let sent = Arc::new(AtomicU64::new(0));
+        let result = timeout(
+            Duration::from_secs(15),
+            replicate(&stored, &keys, "item", &path, expected, &sent),
+        )
+        .await
+        .unwrap();
+        server.abort();
+        assert_eq!(result.remote, "failed");
+        assert_eq!(*requests.lock().unwrap(), [expected]);
+        if first_status.is_none() || first_status == Some(StatusCode::SERVICE_UNAVAILABLE) {
+            assert_eq!(fs::metadata(&path).unwrap().len(), 23);
+            assert!(sent.load(Ordering::Relaxed) < expected);
+            assert_eq!(result.code, "local_unavailable");
+        }
+        result
+    }
+
+    #[tokio::test]
+    async fn s3_short_read_during_put_is_permanent() {
+        assert_eq!(s3_failed_upload(None).await.attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn s3_retry_refuses_to_send_a_changed_length() {
+        let result = s3_failed_upload(Some(StatusCode::SERVICE_UNAVAILABLE)).await;
+        assert_eq!(result.attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn s3_auth_refusals_are_still_permanent() {
+        for (status, code) in [
+            (StatusCode::UNAUTHORIZED, "auth_failed"),
+            (StatusCode::FORBIDDEN, "forbidden"),
+        ] {
+            let result = s3_failed_upload(Some(status)).await;
+            assert_eq!(result.attempts, 1);
+            assert_eq!(result.code, code);
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_stream_counts_exact_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive");
+        let sent = Arc::new(AtomicU64::new(0));
+        for size in [
+            0,
+            1,
+            TRANSFER_CHUNK,
+            TRANSFER_CHUNK + 1,
+            3 * TRANSFER_CHUNK + 7,
+        ] {
+            let data = vec![42; size];
+            fs::write(&path, &data).unwrap();
+            sent.store(0, Ordering::Relaxed);
+            let (body, failed) = s3_body(&path, size as u64, sent.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            let received = axum::body::to_bytes(axum::body::Body::new(body), size)
+                .await
+                .unwrap();
+            assert_eq!(received.as_ref(), data.as_slice());
+            assert!(!failed.load(Ordering::Acquire));
+            assert_eq!(sent.load(Ordering::Relaxed), size as u64);
+        }
+        assert_eq!(read_limit(Some((1u64 << 32) + 1)), TRANSFER_CHUNK);
+        fs::remove_file(&path).unwrap();
+        for invalid in [path.as_path(), directory.path()] {
+            assert!(matches!(
+                s3_body(invalid, 0, sent.clone()).await,
+                Err(RemoteFailure {
+                    code: RemoteFailureCode::LocalUnavailable,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_stream_rejects_short_reads_and_stops_at_the_declared_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive");
+        for (initial, changed) in [("data", "da"), ("da", "data")] {
+            fs::write(&path, initial).unwrap();
+            let sent = Arc::new(AtomicU64::new(0));
+            let (body, failed) = s3_body(&path, initial.len() as u64, sent.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            fs::write(&path, changed).unwrap();
+            let received = axum::body::to_bytes(axum::body::Body::new(body), 4).await;
+            assert_eq!(
+                failed.load(Ordering::Acquire),
+                changed.len() < initial.len()
+            );
+            if changed.len() < initial.len() {
+                assert!(received.is_err());
+            } else {
+                assert_eq!(received.unwrap().as_ref(), initial.as_bytes());
+            }
+            assert_eq!(sent.load(Ordering::Relaxed), 2);
+        }
+    }
 
     fn legacy_file() -> serde_json::Value {
         serde_json::json!({

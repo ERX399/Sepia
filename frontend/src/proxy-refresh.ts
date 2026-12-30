@@ -6,11 +6,11 @@ import {
   type ProxySubscriptionRefresh,
 } from './proxy-pool.ts'
 
-type TrackedRefresh = ProxySubscriptionRefresh | 'starting'
+type TrackedRefresh = ProxySubscriptionRefresh | { phase: 'starting'; poolId: number }
 export type ProxyRefreshJobs = Record<number, TrackedRefresh>
 
 export function runningProxyRefresh(job: TrackedRefresh | undefined) {
-  return job && job !== 'starting' && proxySubscriptionRefreshRunning(job) ? job : null
+  return job && job.phase !== 'starting' && proxySubscriptionRefreshRunning(job) ? job : null
 }
 
 type RefreshOptions = {
@@ -61,18 +61,19 @@ export function createProxyRefreshTracker({ request, onChange, onSettled, notify
 
   async function start(poolId: number, id: number) {
     if (jobs[id]) return
-    update(id, 'starting')
+    const starting = { phase: 'starting', poolId } as const
+    update(id, starting)
     let job: ProxySubscriptionRefresh
     try {
       const answer = await request<ApiProxyRefreshJob | ApiProxySubscription>(refreshPath(poolId, id), { method: 'POST' })
       job = mapProxySubscriptionRefreshAnswer(answer)
     } catch (cause) {
-      if (jobs[id] !== 'starting') return
+      if (jobs[id] !== starting) return
       update(id, null)
       reportError(cause)
       return
     }
-    if (jobs[id] !== 'starting') return
+    if (jobs[id] !== starting) return
     if (job.poolId !== poolId || job.subscriptionId !== id) return update(id, null)
     await track(job)
   }
@@ -112,13 +113,24 @@ export function createProxyRefreshTracker({ request, onChange, onSettled, notify
   }
 
   async function poll() {
-    const started = Object.values(jobs).filter((job) => job !== 'starting')
+    const started = Object.values(jobs).filter((job) => job.phase !== 'starting')
     // Do not await every subscription. One old GET must never hold the next
     // timer, and the in-flight map prevents that row from being duplicated.
     for (const job of started) void follow(job, 'GET')
   }
 
+  // Retire even a pending start. Late replies must not restore a deleted row.
+  function forget(poolId: number, subscriptionId?: number) {
+    for (const [id, job] of Object.entries(jobs)) {
+      if (job.poolId === poolId && (subscriptionId === undefined || Number(id) === subscriptionId)) {
+        inFlightGets.delete(Number(id))
+        update(Number(id), null)
+      }
+    }
+  }
+
   return {
+    forget,
     start,
     poll,
     cancel: (job: ProxySubscriptionRefresh) => follow(job, 'DELETE'),

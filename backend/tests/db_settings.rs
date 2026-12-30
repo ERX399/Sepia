@@ -243,6 +243,63 @@ fn private_file_writes_atomically_with_restricted_permissions() {
     assert_restricted_windows_acl(&path);
 }
 
+#[cfg(unix)]
+#[test]
+fn private_file_creates_private_nested_directories() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let outer = directory.path().join("outer");
+    let inner = outer.join("inner");
+    let path = inner.join("settings.json");
+    write_private_file(&path, b"{}").unwrap();
+    assert!(path.is_file());
+    for parent in [outer, inner] {
+        assert_eq!(parent.metadata().unwrap().mode() & 0o777, 0o700);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_file_creates_nested_directories_with_permissive_umasks() {
+    use std::os::unix::process::CommandExt;
+
+    for mask in [0o002, 0o000] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", "private_file_creates_private_nested_directories"]);
+        // SAFETY: only the child changes its mask, using an async-signal-safe syscall.
+        unsafe {
+            child.pre_exec(move || {
+                libc::umask(mask);
+                Ok(())
+            });
+        }
+        let output = child.output().unwrap();
+        assert!(output.status.success(), "umask {mask:04o}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_file_rejects_existing_group_or_world_writable_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let shared = directory.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    for mode in [0o775, 0o757, 0o777] {
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert_eq!(
+            write_private_file(&shared.join("settings.json"), b"{}").unwrap_err(),
+            "database configuration file could not be created"
+        );
+        let permissions = shared.metadata().unwrap().permissions();
+        assert_eq!(permissions.mode() & 0o777, mode);
+        assert!(shared.read_dir().unwrap().next().is_none());
+    }
+}
+
 #[tokio::test]
 async fn missing_sqlite_preflight_is_empty_and_creates_no_file() {
     let directory = tempfile::tempdir().unwrap();

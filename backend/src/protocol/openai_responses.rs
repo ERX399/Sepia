@@ -390,7 +390,6 @@ fn terminal(
     if state.finished {
         return Ok(output);
     }
-    state.finished = true;
     if let Some(usage) = response.get("usage").filter(|usage| !usage.is_null()) {
         if !usage.is_object() {
             return Err("usage must be a JSON object".into());
@@ -413,8 +412,89 @@ fn terminal(
             reasoning_tokens,
         });
     }
+    state.finished = true;
+    state.text = TextState::default();
     output.push(StreamEvent::Stop(reason));
     Ok(output)
+}
+
+// Part indices are local to a Responses output item. Retain only unfinished
+// prefixes, but keep a bounded tombstone for each completed part until the terminal event.
+const MAX_TEXT_PARTS: usize = 4096;
+type PartIndex = (usize, usize);
+
+#[derive(Default)]
+pub(super) struct TextState {
+    parts: std::collections::BTreeMap<PartIndex, TextPart>,
+    prefix_bytes: usize,
+}
+
+enum TextPart {
+    Streaming(String),
+    Done,
+}
+
+impl TextState {
+    fn part(&mut self, index: PartIndex) -> Result<&mut TextPart, String> {
+        if self.parts.len() >= MAX_TEXT_PARTS && !self.parts.contains_key(&index) {
+            return Err("upstream Responses text part count exceeds limit".into());
+        }
+        Ok(self
+            .parts
+            .entry(index)
+            .or_insert_with(|| TextPart::Streaming(String::new())))
+    }
+
+    fn delta(
+        &mut self,
+        index: PartIndex,
+        delta: String,
+        output: &mut Vec<StreamEvent>,
+    ) -> Result<(), String> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let available = crate::stream_capture::RESPONSE_LIMIT - self.prefix_bytes;
+        if let TextPart::Streaming(prefix) = self.part(index)? {
+            if delta.len() > available {
+                return Err("upstream Responses text prefixes exceed 16 MiB limit".into());
+            }
+            prefix.push_str(&delta);
+            self.prefix_bytes += delta.len();
+            output.push(StreamEvent::Delta(delta));
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        index: PartIndex,
+        text: Option<&Value>,
+        output: &mut Vec<StreamEvent>,
+    ) -> Result<(), String> {
+        let part = self.part(index)?;
+        let TextPart::Streaming(prefix) = part else {
+            return Ok(());
+        };
+        let full = text
+            .and_then(Value::as_str)
+            .ok_or("Responses output_text snapshot must be a string")?;
+        let suffix = full
+            .strip_prefix(prefix.as_str())
+            .ok_or("conflicting Responses output_text snapshot")?;
+        if !suffix.is_empty() {
+            output.push(StreamEvent::Delta(suffix.to_owned()));
+        }
+        let bytes = prefix.len();
+        *part = TextPart::Done;
+        self.prefix_bytes -= bytes;
+        Ok(())
+    }
+}
+
+fn event_index(root: &Map<String, Value>, key: &str) -> Result<usize, String> {
+    usize::try_from(optional_u64(root, key)?.unwrap_or(0))
+        .map_err(|_| format!("invalid Responses {key}"))
 }
 
 pub fn decode_sse(
@@ -422,10 +502,6 @@ pub fn decode_sse(
     state: &mut super::ResponsesState,
 ) -> Result<Vec<StreamEvent>, String> {
     let mut output = Vec::new();
-    let output_index = root
-        .get("output_index")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
     match root.get("type").and_then(Value::as_str) {
         Some("response.created") | Some("response.in_progress") => {
             let response = root.get("response").ok_or("missing response")?;
@@ -443,9 +519,32 @@ pub fn decode_sse(
             });
         }
         Some("response.output_item.added") | Some("response.output_item.done") => {
-            let value = root.get("item").ok_or("missing output item")?;
+            let value = root.get("item");
+            let is_message = value.is_some_and(|item| item["type"] == "message");
+            if is_message && state.finished {
+                return Ok(output);
+            }
+            let output_index = event_index(root, "output_index")?;
+            let value = value.ok_or("missing output item")?;
             let item = object(value)?;
             let done = root["type"] == "response.output_item.done";
+            if is_message
+                && done
+                && let Some(content) = item.get("content")
+            {
+                let parts = content
+                    .as_array()
+                    .ok_or("Responses message content must be an array")?;
+                for (content_index, part) in parts.iter().enumerate() {
+                    if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                        state.text.finish(
+                            (output_index, content_index),
+                            part.get("text"),
+                            &mut output,
+                        )?;
+                    }
+                }
+            }
             if done
                 && !state.reasoning_seen.contains(&output_index)
                 && let Some(text) = super::openai::reasoning_item_text(value)
@@ -490,14 +589,21 @@ pub fn decode_sse(
                 }
             }
         }
-        Some("response.output_text.delta") => {
-            let delta = text(root.get("delta"))?;
-            if !delta.is_empty() {
-                state.text_delta_seen.insert(output_index);
-                output.push(StreamEvent::Delta(delta));
+        Some("response.output_text.delta" | "response.output_text.done") if !state.finished => {
+            let index = (
+                event_index(root, "output_index")?,
+                event_index(root, "content_index")?,
+            );
+            if root["type"] == "response.output_text.delta" {
+                state
+                    .text
+                    .delta(index, text(root.get("delta"))?, &mut output)?;
+            } else {
+                state.text.finish(index, root.get("text"), &mut output)?;
             }
         }
         Some("response.reasoning_text.delta") => {
+            let output_index = event_index(root, "output_index")?;
             let delta = text(root.get("delta"))?;
             if !delta.is_empty() {
                 state.reasoning_seen.insert(output_index);
@@ -505,6 +611,7 @@ pub fn decode_sse(
             }
         }
         Some("response.reasoning_text.done") => {
+            let output_index = event_index(root, "output_index")?;
             if !state.reasoning_seen.contains(&output_index)
                 && let Some(full) = root.get("text").and_then(Value::as_str)
                 && !full.is_empty()
@@ -515,15 +622,8 @@ pub fn decode_sse(
                 )));
             }
         }
-        Some("response.output_text.done") => {
-            if !state.text_delta_seen.remove(&output_index)
-                && let Some(full) = root.get("text").and_then(Value::as_str)
-                && !full.is_empty()
-            {
-                output.push(StreamEvent::Delta(full.into()));
-            }
-        }
         Some("response.function_call_arguments.delta") => {
+            let output_index = event_index(root, "output_index")?;
             let arguments = text(root.get("delta"))?;
             if !arguments.is_empty() {
                 let call = state.calls.entry(output_index).or_default();
@@ -536,6 +636,7 @@ pub fn decode_sse(
             }
         }
         Some("response.function_call_arguments.done") => {
+            let output_index = event_index(root, "output_index")?;
             state
                 .calls
                 .entry(output_index)
@@ -571,6 +672,62 @@ pub fn decode_sse(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn responses_terminal_releases_unfinished_text_and_ignores_late_frames() {
+        for (status, reason) in [
+            ("completed", FinishReason::Stop),
+            ("incomplete", FinishReason::Length),
+        ] {
+            let mut state = crate::protocol::ResponsesState::default();
+            let chunk = "甲".repeat(128 * 1024);
+            for index in 0..3 {
+                let event = json!({"type":"response.output_text.delta",
+                    "output_index":index,"delta":chunk});
+                assert_eq!(
+                    decode_sse(event.as_object().unwrap(), &mut state).unwrap(),
+                    [StreamEvent::Delta(chunk.clone())]
+                );
+            }
+            assert_eq!(state.text.prefix_bytes, 3 * chunk.len());
+            assert_eq!(state.text.parts.len(), 3);
+
+            let mut terminal = json!({"type":format!("response.{status}"),"response":{
+                "status":status,"usage":{"input_tokens":7,"output_tokens":4}
+            }});
+            if status == "incomplete" {
+                terminal["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            }
+            assert_eq!(
+                decode_sse(terminal.as_object().unwrap(), &mut state).unwrap(),
+                [
+                    StreamEvent::Usage {
+                        input_tokens: 7,
+                        output_tokens: 4,
+                        cached_tokens: 0,
+                        cache_write_tokens: 0,
+                        reasoning_tokens: 0,
+                    },
+                    StreamEvent::Stop(reason),
+                ]
+            );
+            assert_eq!(state.text.prefix_bytes, 0);
+            assert!(state.text.parts.is_empty());
+            for late in [
+                json!({"type":"response.output_text.delta","delta":"late"}),
+                json!({"type":"response.output_text.done","text":"late"}),
+                json!({"type":"response.output_item.done","item":{"type":"message",
+                    "content":[{"type":"output_text","text":"late"}]}}),
+                terminal,
+            ] {
+                assert!(
+                    decode_sse(late.as_object().unwrap(), &mut state)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
 
     #[test]
     fn encodes_inbound_chat_reasoning_effort_as_responses_reasoning() {

@@ -1,12 +1,14 @@
-import { workspaceDomains, type WorkspaceDomain } from './workspace-data.ts'
+import { workspaceDomains, workspaceFailure, type ReadPart, type ReadReport, type WorkspaceDomain } from './workspace-data.ts'
 
 /** Domains named by a live event; `'all'` asks for a full workspace read. */
 export type LiveRefreshDomains = readonly WorkspaceDomain[] | 'all'
 
+export type LiveResult = Pick<ReadReport, 'failed' | 'retry'>
+
 export type LiveRefreshHandler = (
   domains: LiveRefreshDomains,
   background: boolean,
-) => Promise<void>
+) => Promise<void | LiveResult>
 
 const knownDomains = new Set<string>(workspaceDomains)
 
@@ -39,21 +41,43 @@ export function parseLiveEvent(raw: string): LiveRefreshDomains | null {
 
 export const liveRefreshDelayMs = 400
 
-type Waiter = { resolve: () => void; reject: (cause: unknown) => void }
+type Waiter = { domains: LiveRefreshDomains; resolve: () => void; reject: (cause: unknown) => void }
+type Batch = {
+  domains: Set<WorkspaceDomain>
+  automatic: Set<WorkspaceDomain>
+  superseded?: Set<ReadPart>
+  everything: boolean
+  background: boolean
+  waiters: Waiter[]
+  ready: boolean
+  timer?: ReturnType<typeof setTimeout>
+}
 
-/**
- * Debounces workspace refreshes from live events and from local mutations so a
- * burst of pushes costs one workspace read. Waiters resolve after the batch
- * handler finishes and reject with its error, which keeps `run(...)` awaiting
- * the same refresh semantics as an immediate call.
- */
+const retryDelays = [1000, 4000]
+
+function settleWaiters(waiters: Waiter[], result: LiveResult | void) {
+  for (const waiter of waiters) {
+    const failure = result && workspaceFailure(result.failed, waiter.domains)
+    if (failure) waiter.reject(failure.cause)
+    else waiter.resolve()
+  }
+}
+
+function covers(batch: Batch | undefined, domain: WorkspaceDomain): boolean {
+  if (!batch) return false
+  return batch.everything || batch.domains.has(domain) || batch.automatic.has(domain) ||
+    (domain === 'routes' && (batch.domains.has('providers') || batch.automatic.has('providers')))
+}
+
+/** One submitted batch (including its time in the FIFO) and one fixed trailing window. */
 export class LiveRefreshCoalescer {
-  private domains = new Set<WorkspaceDomain>()
-  private everything = false
-  private background = true
-  private timer: ReturnType<typeof setTimeout> | undefined
-  private waiters: Waiter[] = []
-
+  private active?: Batch
+  private pending?: Batch
+  private recheckWaiters: Waiter[] = []
+  private generation = 0
+  private hidden = false
+  private readonly retries = new Map<WorkspaceDomain, { attempts: number; due?: number }>()
+  private retryTimer?: ReturnType<typeof setTimeout>
   private readonly handler: LiveRefreshHandler
   private readonly delayMs: number
 
@@ -62,48 +86,176 @@ export class LiveRefreshCoalescer {
     this.delayMs = delayMs
   }
 
+  hint(domains: LiveRefreshDomains) {
+    this.enqueue(domains, true)
+  }
+
   schedule(domains: LiveRefreshDomains, background = true): Promise<void> {
-    if (domains === 'all') this.everything = true
-    else for (const domain of domains) this.domains.add(domain)
-    // A batch containing any foreground caller must report failures like an
-    // immediate refresh always did.
-    this.background = this.background && background
-    // `Promise.withResolvers` is ES2024; this project targets ES2020 lib.
-    const promise = new Promise<void>((resolve, reject) => this.waiters.push({ resolve, reject }))
-    if (this.timer === undefined) {
-      this.timer = setTimeout(() => {
-        this.timer = undefined
-        void this.flush()
+    const batch = this.enqueue(domains, background)
+    return new Promise<void>((resolve, reject) => {
+      batch.waiters.push({ domains: domains === 'all' ? 'all' : [...domains], resolve, reject })
+      if (batch.ready) void this.drain()
+    })
+  }
+
+  setHidden(hidden: boolean) {
+    this.hidden = hidden
+    // Merge overdue work before releasing an already elapsed window.
+    if (!hidden) this.enqueueDueRetries()
+    this.armRetryTimer()
+    if (!hidden) void this.drain()
+  }
+
+  /** A direct read supersedes automatic work. Only success resets its budget. */
+  supersede(parts: Iterable<ReadPart>, resetBudget = false) {
+    if (!this.retries.size && !this.active) return
+    const pending = this.pending
+    const covered = new Set(parts)
+    if (covered.has('providers')) covered.add('routes')
+    // A live batch ahead of this direct read in the FIFO may still fail.
+    if (!resetBudget && this.active) {
+      const superseded = this.active.superseded ??= new Set<ReadPart>()
+      for (const part of covered) superseded.add(part)
+    }
+    for (const [domain, retry] of this.retries) {
+      if (!covered.has(domain)) continue
+      if (resetBudget) this.retries.delete(domain)
+      else retry.due = undefined
+      pending?.automatic.delete(domain)
+    }
+    if (pending && !pending.everything && !pending.domains.size && !pending.automatic.size && !pending.waiters.length) {
+      clearTimeout(pending.timer)
+      this.pending = undefined
+    }
+    this.armRetryTimer()
+  }
+
+  private armRetryTimer() {
+    clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
+    if (this.hidden) return
+    let earliest = Infinity
+    for (const retry of this.retries.values()) earliest = Math.min(earliest, retry.due ?? Infinity)
+    if (earliest === Infinity) return
+    const timer = setTimeout(() => {
+      if (timer !== this.retryTimer) return
+      this.enqueueDueRetries()
+      this.armRetryTimer()
+    }, Math.max(0, earliest - Date.now()))
+    this.retryTimer = timer
+  }
+
+  private enqueueDueRetries() {
+    const now = Date.now()
+    for (const [domain, retry] of this.retries) {
+      if (retry.due === undefined || retry.due > now) continue
+      retry.due = undefined
+      if (!covers(this.pending, domain) && !covers(this.active, domain)) {
+        this.enqueue([domain], true, true)
+      }
+    }
+  }
+
+  private recordResult(batch: Batch, result: LiveResult | void) {
+    for (const domain of workspaceDomains) {
+      if (!covers(batch, domain)) continue
+      if (!result?.failed.has(domain)) {
+        this.retries.delete(domain)
+        continue
+      }
+      const retry = this.retries.get(domain) ?? { attempts: 0 }
+      retry.due = undefined
+      if (batch.background && result.retry.includes(domain) && retry.attempts < retryDelays.length &&
+          !batch.superseded?.has(domain) && !covers(this.pending, domain)) {
+        retry.due = Date.now() + retryDelays[retry.attempts]
+      }
+      this.retries.set(domain, retry)
+    }
+    this.armRetryTimer()
+  }
+
+  private enqueue(domains: LiveRefreshDomains, background: boolean, automatic = false): Batch {
+    if (!this.pending) {
+      const batch: Batch = {
+        domains: new Set(), automatic: new Set(), everything: false, background: true, waiters: [], ready: false,
+      }
+      this.pending = batch
+      batch.timer = setTimeout(() => {
+        if (this.pending !== batch) return
+        batch.ready = true
+        void this.drain()
       }, this.delayMs)
     }
-    return promise
+    const batch = this.pending
+    if (domains === 'all') batch.everything = true
+    else {
+      const target = automatic ? batch.automatic : batch.domains
+      for (const domain of domains) target.add(domain)
+    }
+    batch.background &&= background
+    return batch
   }
 
-  /** Drops a pending batch, e.g. when the console leaves the session. */
-  cancel() {
-    clearTimeout(this.timer)
-    this.timer = undefined
-    this.everything = false
-    this.domains.clear()
-    this.background = true
-    const waiters = this.waiters
-    this.waiters = []
-    for (const waiter of waiters) waiter.resolve()
+  private detachBatches() {
+    ++this.generation
+    clearTimeout(this.retryTimer)
+    this.retryTimer = undefined
+    const { active, pending } = this
+    this.active = this.pending = undefined
+    clearTimeout(pending?.timer)
+    return { active, pending }
   }
 
-  private async flush() {
-    const domains: LiveRefreshDomains = this.everything ? 'all' : [...this.domains]
-    const background = this.background
-    const waiters = this.waiters
-    this.everything = false
-    this.domains.clear()
-    this.background = true
-    this.waiters = []
+  /** A newer check inherits these subscriptions until identity is known. */
+  pauseForRecheck() {
+    const { active, pending } = this.detachBatches()
+    for (const retry of this.retries.values()) retry.due = undefined
+    for (const batch of [active, pending]) {
+      if (batch) this.recheckWaiters.push(...batch.waiters)
+    }
+  }
+
+  finishRecheck(result?: LiveResult) {
+    settleWaiters(this.recheckWaiters, result)
+    this.recheckWaiters = []
+  }
+
+  /** Only the live batch that actually observed expiry owns its error. */
+  cancel(activeError?: unknown) {
+    const { active, pending } = this.detachBatches()
+    this.retries.clear()
+    this.finishRecheck()
+    for (const waiter of active?.waiters ?? []) {
+      if (activeError !== undefined) waiter.reject(activeError)
+      else waiter.resolve()
+    }
+    for (const waiter of pending?.waiters ?? []) waiter.resolve()
+  }
+
+  private async drain() {
+    if (this.active || !this.pending?.ready) return
+    if (this.hidden && !this.pending.waiters.length) return
+    const generation = this.generation
+    const batch = this.pending
+    this.active = batch
+    this.pending = undefined
+    for (const domain of batch.automatic) {
+      const retry = this.retries.get(domain)
+      if (retry) retry.attempts++
+    }
     try {
-      await this.handler(domains, background)
-      for (const waiter of waiters) waiter.resolve()
+      const domains = batch.everything ? 'all' : [...new Set([...batch.domains, ...batch.automatic])]
+      const result = await this.handler(domains, batch.background)
+      if (this.active !== batch) return
+      this.recordResult(batch, result)
+      settleWaiters(batch.waiters, result)
     } catch (cause) {
-      for (const waiter of waiters) waiter.reject(cause)
+      if (this.active === batch) for (const waiter of batch.waiters) waiter.reject(cause)
+    } finally {
+      if (generation === this.generation && this.active === batch) {
+        this.active = undefined
+        void this.drain()
+      }
     }
   }
 }
