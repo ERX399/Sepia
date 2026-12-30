@@ -709,6 +709,7 @@ export function RoutingView() {
     if (!canEdit) return
     const latest = queue.peek(route)
     const patch = typeof edit === 'function' ? edit(latest) : edit
+    if (!Object.keys(patch).length) return
     const next = { ...latest, ...patch }
     // Candidate edits may legally empty a route (update_route accepts zero
     // candidates); only strategy/weight edits go through the same guard.
