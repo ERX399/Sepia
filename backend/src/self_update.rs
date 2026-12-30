@@ -453,10 +453,10 @@ pub fn handoff_target(data_directory: &Path) -> Option<(PathBuf, PathBuf)> {
     let current = current_version();
     if staged < current {
         let _ = std::fs::remove_file(marker_path(data_directory));
-        if let Some(directory) = marker_stage_directory(data_directory, &marker) {
-            if directory != version_directory(data_directory, &current.to_string()) {
-                let _ = std::fs::remove_dir_all(directory);
-            }
+        if let Some(directory) = marker_stage_directory(data_directory, &marker)
+            && directory != version_directory(data_directory, &current.to_string())
+        {
+            let _ = std::fs::remove_dir_all(directory);
         }
         cleanup_update_work(data_directory, None);
         return None;
