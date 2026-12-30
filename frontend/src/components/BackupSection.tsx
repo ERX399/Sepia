@@ -80,11 +80,15 @@ export function BackupSection() {
   // ended when the create request answered; the listing reports its phases
   // and how it ends.
   const watchedCreate = useRef<string | null>(null)
+  const latestRead = useRef(0)
 
   const loadStatus = async (background = false) => {
+    const read = ++latestRead.current
     if (!background) setLoading(true)
     try {
-      const next = parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store' }))
+      const result = await api<unknown>(backupPath(), { cache: 'no-store' })
+      if (read !== latestRead.current) return
+      const next = parseBackupStatus(result)
       setStatus(next)
       watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
       watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
@@ -93,22 +97,22 @@ export function BackupSection() {
       setDraft((current) => scheduleDraft(next.config, current))
       setStatusError('')
     } catch (cause) {
-      setStatusError(errorText(cause))
+      if (read === latestRead.current) setStatusError(errorText(cause))
     } finally {
-      setLoading(false)
+      if (read === latestRead.current) setLoading(false)
     }
   }
 
   useEffect(() => {
     void loadStatus()
+    return () => { ++latestRead.current }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // While a backup is being created, any record's copies are uploading, or a
-  // check is running, the list is re-read every two seconds. The next read
-  // is scheduled only after the previous one has landed (each read replaces
-  // `status`), so reads never overlap and the polling stops by itself, and
-  // on unmount, when nothing is pending.
+  // check is running, each accepted list schedules the next poll after two
+  // seconds. Actions such as pausing an import or closing its dialog can
+  // request a newer list before an earlier read completes.
   useEffect(() => {
     if (!status || (pendingBackups(status.backups).length === 0 && activeChecks(status.backups).length === 0 && !activeCreation(status.creations))) return
     const timer = window.setTimeout(() => void loadStatus(true), 2000)
