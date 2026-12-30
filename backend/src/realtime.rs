@@ -104,6 +104,23 @@ impl SessionSummary {
     }
 }
 
+fn select_realtime_candidate(
+    candidates: &[(i64, String)],
+    requested: Option<i64>,
+) -> Result<&(i64, String), (StatusCode, &'static str)> {
+    let first = candidates.first().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "no enabled realtime provider",
+    ))?;
+    match requested {
+        None => Ok(first),
+        Some(id) => candidates
+            .iter()
+            .find(|candidate| candidate.0 == id)
+            .ok_or((StatusCode::FORBIDDEN, "provider not allowed")),
+    }
+}
+
 pub async fn realtime_upgrade(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -146,27 +163,32 @@ pub async fn realtime_upgrade(
         Some(route) => route,
         None => return error(StatusCode::NOT_FOUND, "no route for model"),
     };
-    let (provider_id, upstream_model) = query
-        .provider_id
-        .and_then(|id| {
-            route
-                .candidates
-                .iter()
-                .find(|candidate| candidate.0 == id)
-                .cloned()
-        })
-        .or_else(|| route.candidates.first().cloned())
-        .unwrap_or_default();
+    let (provider_id, upstream_model) =
+        match select_realtime_candidate(&route.candidates, query.provider_id) {
+            Ok(candidate) => candidate,
+            Err((status, message)) => return error(status, message),
+        };
     let Some(provider) = snapshot
         .providers
         .iter()
-        .find(|provider| provider.id == provider_id && provider.enabled)
+        .find(|provider| provider.id == *provider_id && provider.enabled)
     else {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "no enabled realtime provider",
         );
     };
+    match state.store.provider_allowed(client.id, provider.id).await {
+        Ok(true) => {}
+        Ok(false) => return error(StatusCode::FORBIDDEN, "provider not allowed"),
+        Err(_) => {
+            eprintln!("realtime provider policy unavailable");
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "provider policy unavailable",
+            );
+        }
+    }
     if !provider.protocol.is_openai() && provider.protocol != ProviderProtocol::Gemini {
         return error(
             StatusCode::BAD_REQUEST,
@@ -174,14 +196,14 @@ pub async fn realtime_upgrade(
         );
     }
     let upstream_model = if upstream_model.is_empty() {
-        model.clone()
+        &model
     } else {
         upstream_model
     };
     let upstream_path = query
         .upstream_path
         .unwrap_or_else(|| "/v1/realtime".to_string());
-    let upstream_url = match realtime_url(&provider.endpoint, &upstream_path, &upstream_model) {
+    let upstream_url = match realtime_url(&provider.endpoint, &upstream_path, upstream_model) {
         Ok(url) => url,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
@@ -601,6 +623,14 @@ fn frame_metadata(message: &Message) -> (&'static str, Option<String>, Option<St
 mod tests {
     use super::*;
     use futures_util::{sink, stream};
+
+    #[test]
+    fn empty_realtime_route_is_unavailable_even_with_a_provider_id() {
+        for requested in [None, Some(1)] {
+            let (status, _) = select_realtime_candidate(&[], requested).unwrap_err();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
 
     async fn session(
         store: &crate::Store,
