@@ -45,6 +45,7 @@ async function mount(t) {
     './components/WorkspaceToast': { useWorkspaceToast: () => ({}) },
     './live-refresh': { LiveRefreshCoalescer: class { cancel() {} pauseForRecheck() {} finishRecheck() {} supersede() {} } },
     './workspace-data': {
+      readGatewayResource: (_, url) => modules['./api'].api(url),
       WorkspaceRefreshQueue: class { run(task) { return task() } },
       workspaceDomains: [],
       readWorkspaceBatch: async (_, current) => ({ next: current(), applied: new Set(), failed: new Map(), retry: [] }),

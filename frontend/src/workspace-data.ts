@@ -165,7 +165,7 @@ export class WorkspaceRefreshQueue {
 
 // Race the whole client call, including body consumption. Some transports
 // ignore abort, so cancellation must also release the FIFO independently.
-async function readDomain<T>(fetcher: typeof fetch, url: string, parent: AbortSignal): Promise<T> {
+export async function readGatewayResource<T>(fetcher: typeof fetch, url: string, parent: AbortSignal): Promise<T> {
   const cancelled = () => new DOMException('Workspace read cancelled', 'AbortError')
   if (parent.aborted) throw cancelled()
   const child = new AbortController()
@@ -263,7 +263,7 @@ export async function readWorkspaceBatch(
     const path = part === 'modelGroups' ? 'model-groups'
       : part === 'analytics' ? `analytics?period=${encodeURIComponent(period)}` : part
     try {
-      raw[part] = await readDomain<RawParts[K]>(fetcher, `/api/v1/${path}`, batch.signal)
+      raw[part] = await readGatewayResource<RawParts[K]>(fetcher, `/api/v1/${path}`, batch.signal)
     } catch (cause) {
       if (cause instanceof ApiError && cause.status === 401) {
         batch.abort()

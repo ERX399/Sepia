@@ -15,6 +15,7 @@ import { RouteUpdateQueue } from './route-persist'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 import {
   emptyAnalytics,
+  readGatewayResource,
   readWorkspaceBatch,
   workspaceFailure,
   workspaceDomains,
@@ -62,13 +63,15 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // Retire old role callbacks synchronously, even when React batches a logout
   // and a same-name login. Keep the captured epoch paired with its session.
   const sequence = useRef(0)
-  const unverifiedCheck = useRef<number>()
+  const unverifiedCheck = useRef<AbortController | null>(null)
   const authEpoch = useRef(0)
   const mounted = useRef(false)
   const activeRead = useRef<AbortController | null>(null)
   const liveRef = useRef<LiveRefreshCoalescer | null>(null)
   const retireReads = useCallback((options: { liveError?: unknown; recheck?: boolean } = {}) => {
     const current = ++sequence.current
+    unverifiedCheck.current?.abort()
+    unverifiedCheck.current = null
     if (options.recheck) liveRef.current?.pauseForRecheck()
     else liveRef.current?.cancel(options.liveError)
     activeRead.current?.abort()
@@ -86,6 +89,10 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const [{ session, epoch: capturedEpoch }, setAuth] = useState<{ session: ConsoleSession | null; epoch: number }>({
     session: null, epoch: 0,
   })
+  const committedStatus = useRef<GatewayStatus>({ session: false, initialized: false })
+  useLayoutEffect(() => {
+    committedStatus.current = { session: session !== null, initialized: initialization === true }
+  }, [session, initialization])
   const loginScope = useMemo(() => ({ active: false }), [capturedEpoch])
   useLayoutEffect(() => {
     loginScope.active = true
@@ -163,7 +170,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
           if (!fromLive) liveRef.current?.supersede(report.applied, true)
           // A successful workspace read cannot verify the session or public
           // status. Keep the retry gate if either failed during this check.
-          if (!failure && unverifiedCheck.current !== current) {
+          if (!failure && !unverifiedCheck.current) {
             setStatus('ready')
             setError('')
           }
@@ -244,25 +251,28 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   ))
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
     const current = retireReads({ recheck: true })
-    unverifiedCheck.current = current
+    const check = new AbortController()
+    unverifiedCheck.current = check
     let failed = false
     setError('')
     setKeyRestoreNotice(null)
     try {
       const [auth, gatewayStatus] = await Promise.all([
         // A slower public status read must not delay session invalidation.
-        api<ConsoleSession>('/api/v1/auth/session').then(
+        readGatewayResource<ConsoleSession>(fetch, '/api/v1/auth/session', check.signal).then(
           next => captureSession(next, current, failed),
           (cause) => {
             if (cause instanceof ApiError && cause.status === 401) return captureSession(null, current, failed)
             throw cause
           },
         ),
-        api<{ initialized: boolean; theme: ApiSharedTheme | null }>('/api/v1/auth/status'),
+        readGatewayResource<{ initialized: boolean; theme: ApiSharedTheme | null }>(
+          fetch, '/api/v1/auth/status', check.signal,
+        ),
       ])
       const result = { session: auth.session !== null, initialized: gatewayStatus.initialized }
       if (current !== sequence.current || auth.epoch !== authEpoch.current) return result
-      unverifiedCheck.current = undefined
+      unverifiedCheck.current = null
       setAuth(auth)
       setInitialization(result.initialized)
       if (result.session) await refreshInternal(periodRef.current, workspaceDomains, false, 'recheck')
@@ -307,6 +317,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       }
       return result
     } catch (cause) {
+      // A retired check has no new status and must leave inherited waiters
+      // to the newer check. A read timeout aborts only the child request.
+      if (check.signal.aborted) return committedStatus.current
       failed = true
       if (current === sequence.current) {
         live.finishRecheck()

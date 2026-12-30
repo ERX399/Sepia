@@ -29,6 +29,10 @@ async function mount(t, initial = {}) {
   const calls = []
   const fetch = async (url, init) => {
     const part = url.split('/').pop().split('?')[0]
+    if (part === 'session' || part === 'status') {
+      const reply = gateway[part]
+      return typeof reply === 'function' ? reply(init) : Response.json(await reply)
+    }
     calls.push({ part, url, signal: init?.signal })
     const reply = replies[part] ?? []
     return typeof reply === 'function' ? reply() : Response.json(reply)
@@ -52,7 +56,7 @@ async function mount(t, initial = {}) {
   const gateway = { session, status: { initialized: true } }
   const dependencies = {
     react: React,
-    './api': { ...api, api: async url => url.endsWith('/session') ? gateway.session : gateway.status },
+    './api': { ...api, api: api.apiClient(fetch) },
     './key-login': { readStoredKey: () => null },
     './route-persist': routes,
     './settings': settings,
@@ -204,9 +208,11 @@ test('a late 401 after a failed check cannot invalidate a successful retry', asy
   g.gateway.status = { initialized: true }
   g.gateway.session = original
   await React.act(async () => g.current().checkGateway())
+  const retried = g.current().session
+  assert.deepEqual(retried, original)
   await React.act(async () => session.reject(new api.ApiError('expired', 401)))
   assert.equal(g.current().status, 'ready')
-  assert.ok(g.current().session === original)
+  assert.ok(g.current().session === retried)
   assert.equal(g.current().providers.length, 1)
 })
 
@@ -394,6 +400,66 @@ test('one write per caller, one read batch, and notifications only for intereste
 })
 
 for (const elapsed of [100, 400]) {
+  for (const part of ['session', 'status']) {
+    for (const stage of ['headers', 'body']) {
+      test(`recheck deadline releases a write at ${elapsed}ms with stalled ${part} ${stage}`, async t => {
+        const g = await mount(t)
+        const original = g.gateway[part]
+        const headers = Promise.withResolvers()
+        let signal, body
+        // Ignore abort so the deadline must also bound the client promise.
+        g.gateway[part] = init => {
+          signal = init?.signal
+          if (stage === 'headers') return headers.promise
+          return new Response(new ReadableStream({ start(controller) { body = controller } }))
+        }
+        g.replies.groups = () => new Promise(() => {})
+        const value = {}
+        let writes = 0, result, failure, checking
+        const done = g.current().run(async () => { writes++; return value }, ['groups'])
+          .then(saved => { result = saved })
+        await g.tick(elapsed)
+        await React.act(async () => {
+          checking = g.current().checkGateway().catch(error => { failure = error })
+        })
+        await g.tick(14999)
+        assert.equal(result, undefined)
+        assert.equal(failure, undefined)
+        assert.equal(signal?.aborted, false)
+        assert.equal(g.calls.length, elapsed === 400 ? 1 : 0)
+        if (elapsed === 400) assert.equal(g.calls[0].signal.aborted, true)
+        await g.tick(1)
+        assert.equal(result, value)
+        assert.equal(failure?.name, 'TimeoutError')
+        await Promise.all([checking, done])
+        assert.equal(signal.aborted, true)
+        assert.equal(g.current().status, 'error')
+        assert.equal(g.current().error, failure.message)
+        assert.equal(g.timers.size, 0)
+
+        await g.tick(3_600_000)
+        assert.equal(g.current().status, 'error')
+        const late = part === 'session' ? { ...original, username: original.username + '-changed' } : { initialized: false }
+        if (stage === 'headers') headers.resolve(Response.json(late))
+        else {
+          body.enqueue(new TextEncoder().encode(JSON.stringify(late)))
+          body.close()
+        }
+        await g.tick(0)
+        assert.equal(g.current().status, 'error')
+        assert.equal(g.current().initialization, true)
+        assert.equal(g.current().providers.length, 1)
+        assert.equal(g.calls.length, elapsed === 400 ? 1 : 0)
+        assert.equal(g.notifications.length, 0)
+        g.gateway[part] = original
+        g.replies.groups = []
+        await React.act(async () => g.current().checkGateway())
+        assert.equal(g.current().status, 'ready')
+        assert.equal(writes, 1)
+      })
+    }
+  }
+
   for (const failed of ['groups', 'settings']) {
     test(`same-session recheck at ${elapsed}ms keeps the groups waiter scoped when ${failed} fails`, async t => {
       const g = await mount(t)
@@ -434,6 +500,26 @@ for (const elapsed of [100, 400]) {
   }
 }
 
+test('a status deadline after session expiry leaves loading with a retryable error', async t => {
+  const g = await mount(t)
+  g.gateway.session = () => Response.json({}, { status: 401 })
+  g.gateway.status = () => new Promise(() => {})
+  let failure, checking
+  await React.act(async () => {
+    checking = g.current().checkGateway().catch(error => { failure = error })
+  })
+  await g.tick(14999)
+  assert.equal(g.current().status, 'loading')
+  assert.equal(g.current().session, null)
+  await g.tick(1)
+  assert.equal(g.current().status, 'error')
+  assert.equal(failure?.name, 'TimeoutError')
+  await checking
+  g.gateway.status = { initialized: true }
+  await React.act(async () => g.current().checkGateway())
+  assert.equal(g.current().status, 'login')
+})
+
 test('only the latest recheck settles both active and pending write subscribers', async t => {
   const g = await mount(t)
   const original = g.current().session
@@ -445,7 +531,11 @@ test('only the latest recheck settles both active and pending write subscribers'
   const pending = write('settings')
   await g.tick(100)
   const first = await deferSession(g)
+  await g.tick(1000)
   const latest = await deferSession(g)
+  assert.equal(g.timers.size, 1)
+  await g.tick(14000)
+  assert.equal(settled, 0)
   await React.act(async () => {
     first.session.reject(new api.ApiError('expired', 401))
     await first.checking
