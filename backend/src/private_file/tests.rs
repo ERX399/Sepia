@@ -1,6 +1,10 @@
 use super::*;
 use std::io::Write;
 
+#[cfg(windows)]
+#[path = "../../tests/support/private_tempdir.rs"]
+mod private_tempdir;
+
 #[cfg(unix)]
 #[test]
 fn k1_masks_are_isolated_from_other_tests() {
@@ -51,7 +55,7 @@ fn k1_before_first_write() {
 #[cfg(windows)]
 #[test]
 fn k2_protected_acl_and_exclusive_non_inheritable_handle() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = private_tempdir::private_tempdir();
     let folder = dir.path().join("backups");
     ensure_directory(&folder).unwrap();
     let path = folder.join("partial");

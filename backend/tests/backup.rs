@@ -8,14 +8,16 @@ use sepia_gateway::{
 };
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use tempfile::tempdir;
+#[path = "support/private_tempdir.rs"]
+mod private_tempdir;
+use private_tempdir::private_tempdir;
 use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn sqlite_vacuum_snapshot_preserves_wal_commits_and_is_consistent() {
     use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
     use sqlx::{Connection, Row};
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_tempdir();
     let source = directory.path().join("active.db");
     let snapshot = directory.path().join("snapshot.db");
     let options = SqliteConnectOptions::new()
@@ -61,7 +63,7 @@ fn backup_ids_accept_the_generated_timestamp_and_reject_path_data() {
 
 #[test]
 fn archive_authenticates_every_chunk_and_carries_the_source_master_key() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_tempdir();
     let recovery_state = directory.path().join("data");
     std::fs::create_dir_all(&recovery_state).unwrap();
     let key_store = sepia_gateway::KeyStore::testing();
@@ -124,7 +126,7 @@ fn archive_authenticates_every_chunk_and_carries_the_source_master_key() {
 #[test]
 fn schedule_runs_once_a_day_only_after_the_configured_time() {
     use chrono::NaiveDate;
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_tempdir();
     let path = directory.path();
     let at = |hour: u32, minute: u32| {
         NaiveDate::from_ymd_opt(2026, 12, 23)
@@ -169,7 +171,7 @@ fn schedule_runs_once_a_day_only_after_the_configured_time() {
 
 #[test]
 fn retention_keeps_recent_backups_and_never_drops_the_newest_two() {
-    let directory = tempfile::tempdir().unwrap();
+    let directory = private_tempdir();
     let path = directory.path();
     std::fs::create_dir_all(path.join("backups")).unwrap();
     let config = sepia_gateway::backup::BackupConfig {
@@ -266,7 +268,7 @@ async fn login(base: &str, username: &str) -> String {
 
 #[tokio::test]
 async fn backup_api_is_admin_only_and_refuses_to_enable_without_recovery() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let viewer = login(&base, "viewer").await;
     let admin = login(&base, "admin").await;
@@ -327,7 +329,7 @@ async fn backup_api_is_admin_only_and_refuses_to_enable_without_recovery() {
 async fn concurrent_deletes_keep_two_verified_backups() {
     use sepia_gateway::backup;
 
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let path = directory.path();
     let (state, base) = test_app(path).await;
     let admin = login(&base, "admin").await;
@@ -376,7 +378,7 @@ async fn concurrent_deletes_keep_two_verified_backups() {
 
 #[tokio::test]
 async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -528,7 +530,7 @@ async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
 
 #[tokio::test]
 async fn a_backup_without_request_bodies_keeps_them_out_of_the_archive() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -643,7 +645,7 @@ async fn a_backup_without_request_bodies_keeps_them_out_of_the_archive() {
 /// by the start the request answered with.
 #[tokio::test]
 async fn creating_a_backup_answers_with_the_job_the_listing_carries() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -1005,7 +1007,7 @@ async fn mock_s3(directory: PathBuf, retry_first: bool) -> String {
 
 #[tokio::test]
 async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -1140,7 +1142,7 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
 
 #[tokio::test]
 async fn verify_runs_as_a_job_and_reports_progress() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -1260,7 +1262,7 @@ async fn verify_runs_as_a_job_and_reports_progress() {
 
 #[tokio::test]
 async fn legacy_s3_destination_file_migrates_into_the_list() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();

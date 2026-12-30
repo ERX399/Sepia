@@ -32,7 +32,9 @@ use std::{
     },
     time::Duration,
 };
-use tempfile::tempdir;
+#[path = "support/private_tempdir.rs"]
+mod private_tempdir;
+use private_tempdir::private_tempdir;
 use tokio::{
     net::TcpListener,
     sync::{Mutex, watch},
@@ -287,14 +289,14 @@ async fn set_enabled(client: &reqwest::Client, base: &str, admin: &str, id: &str
 }
 
 async fn check_local_retention(scheduled: bool, config: BackupConfig) {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let path = directory.path();
     let (state, base) = test_app(path).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
     enable_backups(&client, &base, &admin).await;
     backup::save_config(path, &config).unwrap();
-    let copies = tempdir().unwrap();
+    let copies = private_tempdir();
     if scheduled {
         let id = add_local(&client, &base, &admin, "NAS", copies.path()).await;
         set_enabled(&client, &base, &admin, &id, false).await;
@@ -477,7 +479,7 @@ async fn held_webdav(root: PathBuf) -> (String, watch::Sender<bool>) {
 
 #[tokio::test]
 async fn create_returns_before_a_slow_destination_finishes_and_status_reports_progress() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -583,7 +585,7 @@ async fn create_returns_before_a_slow_destination_finishes_and_status_reports_pr
 
 #[tokio::test]
 async fn a_copy_outcome_the_record_cannot_take_is_shown_with_the_reason_until_restart() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -645,7 +647,7 @@ async fn a_copy_outcome_the_record_cannot_take_is_shown_with_the_reason_until_re
 
 #[tokio::test]
 async fn webdav_destination_uploads_fetches_back_and_creates_its_folder() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -718,8 +720,8 @@ async fn restored_local_destinations_cannot_copy_into_the_archive_directory() {
         os::unix::fs::{MetadataExt, symlink},
     };
 
-    let old = tempdir().unwrap();
-    let data = tempdir().unwrap();
+    let old = private_tempdir();
+    let data = private_tempdir();
     let (state, base) = test_app(data.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -777,8 +779,8 @@ async fn restored_local_destinations_cannot_copy_into_the_archive_directory() {
 async fn verification_preserves_an_upload_completed_while_checking() {
     use sepia_gateway::backup;
 
-    let data = tempdir().unwrap();
-    let copies = tempdir().unwrap();
+    let data = private_tempdir();
+    let copies = private_tempdir();
     let (state, base) = test_app(data.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -821,7 +823,7 @@ async fn verification_preserves_an_upload_completed_while_checking() {
 
 #[tokio::test]
 async fn local_destination_copies_into_an_existing_folder_only() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -926,7 +928,7 @@ async fn local_destination_copies_into_an_existing_folder_only() {
 
 #[tokio::test]
 async fn several_destinations_each_report_their_own_outcome() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -1022,12 +1024,12 @@ async fn several_destinations_each_report_their_own_outcome() {
 
 #[tokio::test]
 async fn restore_check_skips_a_truncated_copy_and_caches_the_complete_archive() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
-    let first = tempdir().unwrap();
-    let second = tempdir().unwrap();
+    let first = private_tempdir();
+    let second = private_tempdir();
     add_local(&client, &base, &admin, "First", first.path()).await;
     add_local(&client, &base, &admin, "Second", second.path()).await;
     enable_backups(&client, &base, &admin).await;
@@ -1067,7 +1069,7 @@ async fn restore_check_skips_a_truncated_copy_and_caches_the_complete_archive() 
 
 #[tokio::test]
 async fn a_remote_backup_is_fetched_from_the_first_destination_holding_it() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -1222,7 +1224,7 @@ fn sftp_target(port: u16, auth: &str, host_key: &str, path: &str) -> Value {
 
 #[tokio::test]
 async fn sftp_destination_copies_only_with_the_saved_host_key() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
@@ -1388,7 +1390,7 @@ async fn sftp_destination_copies_only_with_the_saved_host_key() {
 
 #[tokio::test]
 async fn destination_changes_name_their_refusal() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let (_state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let viewer = login(&base, "viewer").await;
