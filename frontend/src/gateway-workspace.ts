@@ -208,7 +208,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       ++periodRevision.current
       liveRef.current?.supersede(['analytics'], true)
     }
-    await refreshInternal(period, domains, options.background === true, 'direct')
+    return (await refreshInternal(period, domains, options.background === true, 'direct')) !== undefined
   }, [refreshInternal])
   const providersRef = useRef(data.providers)
   providersRef.current = data.providers
@@ -234,7 +234,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     },
     // Reconciliation is deliberately background-only. A lost route read must
     // leave the app ready and let the queue report the failed save path.
-    reload: () => refreshRef.current(undefined, ['routes'], { background: true }),
+    reload: async () => { await refreshRef.current(undefined, ['routes'], { background: true }) },
     onChange: (overlays) => setRouteOverlays(overlays),
     onError: (cause, routeName) => {
       const message = cause instanceof Error ? cause.message : String(cause)
@@ -425,6 +425,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // Subscribe to gateway change hints once a session exists. A stream the
   // browser gave up on is reopened with backoff; every open, including the
   // first, asks for one full refresh because events may have been missed.
+  // Missed hints are kept across reconnects, but never across login epochs.
   const liveSession = session !== null && status !== 'login'
   useEffect(() => {
     if (!liveSession) return
@@ -444,6 +445,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     let source: EventSource | undefined
     let retry: ReturnType<typeof setTimeout> | undefined
     let retryDelay = 1_000
+    let probe: AbortController | undefined
     const disconnect = () => {
       if (!source) return
       source.onopen = source.onmessage = source.onerror = null
@@ -451,6 +453,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       source = undefined
     }
     const connect = () => {
+      probe?.abort()
       if (closed || source || capturedEpoch !== authEpoch.current) return
       const current = new EventSource('/api/v1/events')
       source = current
@@ -472,6 +475,25 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         disconnect()
         retry = setTimeout(connect, retryDelay)
         retryDelay = Math.min(30_000, retryDelay * 2)
+
+        // SSE exposes no HTTP status. Check for expiry during the backoff
+        // without letting a slow probe block recovery or a 5xx close the gate.
+        probe = new AbortController()
+        const { signal } = probe
+        // A newer gateway check owns the session verdict.
+        const check = sequence.current
+        void api('/api/v1/auth/session', { signal }).catch((cause) => {
+          if (signal.aborted || closed || check !== sequence.current) return
+          if (cause instanceof ApiError && cause.status === 401) {
+            clearTimeout(retry)
+            retireReads()
+            setKeyRestoreNotice(null)
+            setAuth(captureSession(null))
+            setStatus('login')
+            // The session is gone: the answers cached for it must not outlive it.
+            void readCache.clear()
+          }
+        })
       }
     }
     connect()
@@ -487,11 +509,12 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
       closed = true
+      probe?.abort()
       document.removeEventListener('visibilitychange', onVisibility)
       clearTimeout(retry)
       disconnect()
     }
-  }, [capturedEpoch, live, liveSession])
+  }, [capturedEpoch, captureSession, live, liveSession, retireReads])
 
   const setSettings = useCallback((update: React.SetStateAction<Settings>) => {
     const current = dataRef.current
@@ -577,7 +600,8 @@ export interface GatewayWorkspace extends WorkspaceData {
   routeOverlays: ReadonlyMap<number, RouteRule>
   setSettings: React.Dispatch<React.SetStateAction<Settings>>
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>
-  refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<void>
+  /** True when the snapshot committed, false when a newer session check superseded the read. */
+  refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<boolean>
   checkGateway: () => Promise<GatewayStatus>
   recheckSession: () => Promise<void>
   run: <Value>(
