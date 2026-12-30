@@ -333,13 +333,16 @@ impl TunnelSupervisor {
             let config_path = sing_box_directory(data_directory).join("config.json");
             // Track the plaintext file from the moment the write STARTS (it
             // may have failed halfway, leaving a credential-bearing tmp).
-            self.inner.lock().unwrap().config_path = Some(config_path.clone());
+            let previous_config = self
+                .inner
+                .lock()
+                .unwrap()
+                .config_path
+                .replace(config_path.clone());
             if let Err(message) = write_config(&config_path, &config).await {
-                // No rename took place, but the child is already stopped: a
-                // previous plaintext config is read by nobody and must go
-                // like on every other error path.
-                remove_config(&config_path).await;
-                self.inner.lock().unwrap().config_path = None;
+                // The temp guard owns cleanup. No rename took place, so keep
+                // any previously published file and its shutdown tracking.
+                self.inner.lock().unwrap().config_path = previous_config;
                 self.set_status("error", &message);
                 return;
             }
