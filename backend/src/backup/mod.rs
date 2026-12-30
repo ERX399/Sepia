@@ -212,6 +212,8 @@ pub struct CheckJob {
     state: Mutex<CheckState>,
     /// Set by the operator; the decrypt reads it between chunks.
     cancel: Arc<AtomicBool>,
+    #[cfg(test)]
+    before_decrypt: crate::job_test::Pause,
 }
 
 /// Which of the two archive checks a job runs.
@@ -334,11 +336,28 @@ impl BackupJobs {
             .cloned()
     }
 
-    /// Tracks `job` as `record`'s newest check, replacing the one before.
-    fn track_check(&self, job: Arc<CheckJob>) -> Arc<CheckJob> {
+    /// Verify and restore preflight share a single slot per record.
+    fn claim_check(&self, job: Arc<CheckJob>) -> (Arc<CheckJob>, bool) {
         let mut jobs = self.0.lock().unwrap();
-        jobs.checks.retain(|known| known.record != job.record);
-        jobs.checks.push(job.clone());
+        if let Some(slot) = jobs
+            .checks
+            .iter_mut()
+            .find(|known| known.record == job.record)
+        {
+            if slot.is_running() {
+                return (slot.clone(), false);
+            }
+            *slot = job.clone();
+        } else {
+            jobs.checks.push(job.clone());
+        }
+        (job, true)
+    }
+
+    #[cfg(test)]
+    fn track_check(&self, job: Arc<CheckJob>) -> Arc<CheckJob> {
+        let (job, created) = self.claim_check(job);
+        assert!(created);
         job
     }
 
@@ -500,6 +519,8 @@ impl CheckJob {
                 ..CheckState::default()
             }),
             cancel: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            before_decrypt: Default::default(),
         })
     }
 
@@ -1993,15 +2014,30 @@ pub fn start_check(
     if let Some(job) = state.backup_jobs.running_check(id) {
         return Ok(job);
     }
-    let directory = &state.data_directory;
+    let job = prepare_check(&state.data_directory, id, kind)?;
+    Ok(start_prepared_check(state, job, recovery_password))
+}
+
+fn prepare_check(directory: &Path, id: &str, kind: CheckKind) -> Result<Arc<CheckJob>, String> {
     list(directory)
         .into_iter()
         .find(|record| record.id == id)
         .ok_or("backup not found")?;
     let archive = directory.join("backups").join(format!("{id}.sepia"));
     let archive_bytes = fs::metadata(&archive).ok().map(|meta| meta.len());
-    let job = CheckJob::new(id, kind, archive_bytes);
-    state.backup_jobs.track_check(job.clone());
+    Ok(CheckJob::new(id, kind, archive_bytes))
+}
+
+fn start_prepared_check(
+    state: &crate::server::AppState,
+    job: Arc<CheckJob>,
+    recovery_password: &str,
+) -> Arc<CheckJob> {
+    let (job, created) = state.backup_jobs.claim_check(job);
+    if !created {
+        return job;
+    }
+    let id = job.record.as_str();
     let (task_state, task_job) = (state.clone(), job.clone());
     let (id, phrase) = (id.to_string(), recovery_password.to_string());
     tokio::spawn(async move {
@@ -2021,7 +2057,7 @@ pub fn start_check(
             Err(message) => task_job.end(CheckPhase::Failed, Err(message)),
         }
     });
-    Ok(job)
+    job
 }
 
 pub async fn restore_preflight(
@@ -2060,6 +2096,10 @@ async fn restore_preflight_checked(
         .join("backups")
         .join(format!(".{id}.restore-check.db"));
     let guard = Cleanup(Some(temp.clone()));
+    #[cfg(test)]
+    if let Some(job) = job {
+        job.before_decrypt.wait().await;
+    }
     let metadata = decrypt_on_worker(&archive, &temp, recovery_password, watch(job)).await?;
     if let Some(job) = job {
         job.set_phase(CheckPhase::Checking);
@@ -2256,6 +2296,10 @@ async fn verify_archive_checked(
     let archive = directory.join("backups").join(format!("{id}.sepia"));
     let temp = directory.join("backups").join(format!(".{id}.verify.db"));
     let guard = Cleanup(Some(temp.clone()));
+    #[cfg(test)]
+    if let Some(job) = job {
+        job.before_decrypt.wait().await;
+    }
     let metadata = decrypt_on_worker(&archive, &temp, password, watch(job)).await?;
     if let Some(job) = job {
         job.set_phase(CheckPhase::Checking);
@@ -2698,6 +2742,81 @@ mod tests {
         assert!(decrypt_archive(&trunc, &d.path().join("trunc-out"), "recovery phrase").is_err());
     }
 
+    #[tokio::test]
+    async fn check_claim_shared_by_kind() {
+        use crate::job_test::{bounded, race};
+        use CheckKind::{RestoreCheck, Verify};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::job_test::state(dir.path()).await;
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        let first = "20260101T000000Z-0123456789ab";
+        let second = "20260102T000000Z-0123456789ab";
+        for id in [first, second] {
+            let record = BackupRecord {
+                id: id.into(),
+                ..Default::default()
+            };
+            write_record(dir.path(), &record).unwrap();
+            // An empty archive fails at the header, before any key derivation.
+            File::create(backups.join(format!("{id}.sepia"))).unwrap();
+        }
+
+        for requests in [
+            [(first, Verify), (first, Verify)],
+            [(first, RestoreCheck), (first, RestoreCheck)],
+            [(first, Verify), (first, RestoreCheck)],
+            [(first, Verify), (second, RestoreCheck)],
+        ] {
+            let callers = state.clone();
+            let results = race(move |i, barrier| {
+                let (id, kind) = requests[i];
+                let candidate = prepare_check(&callers.data_directory, id, kind);
+                barrier.wait();
+                let candidate = candidate.unwrap();
+                let (entered, release) = candidate.before_decrypt.arm();
+                let answer = start_prepared_check(&callers, candidate.clone(), Default::default());
+                (answer, candidate, entered, release)
+            })
+            .await;
+            let same_record = requests[0].0 == requests[1].0;
+            assert_eq!(Arc::ptr_eq(&results[0].0, &results[1].0), same_record);
+            let mut workers = Vec::new();
+            for (answer, candidate, entered, release) in results {
+                let id = &answer.record;
+                let visible = state.backup_jobs.running_check(id).unwrap();
+                assert!(Arc::ptr_eq(&answer, &visible));
+                assert_eq!(answer.snapshot()["kind"], visible.kind.as_str());
+                if Arc::ptr_eq(&candidate, &answer) {
+                    bounded(entered).await.unwrap();
+                    // Stand in for a partial output. The real cleanup guard must remove it.
+                    let path = backups.join(format!(".{id}.{}.db", answer.kind.as_str()));
+                    File::create_new(&path).unwrap();
+                    workers.push((answer, path, release));
+                } else {
+                    drop(candidate);
+                    assert!(bounded(entered).await.is_err());
+                }
+            }
+            assert_eq!(workers.len(), if same_record { 1 } else { 2 });
+            state.backup_jobs.running_check(first).unwrap().cancel();
+            for (job, path, release) in workers {
+                assert_eq!(job.is_cancelled(), job.record == first);
+                release.send(()).unwrap();
+                bounded(async {
+                    while job.is_running() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await;
+                assert_eq!(job.snapshot()["phase"], "failed");
+                assert_eq!(job.snapshot()["error"], "backup header truncated");
+                assert!(!path.exists());
+            }
+        }
+    }
+
     #[test]
     fn the_status_listing_carries_the_newest_check_of_a_record_only() {
         let jobs = BackupJobs::default();
@@ -2818,6 +2937,7 @@ mod tests {
             .filter(|name| name.starts_with(".out"))
             .collect();
         assert!(left.is_empty(), "no staging file may be left: {left:?}");
+        job.end_cancelled();
 
         // A check nobody cancelled follows the decrypt to the archive's end;
         // the decrypt reports the size it was not told.
