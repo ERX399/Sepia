@@ -103,7 +103,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     periodRef.current = period
     const current = sequence.current
     return refreshQueue.current.run(async () => {
-      if (current !== sequence.current) return
+      if (current !== sequence.current) return false
       const includeVersion = domains.length === workspaceDomains.length && !dataRef.current.version
       try {
         await loadWorkspaceSnapshot(fetch, () => dataRef.current, domains, period, includeVersion, (next) => {
@@ -113,11 +113,12 @@ export function useGatewayWorkspace(): GatewayWorkspace {
           if (domains.includes('providers')) setProvidersRevision((value) => value + 1)
           return next
         })
-        if (current !== sequence.current) return
+        if (current !== sequence.current) return false
         setStatus('ready')
         setError('')
+        return true
       } catch (cause) {
-        if (current !== sequence.current) return
+        if (current !== sequence.current) return false
         // Only an expired session changes the gate. Background failures keep
         // the last good data instead of dropping the console offline.
         if (cause instanceof ApiError && cause.status === 401) {
@@ -155,7 +156,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     },
     // Reconciliation is deliberately background-only. A lost route read must
     // leave the app ready and let the queue report the failed save path.
-    reload: () => refreshRef.current(undefined, ['routes'], { background: true }),
+    reload: async () => { await refreshRef.current(undefined, ['routes'], { background: true }) },
     onChange: (overlays) => setRouteOverlays(overlays),
     onError: (cause, routeName) => {
       const message = cause instanceof Error ? cause.message : String(cause)
@@ -165,13 +166,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // Live event pushes and mutation-driven `run` refreshes share one debounce
   // pipeline, so a burst of pushes (or a push racing its own mutation) costs a
   // single workspace read.
-  const live = useMemo(() => new LiveRefreshCoalescer(
-    (domains, background) => refresh(
-      periodRef.current,
-      domains === 'all' ? workspaceDomains : domains,
-      { background },
-    ),
-  ), [refresh])
+  const live = useMemo(() => new LiveRefreshCoalescer(async (domains, background) => {
+    await refresh(periodRef.current, domains === 'all' ? workspaceDomains : domains, { background })
+  }), [refresh])
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
     const current = ++sequence.current
     setError('')
@@ -500,7 +497,8 @@ export interface GatewayWorkspace extends WorkspaceData {
   routeOverlays: ReadonlyMap<number, RouteRule>
   setSettings: React.Dispatch<React.SetStateAction<Settings>>
   setChannelGroups: React.Dispatch<React.SetStateAction<WorkspaceData['channelGroups']>>
-  refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<void>
+  /** True when the snapshot committed, false when a newer session check superseded the read. */
+  refresh: (period?: string, domains?: readonly WorkspaceDomain[], options?: { background?: boolean }) => Promise<boolean>
   checkGateway: () => Promise<GatewayStatus>
   recheckSession: () => Promise<void>
   run: <Value>(

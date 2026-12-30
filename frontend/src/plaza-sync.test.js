@@ -6,13 +6,14 @@ import * as modelPlaza from './model-plaza.ts'
 import * as normalize from './model-normalize.ts'
 import * as report from './plazaSyncReportPhase.ts'
 import * as poll from './sync-poll.ts'
+import { createGateway } from './gateway-probe.js'
 import { jsxRuntime, label, loadModule, mountProbe, nodes } from './react-probe.js'
 
 const result = { count: 2, prices_filled: 1, warnings: ['source unavailable'] }
 const running = { phase: 'fetching', started_at: 'first' }
 const summary = 'plazaSyncDone 2 plazaSyncPricesFilled 1 · plazaSyncDegraded 1'
 
-async function mount(t, answer = result) {
+async function mount(t, answer = result, useGateway = () => ({})) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const replies = { POST: answer, GET: { phase: 'done', result }, DELETE: { phase: 'cancelled' }, catalog: { models: [] } }
   const requests = []
@@ -36,7 +37,7 @@ async function mount(t, answer = result) {
   const { PlazaView } = loadModule('./views/PlazaView.tsx', {
     'react/jsx-runtime': jsxRuntime, '../api': { ...api, api: request },
     '../workspace': {
-      useWorkspace: () => workspace, useLocale: () => 'en',
+      useWorkspace: () => ({ ...workspace, ...useGateway() }), useLocale: () => 'en',
       useTranslation: () => (key, args) => args?.count ? key + ' ' + args.count : key,
     },
     '../components/UI': { useIsDarkSurface: () => false },
@@ -68,7 +69,7 @@ test('legacy completion waits for the background read before reporting prices an
   assert.deepEqual(read.domains, ['providers', 'routes'])
   assert.equal(read.background, true)
   assert.ok(g.button('plazaSyncMetadata').disabled)
-  await act(async () => read.resolve())
+  await act(async () => read.resolve(true))
   assert.deepEqual(g.messages, [summary])
   assert.match(label(g.current()), /source unavailable/)
   assert.equal(g.button('plazaSyncMetadata').disabled, false)
@@ -86,12 +87,57 @@ test('poll completion handles refresh rejection locally and retries only the rea
   const retry = g.button('plazaRetry', g.alerts()[0]).onClick
   await act(async () => { retry(); retry() })
   assert.equal(g.reads.length, 2)
-  await act(async () => g.reads[1].resolve())
+  await act(async () => g.reads[1].resolve(true))
   await g.tick()
   assert.deepEqual(g.messages, [summary])
   assert.equal(g.alerts().length, 0)
   assert.deepEqual(g.requests, ['POST', 'GET'])
 })
+
+for (const scenario of ['queued', 'late 200', 'late 503']) {
+  test(`a session recheck superseding a ${scenario} sync readback suppresses success until retry commits`, async t => {
+    const { useGatewayWorkspace, gateway, reads } = createGateway()
+    let current
+    const g = await mount(t, result, () => {
+      current = useGatewayWorkspace()
+      return current
+    })
+    const revision = current.providersRevision
+    reads.length = 0
+    const pending = Promise.withResolvers()
+    // Hold either the queue ahead of the sync read or its own routes GET.
+    const queued = scenario === 'queued'
+    gateway.responses[queued ? 'requests' : 'routes'] = pending.promise
+    if (queued) void current.refresh(undefined, ['requests'])
+    await g.click('plazaSyncMetadata')
+    assert.deepEqual(reads, queued ? ['requests'] : ['providers', 'routes'])
+
+    const status = Promise.withResolvers()
+    gateway.status = status.promise
+    let checking
+    await act(async () => {
+      checking = current.checkGateway()
+      pending.resolve(Response.json([], { status: scenario === 'late 503' ? 503 : 200 }))
+    })
+    assert.equal(current.status, 'ready')
+    assert.equal(current.providersRevision, revision)
+    assert.deepEqual(g.messages, [])
+    assert.match(label(g.alerts()[0]), /plazaSyncRefreshFailed/)
+    if (queued) assert.deepEqual(reads, ['requests'])
+
+    gateway.responses = {}
+    await act(async () => {
+      status.resolve({ initialized: true })
+      await checking
+    })
+    assert.deepEqual(g.messages, [])
+    reads.length = 0
+    await g.click('plazaRetry', g.alerts()[0])
+    assert.deepEqual(reads, ['providers', 'routes'])
+    assert.deepEqual(g.messages, [summary])
+    assert.equal(g.requests.filter(method => method === 'POST').length, 1)
+  })
+}
 
 test('cancel with a result owns settlement even if an earlier status GET finishes late', async t => {
   const g = await mount(t, running)
@@ -104,7 +150,7 @@ test('cancel with a result owns settlement even if an earlier status GET finishe
   await act(async () => old.resolve({ phase: 'done', result }))
   assert.equal(g.reads.length, 1)
   assert.deepEqual(g.messages, [])
-  await act(async () => g.reads[0].resolve())
+  await act(async () => g.reads[0].resolve(true))
   assert.deepEqual(g.messages, [summary])
 })
 
@@ -130,7 +176,7 @@ test('unmount silences a late completion', async t => {
   const g = await mount(t)
   await g.click('plazaSyncMetadata')
   await g.unmount()
-  await act(async () => g.reads[0].resolve())
+  await act(async () => g.reads[0].resolve(true))
   assert.deepEqual(g.messages, [])
 })
 
@@ -147,7 +193,7 @@ test('a cancel conflict resumes polling and ignores the superseded response', as
   await g.tick()
   assert.deepEqual(g.requests, ['POST', 'GET', 'DELETE', 'GET'])
   assert.deepEqual(g.messages, ['syncCancelConflict'])
-  await act(async () => g.reads[0].resolve())
+  await act(async () => g.reads[0].resolve(true))
   assert.deepEqual(g.messages, ['syncCancelConflict', summary])
 })
 
@@ -157,7 +203,7 @@ test('catalog failure and retry stay separate from the completed sync readback',
   g.replies.catalog = new Error('catalog unavailable')
   g.workspace.providersRevision = 1
   await g.render()
-  await act(async () => g.reads[0].resolve())
+  await act(async () => g.reads[0].resolve(true))
   assert.deepEqual(g.messages, [summary])
   assert.match(label(g.alerts()[0]), /plazaLoadFailed/)
   g.replies.catalog = { models: [] }
@@ -176,6 +222,6 @@ test('a stale retry callback cannot claim a later sync', async t => {
   await g.click('plazaSyncMetadata')
   await act(async () => retry())
   assert.equal(g.reads.length, 2)
-  await act(async () => g.reads[1].resolve())
+  await act(async () => g.reads[1].resolve(true))
   assert.deepEqual(g.messages, ['plazaSyncDone 7'])
 })

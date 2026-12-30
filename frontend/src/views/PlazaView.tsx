@@ -271,8 +271,9 @@ export function PlazaView() {
     if (!result) return
     const id = ++syncId.current
     setSync({ id, phase: 'refreshing', job })
+    let committed: boolean
     try {
-      await refresh(undefined, ['providers', 'routes'], { background: true })
+      committed = await refresh(undefined, ['providers', 'routes'], { background: true })
     } catch (cause) {
       if (id !== syncId.current) return
       const expired = cause instanceof ApiError && cause.status === 401
@@ -280,7 +281,8 @@ export function PlazaView() {
       return
     }
     if (id !== syncId.current) return
-    setSync({ id, phase: 'idle', job })
+    setSync({ id, phase: committed ? 'idle' : 'stale', job })
+    if (!committed) return
     const { notify, t } = reporter.current
     const warnings = result.warnings ?? []
     const summary =
