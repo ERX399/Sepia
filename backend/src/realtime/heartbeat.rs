@@ -1,10 +1,54 @@
 //! One clock per peer. Its reader observes traffic and its writer sends probes.
 use bytes::Bytes;
-use std::time::Duration;
+use futures_util::{Stream, StreamExt};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 use tokio::{
+    io::AsyncRead,
     sync::watch,
     time::{Instant, sleep_until},
 };
+use tokio_util::io::InspectReader;
+
+/// Shared by a socket and its WebSocket decoder. Keep only byte counts.
+#[derive(Clone, Default)]
+pub struct ReadProgress(Arc<AtomicUsize>);
+
+impl ReadProgress {
+    pub fn track<T: AsyncRead>(self, io: T) -> InspectReader<T, impl FnMut(&[u8])> {
+        InspectReader::new(io, move |data| {
+            self.0.fetch_add(data.len(), Ordering::Relaxed);
+        })
+    }
+
+    pub(super) fn observe<S: Stream + Unpin>(
+        &self,
+        mut stream: S,
+        heartbeat: &Heartbeat,
+    ) -> impl Stream<Item = S::Item> + Unpin {
+        // Start after the handshake. Only credit new bytes while decoding is
+        // pending. A completed message (including any Pong) is classified by
+        // the relay. Require a substantial chunk beyond a split control frame.
+        const PROGRESS_BYTES: usize = 4096;
+        let mut baseline = self.0.load(Ordering::Relaxed);
+        futures_util::stream::poll_fn(move |cx| {
+            let frame = stream.poll_next_unpin(cx);
+            let total = self.0.load(Ordering::Relaxed);
+            if frame.is_ready() {
+                baseline = total;
+            } else if total.wrapping_sub(baseline) >= PROGRESS_BYTES {
+                baseline = total;
+                heartbeat.read_progress();
+            }
+            frame
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct RealtimeLimits {
@@ -149,6 +193,19 @@ impl Heartbeat {
         self.0.send_modify(|state| state.forwarding_ping(payload));
     }
 
+    fn read_progress(&self) {
+        // A Pong cannot interrupt a single frame. Progress postpones a
+        // pending probe's deadline without acknowledging the probe.
+        self.0.send_modify(|state| {
+            let now = Instant::now();
+            match &mut state.phase {
+                Phase::Idle(at) => *at = now + state.limits.probe_after,
+                Phase::Waiting { deadline, .. } => *deadline = now + state.limits.grace,
+                Phase::Sending => (),
+            }
+        });
+    }
+
     pub fn received(&self, pong: Option<&[u8]>) -> bool {
         let mut local = false;
         self.0
@@ -195,6 +252,11 @@ impl Heartbeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::{io::AsyncWriteExt, time::advance};
+    use tokio_tungstenite::{
+        WebSocketStream,
+        tungstenite::protocol::{Message, Role},
+    };
 
     const LIMITS: RealtimeLimits = RealtimeLimits {
         probe_after: Duration::from_secs(60),
@@ -280,6 +342,82 @@ mod tests {
         now += LIMITS.grace;
         client.on_receive(None, now);
         assert_eq!(upstream.expires_at(), Some(now));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_binary_frame_stays_live_but_a_stalled_read_expires() {
+        const CHUNK: usize = 128 * 1024;
+        let payload = vec![0; CHUNK];
+        for role in [Role::Server, Role::Client] {
+            let (mut writer, reader) = tokio::io::duplex(CHUNK * 2);
+            let reads = ReadProgress::default();
+            let socket =
+                WebSocketStream::from_raw_socket(reads.clone().track(reader), role, None).await;
+            let heartbeat = Heartbeat::new(LIMITS);
+            let mut frames = reads.observe(socket, &heartbeat);
+            // A single 12 MiB frame at 128 KiB/s outlasts idle + grace.
+            let mut header = vec![0x82, 127];
+            header.extend_from_slice(&(96 * CHUNK as u64).to_be_bytes());
+            if role == Role::Server {
+                header[1] |= 0x80;
+                header.extend_from_slice(&[0; 4]);
+            }
+            writer.write_all(&header).await.unwrap();
+            for _ in 0..95 {
+                advance(Duration::from_secs(1)).await;
+                writer.write_all(&payload).await.unwrap();
+                assert!(futures_util::poll!(frames.next()).is_pending());
+                assert!(heartbeat.begin_probe().is_none());
+            }
+            advance(Duration::from_secs(1)).await;
+            writer.write_all(&payload).await.unwrap();
+            let Message::Binary(data) = frames.next().await.unwrap().unwrap() else {
+                panic!("expected binary frame")
+            };
+            assert_eq!(data.len(), 96 * CHUNK);
+            heartbeat.received(None);
+
+            // Resume mid-probe, then stop entirely. Re-polling a pending
+            // decoder without new bytes must not refresh the grace period.
+            writer.write_all(&header).await.unwrap();
+            assert!(futures_util::poll!(frames.next()).is_pending());
+            heartbeat.probe_due().await;
+            heartbeat.begin_probe().unwrap();
+            heartbeat.flushed();
+            advance(LIMITS.grace / 2).await;
+            writer.write_all(&payload).await.unwrap();
+            assert!(futures_util::poll!(frames.next()).is_pending());
+            advance(LIMITS.grace / 2).await;
+            assert!(futures_util::poll!(frames.next()).is_pending());
+            assert!(futures_util::poll!(Box::pin(heartbeat.expired())).is_pending());
+            advance(LIMITS.grace / 2).await;
+            assert!(futures_util::poll!(Box::pin(heartbeat.expired())).is_ready());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn split_unrelated_pongs_do_not_count_as_partial_data() {
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let reads = ReadProgress::default();
+        let socket =
+            WebSocketStream::from_raw_socket(reads.clone().track(reader), Role::Client, None).await;
+        let heartbeat = Heartbeat::new(LIMITS);
+        let mut frames = reads.observe(socket, &heartbeat);
+        heartbeat.probe_due().await;
+        heartbeat.begin_probe().unwrap();
+        heartbeat.flushed();
+        for _ in 0..60 {
+            advance(LIMITS.grace / 60).await;
+            writer.write_all(&[0x8a, 125]).await.unwrap();
+            writer.write_all(&[0; 124]).await.unwrap();
+            assert!(futures_util::poll!(frames.next()).is_pending());
+            writer.write_all(&[0]).await.unwrap();
+            let Message::Pong(payload) = frames.next().await.unwrap().unwrap() else {
+                panic!("expected Pong")
+            };
+            assert!(!heartbeat.received(Some(&payload)));
+        }
+        assert!(futures_util::poll!(Box::pin(heartbeat.expired())).is_ready());
     }
 
     #[tokio::test(start_paused = true)]

@@ -6,6 +6,8 @@
 
 mod heartbeat;
 
+pub use heartbeat::ReadProgress;
+
 use axum::{
     extract::{ConnectInfo, Query, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
@@ -23,8 +25,8 @@ use std::{
 };
 use tokio::{sync::Mutex, time::timeout};
 use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{client::IntoClientRequest, protocol::Message},
+    client_async_tls,
+    tungstenite::{client::IntoClientRequest, error::UrlError, protocol::Message},
 };
 
 use crate::{
@@ -119,6 +121,7 @@ pub async fn realtime_upgrade(
     headers: HeaderMap,
     Query(query): Query<RealtimeQuery>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    reads: Option<axum::Extension<ReadProgress>>,
     ws: WebSocketUpgrade,
 ) -> Response {
     let peer = crate::client_ip::client_ip(&headers, peer.ip(), state.trusted_proxy);
@@ -260,7 +263,6 @@ pub async fn realtime_upgrade(
     }
     let summary = SessionSummary::new(session_id, request_id, "generic".into(), model, provider.id);
     let summary = Arc::new(Mutex::new(summary));
-    let path = upstream_path;
     let activity = state.maintenance().track();
     let handshake_timeout =
         std::time::Duration::from_secs(snapshot.connect_timeout_seconds.clamp(1, 120));
@@ -274,10 +276,9 @@ pub async fn realtime_upgrade(
         .on_upgrade(move |socket| {
             run_session(
                 state,
-                socket,
+                (socket, reads.unwrap_or_default().0),
                 upstream_url,
                 key,
-                path,
                 summary,
                 guard,
                 activity,
@@ -331,10 +332,9 @@ fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, Strin
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     state: AppState,
-    client_socket: axum::extract::ws::WebSocket,
+    client: (axum::extract::ws::WebSocket, ReadProgress),
     upstream_url: String,
     key: String,
-    _path: String,
     summary: Arc<Mutex<SessionSummary>>,
     guard: crate::lifecycle::RequestGuard,
     _activity: crate::maintenance::Activity,
@@ -345,7 +345,7 @@ async fn run_session(
     // it on every exit (even handshake failure) before waiting on settlement.
     let reason = drive_session(
         &state.store,
-        client_socket,
+        client,
         &upstream_url,
         &key,
         &summary,
@@ -358,7 +358,7 @@ async fn run_session(
 
 async fn drive_session(
     store: &crate::Store,
-    client_socket: axum::extract::ws::WebSocket,
+    (client_socket, client_reads): (axum::extract::ws::WebSocket, ReadProgress),
     upstream_url: &str,
     key: &str,
     summary: &Mutex<SessionSummary>,
@@ -373,7 +373,25 @@ async fn drive_session(
     };
     request.headers_mut().insert("authorization", value);
     let (mut client_sink, mut client_stream) = client_socket.split();
-    let handshake = connect_async(request);
+    let upstream_reads = ReadProgress::default();
+    // Supply the monitored TCP stream to the usual WS/WSS handshake. Dial
+    // and TLS negotiation are still covered by the same handshake deadline.
+    let handshake = async {
+        let uri = request.uri();
+        let host = uri
+            .host()
+            .ok_or(UrlError::NoHostName)?
+            .trim_matches(['[', ']']);
+        let port = uri
+            .port_u16()
+            .unwrap_or(if uri.scheme_str() == Some("wss") {
+                443
+            } else {
+                80
+            });
+        let socket = tokio::net::TcpStream::connect((host, port)).await?;
+        client_async_tls(request, upstream_reads.clone().track(socket)).await
+    };
     tokio::pin!(handshake);
     let deadline = tokio::time::sleep(handshake_timeout);
     tokio::pin!(deadline);
@@ -425,17 +443,17 @@ async fn drive_session(
         Ok(Err(_)) => eprintln!("realtime_session_open_failed"),
         Ok(Ok(())) => (),
     }
-    let mut client_stream =
-        futures_util::stream::iter(queued.into_iter().map(Ok)).chain(client_stream);
-    let (mut upstream_sink, mut upstream_stream) = upstream.split();
+    let forwarding = Forwarding::new(store, summary, limits);
+    let mut client_stream = futures_util::stream::iter(queued.into_iter().map(Ok))
+        .chain(client_reads.observe(client_stream, &forwarding.client));
+    let (mut upstream_sink, upstream_stream) = upstream.split();
+    let mut upstream_stream = upstream_reads.observe(upstream_stream, &forwarding.upstream);
     forward_session(
-        store,
-        summary,
+        &forwarding,
         &mut client_stream,
         &mut upstream_sink,
         &mut upstream_stream,
         &mut client_sink,
-        limits,
     )
     .await
     .reason()
@@ -516,7 +534,21 @@ struct Forwarding<'a> {
     limits: RealtimeLimits,
 }
 
-impl Forwarding<'_> {
+impl<'a> Forwarding<'a> {
+    fn new(
+        store: &'a crate::Store,
+        summary: &'a Mutex<SessionSummary>,
+        limits: RealtimeLimits,
+    ) -> Self {
+        Self {
+            store,
+            summary,
+            client: Heartbeat::new(limits),
+            upstream: Heartbeat::new(limits),
+            limits,
+        }
+    }
+
     // Each direction has exclusive access to its destination sink, including probes.
     async fn relay<E>(
         &self,
@@ -630,24 +662,15 @@ impl Forwarding<'_> {
 
 // Only an explicit Close frame ends a forwarding loop successfully.
 async fn forward_session<C, U, S: futures_util::Sink<ClientMessage> + Unpin>(
-    store: &crate::Store,
-    shared: &Mutex<SessionSummary>,
+    session: &Forwarding<'_>,
     client_stream: &mut (impl futures_util::Stream<Item = Result<ClientMessage, C>> + Unpin),
     upstream_sink: &mut (impl futures_util::Sink<Message> + Unpin),
     upstream_stream: &mut (impl futures_util::Stream<Item = Result<Message, U>> + Unpin),
     client_sink: &mut S,
-    limits: RealtimeLimits,
 ) -> ForwardEnd {
     use ForwardEnd::*;
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
-    let session = Forwarding {
-        store,
-        summary: shared,
-        client: Heartbeat::new(limits),
-        upstream: Heartbeat::new(limits),
-        limits,
-    };
     let client_stream = client_stream.map(|item| item.map(from_client));
     let mut client_sink =
         client_sink.with(|message| std::future::ready(Ok::<_, S::Error>(to_client(message))));
@@ -774,6 +797,7 @@ fn frame_metadata(message: &Message) -> (&'static str, Option<String>, Option<St
 mod tests {
     use super::*;
     use futures_util::{sink, stream};
+    use tokio_tungstenite::connect_async;
 
     const LIMITS: RealtimeLimits = RealtimeLimits {
         probe_after: Duration::from_secs(60),
@@ -864,14 +888,13 @@ mod tests {
             let (mut client_sink, mut client_rx) = outgoing();
             let (mut upstream_sink, mut upstream_rx) = outgoing();
             pause();
+            let forwarding = Forwarding::new(&store, &summary, LIMITS);
             let forward = forward_session(
-                &store,
-                &summary,
+                &forwarding,
                 &mut client,
                 &mut upstream_sink,
                 &mut upstream,
                 &mut client_sink,
-                LIMITS,
             );
             tokio::pin!(forward);
             assert!(futures_util::poll!(&mut forward).is_pending());
@@ -986,14 +1009,13 @@ mod tests {
             let mut client_sink = writer(to_client, &client_writes);
             let mut upstream_sink = writer(!to_client, &upstream_writes);
             pause();
+            let forwarding = Forwarding::new(&store, &summary, LIMITS);
             let forward = forward_session(
-                &store,
-                &summary,
+                &forwarding,
                 &mut client,
                 &mut upstream_sink,
                 &mut upstream,
                 &mut client_sink,
-                LIMITS,
             );
             tokio::pin!(forward);
             assert!(futures_util::poll!(&mut forward).is_pending());
@@ -1045,14 +1067,13 @@ mod tests {
             sent.push(frame);
             std::future::ready(Ok::<_, ()>(()))
         });
+        let forwarding = Forwarding::new(&store, &summary, LIMITS);
         let end = forward_session(
-            &store,
-            &summary,
+            &forwarding,
             &mut client,
             &mut upstream_sink,
             &mut stream::pending::<Result<Message, ()>>(),
             &mut sink::drain(),
-            LIMITS,
         )
         .await;
         finish_session(&store, &summary, guard, end.reason()).await;
@@ -1141,14 +1162,13 @@ mod tests {
         for (index, (mut client, mut upstream, status, reason)) in cases.into_iter().enumerate() {
             let id = format!("session-{index}");
             let (summary, guard) = session(&store, &id).await;
+            let forwarding = Forwarding::new(&store, &summary, LIMITS);
             let end = forward_session(
-                &store,
-                &summary,
+                &forwarding,
                 &mut client,
                 &mut sink::unfold((), |(), _| std::future::ready(Err(()))),
                 &mut upstream,
                 &mut sink::unfold((), |(), _| std::future::ready(Err(()))),
-                LIMITS,
             )
             .await;
             finish_session(&store, &summary, guard, end.reason()).await;
@@ -1199,9 +1219,8 @@ mod tests {
             }
             let task = tokio::spawn(run_session(
                 state.clone(),
-                socket,
+                (socket, ReadProgress::default()),
                 format!("ws://{address}/{path}"),
-                String::new(),
                 String::new(),
                 summary.clone(),
                 guard,

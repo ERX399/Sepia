@@ -5,7 +5,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use sepia_gateway::snapshot::Snapshots;
+use sepia_gateway::{realtime::ReadProgress, snapshot::Snapshots};
 use std::{
     io::{self, IoSlice},
     net::SocketAddr,
@@ -64,11 +64,20 @@ async fn serve_one<T: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     service: IntoMakeServiceWithConnectInfo<Router, SocketAddr>,
     timeout: Duration,
 ) {
+    // Axum's WebSocket exposes only complete messages. The upgraded reader
+    // also needs to see progress while the decoder is assembling a large one.
+    let reads = ReadProgress::default();
+    let io = reads.clone().track(io);
     let service = service
         .oneshot(peer)
         .await
         .unwrap_or_else(|never| match never {})
-        .map_request(|request: Request<Incoming>| request.map(Body::new));
+        .map_request(move |mut request: Request<Incoming>| {
+            if request.headers().contains_key(hyper::header::UPGRADE) {
+                request.extensions_mut().insert(reads.clone());
+            }
+            request.map(Body::new)
+        });
     let result = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(timeout)
@@ -269,11 +278,13 @@ mod tests {
             )
             .route(
                 "/ws",
-                get(|ws: WebSocketUpgrade| async {
-                    ws.on_upgrade(|mut socket| async move {
-                        let _ = socket.recv().await;
-                    })
-                }),
+                get(
+                    |_: axum::Extension<ReadProgress>, ws: WebSocketUpgrade| async {
+                        ws.on_upgrade(|mut socket| async move {
+                            let _ = socket.recv().await;
+                        })
+                    },
+                ),
             );
         let server = tokio::spawn(serve(listener, router, snapshots.clone()));
         let request = async || {
