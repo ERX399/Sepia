@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { Check, CircleStop, Database, Download, FolderOpen, Globe, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, TriangleAlert, Upload } from 'lucide-react'
 import { ApiError, api } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -41,6 +41,7 @@ import {
   type RemoteDraft,
   type WatchedCheck,
 } from '../backup'
+import { createBackupStatusReader, type BackupReader } from '../backup-status'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { Dropdown } from './Dropdown'
 import { Field, InfoTip, Modal, Toggle } from './UI'
@@ -48,6 +49,35 @@ import { BackupRestoreDialog } from './BackupRestoreDialog'
 
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
+}
+
+type RemoteEditor = {
+  generation: number
+  revision: number
+  remote: BackupRemote | null
+  draft: RemoteDraft
+}
+
+type SftpDraft = Extract<RemoteDraft, { kind: 'sftp' }>
+type HostRead = {
+  generation: number
+  revision: number
+  remoteId?: string
+  sequence: number
+  address: { host: string; port?: number }
+  controller: AbortController
+}
+
+function hostAddress(draft: SftpDraft) {
+  const port = draft.port.trim()
+  return { host: draft.host.trim(), ...(port ? { port: Number(port) } : {}) }
+}
+
+function matchesHostRead(editor: RemoteEditor | null, request: HostRead): editor is RemoteEditor & { draft: SftpDraft } {
+  if (!editor || editor.draft.kind !== 'sftp' || editor.remote?.id !== request.remoteId ||
+      editor.generation !== request.generation || editor.revision !== request.revision) return false
+  const address = hostAddress(editor.draft)
+  return address.host === request.address.host && Object.is(address.port, request.address.port)
 }
 
 export function BackupSection() {
@@ -62,7 +92,12 @@ export function BackupSection() {
   const [recoveryPhrase, setRecoveryPhrase] = useState('')
   const [recoveryConfirm, setRecoveryConfirm] = useState('')
   const [recoveryIssue, setRecoveryIssue] = useState<BackupIssue | null>(null)
-  const [editor, setEditor] = useState<{ remote: BackupRemote | null; draft: RemoteDraft } | null>(null)
+  const [editor, setEditor] = useState<RemoteEditor | null>(null)
+  const editorGeneration = useRef(0)
+  const inputRevision = useRef(0)
+  const readSequence = useRef(0)
+  const activeHostRead = useRef<HostRead | null>(null)
+  const [readingHost, setReadingHost] = useState(false)
   const [remoteIssue, setRemoteIssue] = useState<BackupIssue | null>(null)
   const [pendingDeleteRemote, setPendingDeleteRemote] = useState<BackupRemote | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -80,67 +115,44 @@ export function BackupSection() {
   // ended when the create request answered; the listing reports its phases
   // and how it ends.
   const watchedCreate = useRef<string | null>(null)
-
-  const loadStatus = async (background = false) => {
-    if (!background) setLoading(true)
-    try {
-      const next = parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store' }))
-      setStatus(next)
-      watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
-      watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
-      watchedCreate.current = settleCreate(watchedCreate.current, next)
-      // Only the first successful load seeds the form, even if edits arrive mid-request.
-      setDraft((current) => scheduleDraft(next.config, current))
-      setStatusError('')
-    } catch (cause) {
-      setStatusError(errorText(cause))
-    } finally {
-      setLoading(false)
-    }
+  // A replaced or timed-out GET releases busy before the creation settles.
+  const [creationPending, setCreationPending] = useState(false)
+  const setCreationWatch = (startedAt: string | null) => {
+    watchedCreate.current = startedAt
+    setCreationPending(startedAt !== null)
   }
 
-  useEffect(() => {
-    void loadStatus()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  const reader = useRef<BackupReader | null>(null)
+  const loadStatus = (reason: 'manual' | 'mutation' = 'manual') => reader.current?.refresh(reason)
 
-  // While a backup is being created, any record's copies are uploading, or a
-  // check is running, the list is re-read every two seconds. The next read
-  // is scheduled only after the previous one has landed (each read replaces
-  // `status`), so reads never overlap and the polling stops by itself, and
-  // on unmount, when nothing is pending.
-  useEffect(() => {
-    if (!status || (pendingBackups(status.backups).length === 0 && activeChecks(status.backups).length === 0 && !activeCreation(status.creations))) return
-    const timer = window.setTimeout(() => void loadStatus(true), 2000)
-    return () => window.clearTimeout(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status])
-
-  const run = async (key: string, action: () => Promise<void>, report: (cause: unknown) => string = errorText) => {
+  const run = async (key: string, action: (owner: BackupReader) => Promise<void>, report: (cause: unknown) => string = errorText) => {
+    const owner = reader.current
+    if (!owner) return
     setBusy(key)
     try {
-      await action()
+      await action(owner)
     } catch (cause) {
-      notify(report(cause))
+      if (reader.current === owner) notify(report(cause))
     } finally {
-      setBusy(null)
+      if (reader.current === owner) setBusy(null)
     }
   }
 
   const saveRecovery = () =>
-    run('recovery', async () => {
+    run('recovery', async (owner) => {
       const issue = recoveryPhraseIssue(recoveryPhrase, recoveryConfirm)
       setRecoveryIssue(issue)
       if (issue) return
       await api(`${backupPath()}/recovery`, { method: 'POST', body: JSON.stringify({ recovery_password: recoveryPhrase }) })
+      if (reader.current !== owner) return
       setRecoveryPhrase('')
       setRecoveryConfirm('')
       notify(t('backupRecoverySaved'))
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
 
   const saveSchedule = () =>
-    run('schedule', async () => {
+    run('schedule', async (owner) => {
       if (!draft) return
       const outcome = backupConfigRequest(draft)
       if ('issue' in outcome) {
@@ -149,23 +161,72 @@ export function BackupSection() {
       }
       setScheduleIssue(null)
       await api(backupPath(), { method: 'PUT', body: JSON.stringify(outcome.request) })
+      if (reader.current !== owner) return
       notify(t('backupScheduleSaved'))
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
 
   // Destination changes report the gateway's reason in the operator's language.
   const remoteFailure = (cause: unknown) => errorNotice(cause, remoteSaveErrorKey, t)
-  // One field edit of the open destination; a corrected field clears its issue.
-  const patchDraft = (patch: Partial<RemoteDraft>) => {
-    if (!editor) return
-    setEditor({ remote: editor.remote, draft: { ...editor.draft, ...patch } as RemoteDraft })
+  function invalidateHostRead(unmounting = false) {
+    const previous = activeHostRead.current
+    activeHostRead.current = null
+    if (!previous) return
+    if (!unmounting) setReadingHost(false)
+    previous.controller.abort()
+  }
+
+  const openEditor = (remote: BackupRemote | null) => {
+    const generation = ++editorGeneration.current
+    invalidateHostRead()
+    setEditor({ generation, revision: inputRevision.current, remote, draft: remoteDraft(remote, remote?.target.kind ?? 's3') })
     setRemoteIssue(null)
   }
+
+  const closeEditor = () => {
+    if (!editor || editor.generation !== editorGeneration.current) return
+    editorGeneration.current++
+    invalidateHostRead()
+    setEditor(null)
+    setRemoteIssue(null)
+  }
+  const dismissEditor = () => {
+    if (busy === null) closeEditor()
+  }
+
+  const switchKind = (kind: BackupRemoteKind) => {
+    if (!editor || editor.remote || editor.generation !== editorGeneration.current) return
+    const generation = ++editorGeneration.current
+    invalidateHostRead()
+    setEditor(current => current?.generation === editor.generation
+      ? { ...current, generation, draft: remoteDraft(null, kind) }
+      : current)
+    setRemoteIssue(null)
+  }
+
+  const updateDraft = (update: (draft: RemoteDraft) => RemoteDraft, affectsHost = false) => {
+    if (!editor || editor.generation !== editorGeneration.current) return
+    // Invalidate in the input event, even for A -> B -> A in one React batch.
+    if (affectsHost) {
+      inputRevision.current++
+      invalidateHostRead()
+    }
+    const revision = inputRevision.current
+    setEditor(current => current?.generation === editor.generation
+      ? { ...current, revision, draft: update(current.draft) }
+      : current)
+    setRemoteIssue(null)
+  }
+  const patchDraft = (patch: Partial<RemoteDraft>) => updateDraft(
+    draft => ({ ...draft, ...patch } as RemoteDraft),
+    'host' in patch || 'port' in patch || 'hostKey' in patch,
+  )
+
   const saveRemote = () =>
     run(
       'remote',
-      async () => {
-        if (!editor) return
+      async (owner) => {
+        if (!editor || activeHostRead.current || editorGeneration.current !== editor.generation) return
         const issue = validateRemoteDraft(editor.draft, editor.remote)
         setRemoteIssue(issue)
         if (issue) return
@@ -173,9 +234,10 @@ export function BackupSection() {
           method: editor.remote ? 'PUT' : 'POST',
           body: JSON.stringify(remoteRequest(editor.draft)),
         })
-        setEditor(null)
+        if (reader.current !== owner) return
+        closeEditor()
         notify(t('backupRemoteSaved'))
-        await loadStatus(true)
+        await owner.refresh('mutation')
       },
       remoteFailure,
     )
@@ -183,12 +245,13 @@ export function BackupSection() {
   const removeRemote = () =>
     run(
       'remote',
-      async () => {
+      async (owner) => {
         if (!pendingDeleteRemote) return
         await api(backupRemotePath(pendingDeleteRemote.id), { method: 'DELETE' })
+        if (reader.current !== owner) return
         setPendingDeleteRemote(null)
         notify(t('backupRemoteRemoved'))
-        await loadStatus(true)
+        await owner.refresh('mutation')
       },
       remoteFailure,
     )
@@ -196,30 +259,56 @@ export function BackupSection() {
   const toggleRemote = (remote: BackupRemote) =>
     run(
       `remote:${remote.id}`,
-      async () => {
+      async (owner) => {
         await api(`${backupRemotePath(remote.id)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled: !remote.enabled }) })
+        if (reader.current !== owner) return
         notify(t(remote.enabled ? 'backupRemoteDisabledNotice' : 'backupRemoteEnabledNotice', { name: remote.name }))
-        await loadStatus(true)
+        await owner.refresh('mutation')
       },
       remoteFailure,
     )
 
-  const readHostKey = () =>
-    run(
-      'hostKey',
-      async () => {
-        if (!editor || editor.draft.kind !== 'sftp') return
-        const port = editor.draft.port.trim()
-        const { fingerprint } = await api<{ fingerprint: string }>(`${backupRemotePath()}/sftp-host-key`, {
-          method: 'POST',
-          body: JSON.stringify({ host: editor.draft.host.trim(), ...(port ? { port: Number(port) } : {}) }),
-        })
-        setEditor({ remote: editor.remote, draft: { ...editor.draft, hostKey: fingerprint } })
-        setRemoteIssue(null)
-        notify(t('backupRemoteHostKeyRead', { fingerprint }))
-      },
-      remoteFailure,
-    )
+  const readHostKey = async () => {
+    const owner = reader.current
+    if (!owner || busy !== null || activeHostRead.current || !editor || editor.draft.kind !== 'sftp' ||
+        editor.generation !== editorGeneration.current || editor.revision !== inputRevision.current) return
+    const request: HostRead = {
+      generation: editor.generation,
+      revision: editor.revision,
+      remoteId: editor.remote?.id,
+      sequence: ++readSequence.current,
+      address: hostAddress(editor.draft),
+      controller: new AbortController(),
+    }
+    activeHostRead.current = request
+    setReadingHost(true)
+    const isCurrent = () => reader.current === owner && activeHostRead.current === request &&
+      request.sequence === readSequence.current && request.generation === editorGeneration.current &&
+      request.revision === inputRevision.current && matchesHostRead(committed.current.editor, request)
+    try {
+      const { fingerprint } = await api<{ fingerprint: string }>(`${backupRemotePath()}/sftp-host-key`, {
+        method: 'POST',
+        body: JSON.stringify(request.address),
+        signal: request.controller.signal,
+      })
+      if (!isCurrent()) return
+      setEditor(current => matchesHostRead(current, request)
+        ? { ...current, draft: { ...current.draft, hostKey: fingerprint } }
+        : current)
+      setRemoteIssue(null)
+      const { notify, t } = committed.current
+      notify(t('backupRemoteHostKeyRead', { fingerprint }))
+    } catch (cause) {
+      if (!isCurrent() || request.controller.signal.aborted || (cause instanceof Error && cause.name === 'AbortError')) return
+      const { notify, remoteFailure } = committed.current
+      notify(remoteFailure(cause))
+    } finally {
+      if (activeHostRead.current === request) {
+        activeHostRead.current = null
+        setReadingHost(false)
+      }
+    }
+  }
 
   // A failed copy is named by its destination and its translated reason; the
   // gateway's English sentence only shows for a reason the console does not know.
@@ -245,7 +334,7 @@ export function BackupSection() {
   }
 
   // Reports a backup whose archive now exists: its copies may still be
-  // running, in which case the polling above reports how they end.
+  // running, in which case polling reports how they end.
   const reportCreated = (record: BackupRecord | null) => {
     if (!record) {
       notify(t('backupCreated'))
@@ -275,16 +364,19 @@ export function BackupSection() {
 
   // The request only starts the backup; the gateway writes the archive in
   // the background and the list shows the job's phase, then its record.
-  const createNow = (includeBodies: boolean) =>
-    run('create', async () => {
+  const createNow = (includeBodies: boolean) => {
+    if (watchedCreate.current) return
+    return run('create', async (owner) => {
       const answer = await api<{ create?: { started_at?: string } }>(backupPath(), { method: 'POST', body: JSON.stringify({ include_bodies: includeBodies }) })
-      if (answer.create?.started_at) watchedCreate.current = answer.create.started_at
-      await loadStatus(true)
+      if (reader.current !== owner) return
+      if (answer.create?.started_at) setCreationWatch(answer.create.started_at)
+      await owner.refresh('mutation')
     })
+  }
 
   // Reports the watched checks that have ended, each with its outcome, and
-  // keeps only the ones the listing has not shown ending yet; the polling
-  // above reports how they end.
+  // keeps only the ones the listing has not shown ending yet; polling
+  // reports how they end.
   const settleChecks = (watched: WatchedCheck[], records: BackupRecord[]) => {
     for (const { record, check } of finishedChecks(watched, records)) {
       if (check.phase === 'done') setResults((previous) => ({ ...previous, [record.id]: check.kind === 'verify' ? t('backupVerified') : t('backupRestoreChecked') }))
@@ -305,22 +397,28 @@ export function BackupSection() {
   // The request only starts (or joins) the check; the row shows the job's
   // own phase and progress, and its outcome is reported by `settleChecks`.
   const checkRecord = (record: BackupRecord, action: 'verify' | 'restore-check') => {
-    if (!verifyPhrase.trim()) return
+    const owner = reader.current
+    if (!owner || !verifyPhrase.trim()) return
     void (async () => {
       try {
         const answer = await api<{ check?: { started_at?: string } }>(backupActionPath(record.id, action), { method: 'POST', body: JSON.stringify({ recovery_password: verifyPhrase }) })
-        if (answer.check?.started_at) watchedChecks.current = [...watchedChecks.current, { id: record.id, started_at: answer.check.started_at }]
+        if (reader.current !== owner) return
+        const startedAt = answer.check?.started_at
+        if (startedAt && !watchedChecks.current.some(watch => watch.id === record.id && watch.started_at === startedAt)) {
+          watchedChecks.current = [...watchedChecks.current, { id: record.id, started_at: startedAt }]
+        }
         // The outcome note of an earlier check no longer says anything about the one now running.
         setResults((previous) => ({ ...previous, [record.id]: '' }))
       } catch (cause) {
+        if (reader.current !== owner) return
         notify(errorText(cause))
       }
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })()
   }
 
   const cancelCheck = (record: BackupRecord) =>
-    run(`cancel:${record.id}`, async () => {
+    run(`cancel:${record.id}`, async (owner) => {
       try {
         await api(`${backupPath()}/${encodeURIComponent(record.id)}/check`, { method: 'DELETE' })
       } catch (cause) {
@@ -328,23 +426,56 @@ export function BackupSection() {
         // reports that outcome.
         if (!(cause instanceof ApiError && cause.status === 409)) throw cause
       }
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
 
   const deleteRecord = () =>
-    run(`delete:${pendingDelete?.id ?? ''}`, async () => {
+    run(`delete:${pendingDelete?.id ?? ''}`, async (owner) => {
       if (!pendingDelete) return
       await api(`${backupPath()}/${encodeURIComponent(pendingDelete.id)}`, { method: 'DELETE' })
+      if (reader.current !== owner) return
       setPendingDelete(null)
       notify(t('backupDeleted'))
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
 
-  const locked = busy !== null
+  const acceptStatus = (next: BackupStatus) => {
+    setStatus(next)
+    watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
+    watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
+    if (watchedCreate.current) setCreationWatch(settleCreate(watchedCreate.current, next))
+    setDraft(current => scheduleDraft(next.config, current))
+  }
+  // Use the latest committed translation and notification callbacks without
+  // restarting the reader when the workspace or the listing changes.
+  const callbacks = { acceptStatus, editor, t, notify, remoteFailure }
+  const committed = useRef(callbacks)
+  useLayoutEffect(() => { committed.current = callbacks })
+  useLayoutEffect(() => {
+    const owner = createBackupStatusReader({
+      read: async signal => parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store', signal })),
+      accept: next => committed.current.acceptStatus(next),
+      isActive: next => pendingBackups(next.backups).length > 0 || activeChecks(next.backups).length > 0 || !!activeCreation(next.creations),
+      hasWatch: () => !!watchedCreate.current || watchedChecks.current.length > 0 || watchedUploads.current.length > 0,
+      setLoading,
+      setError: cause => setStatusError(cause === null ? '' : errorText(cause)),
+    })
+    reader.current = owner
+    void owner.refresh('initial')
+    return () => {
+      reader.current = null
+      editorGeneration.current++
+      invalidateHostRead(true)
+      owner.dispose()
+    }
+  }, [])
+
+  const locked = busy !== null || readingHost
   // The backup this gateway process is writing right now, if any: at most
   // one runs at a time.
   const creating = activeCreation(status?.creations ?? [])
   const creationRunning = creating !== null
+  const createDisabled = locked || creationPending || creationRunning || !status?.configured
   return (
     <>
       <section className="settings-card glass-panel">
@@ -464,10 +595,7 @@ export function BackupSection() {
               <button
                 type="button"
                 className="button secondary"
-                onClick={() => {
-                  setEditor({ remote: null, draft: remoteDraft(null, 's3') })
-                  setRemoteIssue(null)
-                }}
+                onClick={() => openEditor(null)}
               >
                 <Plus size={14} />
                 {t('backupRemoteAdd')}
@@ -494,10 +622,7 @@ export function BackupSection() {
                     type="button"
                     className="icon-button"
                     aria-label={t('editNamed', { name: remote.name })}
-                    onClick={() => {
-                      setEditor({ remote, draft: remoteDraft(remote, remote.target.kind) })
-                      setRemoteIssue(null)
-                    }}
+                    onClick={() => openEditor(remote)}
                   >
                     <Pencil size={15} />
                   </button>
@@ -520,11 +645,11 @@ export function BackupSection() {
             <div className="backup-list-head">
               <h4>{t('backupListTitle')}</h4>
               <div className="database-actions">
-                <button type="button" className="button primary" onClick={() => void createNow(true)} disabled={locked || creationRunning || !status.configured}>
+                <button type="button" className="button primary" onClick={() => void createNow(true)} disabled={createDisabled}>
                   {(busy === 'create' || creationRunning) && <LoaderCircle className="spin" size={14} />}
                   {t('backupNow')}
                 </button>
-                <button type="button" className="button secondary" onClick={() => void createNow(false)} disabled={locked || creationRunning || !status.configured}>
+                <button type="button" className="button secondary" onClick={() => void createNow(false)} disabled={createDisabled}>
                   {t('backupNowWithoutBodies')}
                 </button>
                 <button type="button" className="button secondary" onClick={() => setRestoring({ mode: 'import' })} disabled={locked}>
@@ -674,27 +799,24 @@ export function BackupSection() {
           backupId={restoring.id}
           onClose={() => {
             setRestoring(null)
-            void loadStatus(true)
+            void loadStatus('mutation')
           }}
         />
       )}
       {editor && (
-        <Modal open onClose={() => setEditor(null)} title={t(editor.remote ? 'backupRemoteEdit' : 'backupRemoteAdd')} description={t('backupRemoteDialogHint')}>
+        <Modal open onClose={dismissEditor} title={t(editor.remote ? 'backupRemoteEdit' : 'backupRemoteAdd')} description={t('backupRemoteDialogHint')}>
           <div className="backup-remote-form">
             <Dropdown
               label={t('backupRemoteKind')}
               value={editor.draft.kind}
-              disabled={editor.remote !== null}
+              disabled={editor.remote !== null || busy !== null}
               options={[
                 { value: 's3', label: t('backupRemoteKindS3') },
                 { value: 'webdav', label: t('backupRemoteKindWebdav') },
                 { value: 'sftp', label: t('backupRemoteKindSftp') },
                 { value: 'local', label: t('backupRemoteKindLocal') },
               ]}
-              onChange={(kind) => {
-                setEditor({ remote: editor.remote, draft: remoteDraft(editor.remote, kind as BackupRemoteKind) })
-                setRemoteIssue(null)
-              }}
+              onChange={(kind) => switchKind(kind as BackupRemoteKind)}
             />
             <Field
               label={t('backupRemoteName')}
@@ -704,7 +826,7 @@ export function BackupSection() {
             />
             <div className="setting-row">
               <span>{t('enabled')}</span>
-              <Toggle label={t('enabled')} checked={editor.draft.enabled} onChange={() => setEditor({ remote: editor.remote, draft: { ...editor.draft, enabled: !editor.draft.enabled } })} />
+              <Toggle label={t('enabled')} checked={editor.draft.enabled} onChange={() => updateDraft(draft => ({ ...draft, enabled: !draft.enabled }))} />
             </div>
             {editor.draft.kind === 's3' && (
               <div className="settings-fields">
@@ -769,11 +891,7 @@ export function BackupSection() {
                       { value: 'password', label: t('backupRemoteAuthPassword') },
                       { value: 'key', label: t('backupRemoteAuthKey') },
                     ]}
-                    onChange={(method) => {
-                      if (editor.draft.kind !== 'sftp') return
-                      setEditor({ remote: editor.remote, draft: { ...editor.draft, auth: method as 'password' | 'key' } })
-                      setRemoteIssue(null)
-                    }}
+                    onChange={(method) => patchDraft({ auth: method as 'password' | 'key' })}
                   />
                   <Field
                     label={t('backupRemoteUsername')}
@@ -821,10 +939,10 @@ export function BackupSection() {
                   <button
                     type="button"
                     className="button secondary"
-                    disabled={locked || busy === 'hostKey' || !editor.draft.host.trim()}
+                    disabled={locked || !editor.draft.host.trim()}
                     onClick={() => void readHostKey()}
                   >
-                    {busy === 'hostKey' && <LoaderCircle className="spin" size={14} />}
+                    {readingHost && <LoaderCircle className="spin" size={14} />}
                     {t('backupRemoteReadHostKey')}
                   </button>
                 </div>
@@ -842,10 +960,10 @@ export function BackupSection() {
             )}
             {remoteIssue && <p className="setting-note database-error" role="alert">{t(remoteIssue)}</p>}
             <div className="dialog-actions">
-              <button type="button" className="button secondary" onClick={() => setEditor(null)} disabled={locked}>
+              <button type="button" className="button secondary" onClick={dismissEditor} disabled={busy !== null}>
                 {t('cancel')}
               </button>
-              <button type="button" className="button primary" onClick={() => void saveRemote()} disabled={locked || busy === 'hostKey'}>
+              <button type="button" className="button primary" onClick={() => void saveRemote()} disabled={locked}>
                 {busy === 'remote' && <LoaderCircle className="spin" size={14} />}
                 {t('backupRemoteSave')}
               </button>
