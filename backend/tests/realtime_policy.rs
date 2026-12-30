@@ -1,6 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
+    rewrite::{HeaderRule, ParamReplaceRule, RewriteConfig},
     server::{AppState, app},
 };
 use serde_json::json;
@@ -12,8 +13,8 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, accept_async, connect_async,
-    tungstenite::{Error, Message, client::IntoClientRequest},
+    MaybeTlsStream, WebSocketStream, accept_hdr_async, connect_async,
+    tungstenite::{Error, Message, client::IntoClientRequest, handshake::server::Request},
 };
 
 const PATHS: [&str; 2] = ["/v1/realtime", "/v1/live"];
@@ -30,6 +31,23 @@ struct Gateway {
 
 impl Gateway {
     async fn new(target: impl std::fmt::Display, enabled: bool, bound: bool) -> Self {
+        Self::with_rules(
+            target,
+            enabled,
+            bound,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+    }
+
+    async fn with_rules(
+        target: impl std::fmt::Display,
+        enabled: bool,
+        bound: bool,
+        provider_rules: RewriteConfig,
+        route_rules: RewriteConfig,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("realtime.db");
         let store = Store::connect(&path).await.unwrap();
@@ -50,7 +68,7 @@ impl Gateway {
                     models: vec!["candidate".into()],
                     plugin_id: None,
                     mode: "single".into(),
-                    rewrite: Default::default(),
+                    rewrite: provider_rules,
                 },
                 &uuid::Uuid::new_v4().to_string(),
                 &[],
@@ -77,7 +95,7 @@ impl Gateway {
                 candidates: vec![(provider.id, "candidate".into())],
                 is_default: false,
                 list_members: true,
-                rewrite: Default::default(),
+                rewrite: route_rules,
             })
             .await
             .unwrap();
@@ -177,6 +195,18 @@ async fn tunnel(proxy: &TcpListener, target: SocketAddr, status: u16) -> TcpStre
 }
 
 async fn exchange(gateway: &Gateway, path: &str, socket: impl Future<Output = TcpStream>) {
+    exchange_checked(gateway, path, socket, |req| {
+        req.uri().query() == Some("model=candidate")
+    })
+    .await
+}
+
+async fn exchange_checked(
+    gateway: &Gateway,
+    path: &str,
+    socket: impl Future<Output = TcpStream>,
+    check: fn(&Request) -> bool,
+) {
     let client = async {
         let mut ws = gateway.open(path).await.unwrap();
         let frame = Message::text("ping");
@@ -185,7 +215,12 @@ async fn exchange(gateway: &Gateway, path: &str, socket: impl Future<Output = Tc
         let _ = ws.close(None).await;
     };
     let upstream = async {
-        let Ok(mut ws) = accept_async(socket.await).await else {
+        let Ok(mut ws) = accept_hdr_async(socket.await, |request: &Request, response| {
+            assert!(check(request));
+            Ok(response)
+        })
+        .await
+        else {
             panic!("upstream handshake failed")
         };
         let Some(Ok(frame)) = ws.next().await else {
@@ -367,4 +402,88 @@ async fn cancelling_a_pending_tunnel_releases_quota_without_penalizing_the_node(
             .is_empty()
     );
     assert_eq!(gateway.counts().await, (1, 1, 0));
+}
+
+fn rules(name: &str, region: &str, model: &str) -> RewriteConfig {
+    RewriteConfig {
+        headers: vec![HeaderRule {
+            name: name.into(),
+            value: region.into(),
+        }],
+        param_replace: vec![ParamReplaceRule {
+            field: "model".into(),
+            pattern: "^candidate$".into(),
+            replacement: model.into(),
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn both_paths_merge_handshake_rules_before_direct_or_proxy_transport() {
+    for bound in [false, true] {
+        let direct = listen().await;
+        let target = direct.local_addr().unwrap();
+        let mut provider = rules("X-Region", "south", "provider");
+        provider.headers.push(HeaderRule {
+            name: "X-Mode".into(),
+            value: "voice".into(),
+        });
+        let route = rules("x-region", "north", "area/a + b&c");
+        let gateway = Gateway::with_rules(target, true, bound, provider, route).await;
+        let proxy = listen().await;
+        gateway.add_proxy(&proxy, "http").await;
+        for path in PATHS {
+            exchange_checked(
+                &gateway,
+                path,
+                async {
+                    if bound {
+                        tunnel(&proxy, target, 200).await
+                    } else {
+                        direct.accept().await.unwrap().0
+                    }
+                },
+                |req| {
+                    let headers = req.headers();
+                    req.uri().path() == "/v1/realtime"
+                        && req.uri().query() == Some("model=area%2Fa+%2B+b%26c")
+                        && headers.get_all("x-region").iter().count() == 1
+                        && headers.get("x-region").is_some_and(|v| v == "north")
+                        && headers.get("x-mode").is_some_and(|v| v == "voice")
+                        && headers.contains_key(http::header::AUTHORIZATION)
+                        && !headers.contains_key(http::header::PROXY_AUTHORIZATION)
+                },
+            )
+            .await;
+        }
+        let original: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM requests r JOIN realtime_sessions s ON r.id = s.request_id WHERE r.model = 'audio' AND s.model = 'audio'")
+            .fetch_one(&gateway.db).await.unwrap();
+        assert_eq!(original, 2);
+    }
+}
+
+#[tokio::test]
+async fn incompatible_handshake_rules_fail_before_admission() {
+    let direct = listen().await;
+    let mut body = rules("X-Region", "north", "voice");
+    body.param_replace[0].field = "temperature".into();
+    for invalid in [
+        rules("Sec-WebSocket-Protocol", "voice", "voice"),
+        rules("X-Mode", "a\nb", "voice"),
+        body,
+    ] {
+        let gateway = Gateway::with_rules(
+            direct.local_addr().unwrap(),
+            true,
+            true,
+            invalid,
+            Default::default(),
+        )
+        .await;
+        for path in PATHS {
+            assert!(matches!(gateway.open(path).await, Err(422)));
+        }
+        assert_eq!(gateway.counts().await, (0, 0, 0));
+    }
 }

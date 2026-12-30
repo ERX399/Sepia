@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, protocol::Messag
 
 use crate::{
     ProviderProtocol,
+    rewrite::{self, RewriteConfig},
     server::{
         AppState, ProtocolCredential, error, extract_credential, model_allowed, route_for_model,
     },
@@ -172,11 +173,16 @@ pub async fn realtime_upgrade(
             "provider protocol does not support realtime forwarding",
         );
     }
-    let upstream_model = if upstream_model.is_empty() {
-        model.clone()
+    let candidate = if upstream_model.is_empty() {
+        &model
     } else {
-        upstream_model
+        &upstream_model
     };
+    let (upstream_model, headers) =
+        match prepare_realtime_rewrite(candidate, &provider.rewrite, &route.rewrite) {
+            Ok(plan) => plan,
+            Err(message) => return error(StatusCode::UNPROCESSABLE_ENTITY, message),
+        };
     let upstream_path = query
         .upstream_path
         .unwrap_or_else(|| "/v1/realtime".to_string());
@@ -214,6 +220,7 @@ pub async fn realtime_upgrade(
     };
     let plan = RealtimeHandshakePlan {
         upstream_url,
+        headers,
         key,
         egress,
     };
@@ -292,6 +299,45 @@ pub async fn realtime_upgrade(
         .into_response()
 }
 
+fn prepare_realtime_rewrite(
+    candidate: &str,
+    provider: &RewriteConfig,
+    route: &RewriteConfig,
+) -> Result<(String, HeaderMap), &'static str> {
+    let rules = rewrite::merge(provider, route);
+    if !rules.prompt_replace.is_empty() {
+        return Err("realtime does not support prompt rewrites");
+    }
+    if !rules.param_defaults.is_empty()
+        || rules.param_replace.iter().any(|rule| rule.field != "model")
+    {
+        return Err("realtime does not support body parameter rules");
+    }
+
+    const INVALID: &str = "invalid or reserved realtime header";
+    let mut headers = HeaderMap::new();
+    for rule in &rules.headers {
+        let name = http::HeaderName::from_bytes(rule.name.as_bytes()).map_err(|_| INVALID)?;
+        let lower = name.as_str();
+        if rewrite::is_sensitive_header(lower)
+            || matches!(lower, "upgrade" | "te" | "trailer" | "expect")
+            || lower.starts_with("sec-websocket-")
+            || lower.starts_with("proxy-")
+            || rule.value == rewrite::REDACTED_HEADER_VALUE
+        {
+            return Err(INVALID);
+        }
+        let mut value = http::HeaderValue::from_str(&rule.value).map_err(|_| INVALID)?;
+        value.set_sensitive(true);
+        headers.try_insert(name, value).map_err(|_| INVALID)?;
+    }
+    let mut model = rewrite::effective_model_for(candidate, &rules);
+    if model.is_empty() {
+        model = candidate.to_owned();
+    }
+    Ok((model, headers))
+}
+
 fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, String> {
     let endpoint = endpoint.trim_end_matches('/');
     let path = path.trim();
@@ -332,6 +378,7 @@ fn realtime_url(endpoint: &str, path: &str, model: &str) -> Result<String, Strin
 
 struct RealtimeHandshakePlan {
     upstream_url: String,
+    headers: HeaderMap,
     key: String,
     egress: egress::Egress,
 }
@@ -347,6 +394,7 @@ async fn run_session(
 ) {
     let RealtimeHandshakePlan {
         upstream_url,
+        headers,
         key,
         egress,
     } = plan;
@@ -361,6 +409,7 @@ async fn run_session(
         finish_session(&state.store, &summary, guard, "invalid_upstream_key").await;
         return;
     };
+    request.headers_mut().extend(headers);
     request.headers_mut().insert("authorization", value);
     let (mut client_sink, mut client_stream) = client_socket.split();
     let handshake = egress.connect_upstream(&state.store, request);
@@ -763,6 +812,7 @@ mod tests {
                         socket,
                         RealtimeHandshakePlan {
                             upstream_url: format!("ws://{address}/reject"),
+                            headers: HeaderMap::new(),
                             key: String::new(),
                             egress: egress::Egress::Direct,
                         },
@@ -783,6 +833,65 @@ mod tests {
             .expect("client connection did not close");
         server.abort();
         assert_finished(&store, "handshake", "failed", "upstream_handshake_failed").await;
+    }
+
+    #[test]
+    fn realtime_model_changes_only_for_nonempty_matches() {
+        let mut provider = RewriteConfig::default();
+        provider.param_replace.push(rewrite::ParamReplaceRule {
+            field: "model".into(),
+            pattern: "^audio$".into(),
+            replacement: "voice".into(),
+        });
+        let route = RewriteConfig::default();
+        assert_eq!(
+            prepare_realtime_rewrite("audio", &provider, &route)
+                .unwrap()
+                .0,
+            "voice"
+        );
+        provider.param_replace[0].replacement.clear();
+        assert_eq!(
+            prepare_realtime_rewrite("audio", &provider, &route)
+                .unwrap()
+                .0,
+            "audio"
+        );
+    }
+
+    #[test]
+    fn handshake_control_and_body_rules_are_rejected() {
+        let provider = RewriteConfig::default();
+        let mut route = RewriteConfig::default();
+        for name in [
+            "Host",
+            "UPGRADE",
+            "cOnNection",
+            "Content-Length",
+            "Transfer-Encoding",
+            "Sec-WebSocket-Extensions",
+            "Proxy-Connection",
+            "TE",
+            "Trailer",
+            "bad name",
+            http::header::AUTHORIZATION.as_str(),
+            http::header::PROXY_AUTHORIZATION.as_str(),
+        ] {
+            route.headers = vec![rewrite::HeaderRule {
+                name: name.into(),
+                value: String::new(),
+            }];
+            assert!(prepare_realtime_rewrite("audio", &provider, &route).is_err());
+        }
+        route.headers.clear();
+        route.prompt_replace.push(Default::default());
+        assert!(prepare_realtime_rewrite("audio", &provider, &route).is_err());
+        route.prompt_replace.clear();
+        route.param_defaults.push(rewrite::ParamDefaultRule {
+            field: "model".into(),
+            value: Value::Null,
+        });
+        assert!(prepare_realtime_rewrite("audio", &provider, &route).is_err());
     }
 
     #[test]
