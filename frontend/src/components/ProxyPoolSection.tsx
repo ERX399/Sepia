@@ -194,6 +194,13 @@ export function ProxyPoolSection() {
   const [subscriptionForm, setSubscriptionForm] = useState<{ poolId: number; subscription: ProxySubscription | null } | null>(null)
   const [importForm, setImportForm] = useState<number | null>(null)
   const [refreshJobs, setRefreshJobs] = useState<ProxyRefreshJobs>({})
+  const collapsePool = (poolId: number) => {
+    if (!entryReads.current.delete(poolId)) return
+    setExpanded(new Set(entryReads.current.keys()))
+    // A collapsed pool skips updates. Reopening must wait for fresh rows.
+    setDetails(({ [poolId]: _, ...rest }) => rest)
+    setSubscriptions(({ [poolId]: _, ...rest }) => rest)
+  }
   const load = async () => {
     if (!mounted.current) return
     const id = ++summaryRead.current
@@ -202,10 +209,7 @@ export function ProxyPoolSection() {
       if (id !== summaryRead.current) return
       setPools(list.map(mapProxyPool))
       const present = new Set(list.map(pool => pool.id))
-      const open = entryReads.current
-      const before = open.size
-      for (const poolId of open.keys()) if (!present.has(poolId)) open.delete(poolId)
-      if (open.size !== before) setExpanded(new Set(open.keys()))
+      for (const poolId of entryReads.current.keys()) if (!present.has(poolId)) collapsePool(poolId)
     } catch (cause) {
       if (id === summaryRead.current) notify(cause instanceof Error ? cause.message : String(cause))
     }
@@ -237,10 +241,9 @@ export function ProxyPoolSection() {
   }, [providersRevision])
   const toggleExpand = (poolId: number) => {
     const open = entryReads.current
-    if (!open.delete(poolId)) {
-      open.set(poolId, null)
-      void loadEntries(poolId)
-    }
+    if (open.has(poolId)) return collapsePool(poolId)
+    open.set(poolId, null)
+    void loadEntries(poolId)
     setExpanded(new Set(open.keys()))
   }
   const togglePool = async (pool: ProxyPool) => {
@@ -260,7 +263,7 @@ export function ProxyPoolSection() {
   const removePool = async (pool: ProxyPool) => {
     try {
       await api(`/api/v1/proxy-pools/${pool.id}`, { method: 'DELETE' })
-      if (entryReads.current.delete(pool.id)) setExpanded(new Set(entryReads.current.keys()))
+      collapsePool(pool.id)
       forgetRefreshes(Object.entries(refreshJobs).filter(([, job]) => job !== 'starting' && job.poolId === pool.id).map(([id]) => Number(id)))
       await load()
       notify(t('proxyPoolRemoved'))

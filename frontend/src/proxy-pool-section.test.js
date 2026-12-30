@@ -52,6 +52,7 @@ async function mount(t) {
   const toggle = id => click(id, node => node.props['aria-label'] === 'proxyPoolEntries')
   const reload = id => click(id, node => label(node) === 'proxyHealthRefresh')
   const remove = () => click(1, node => node.props['aria-label'] === 'delete http://first.example:80')
+  const removeSubscription = () => click(1, node => node.props['aria-label'] === 'delete feed.example')
   const revise = () => {
     workspace.providersRevision++
     return probe.render()
@@ -64,7 +65,7 @@ async function mount(t) {
   await toggle(1)
   assert.match(label(card(1)), /first.example/)
   calls.length = 0
-  return { ...probe, replies, calls, messages, toggle, reload, remove, revise, defer, text: id => label(card(id)) }
+  return { ...probe, replies, calls, messages, toggle, reload, remove, removeSubscription, revise, defer, text: id => label(card(id)) }
 }
 
 test('a delayed provider revision cannot restore deleted rows, health or the previous summary', async t => {
@@ -121,6 +122,41 @@ test('DELETE completing while collapsed evicts the cached row without reopening 
   assert.doesNotMatch(g.text(1), /first.example|first health/)
   await act(async () => pending.resolve([]))
   assert.match(g.text(1), /proxyPoolEntriesEmpty/)
+})
+
+test('collapse during a remote deletion cannot expose cached entries or health if reopening fails', async t => {
+  const g = await mount(t)
+  await g.toggle(2)
+  g.replies.pools = [pool(1, 0), pool(2)]
+  const afterDelete = g.defer('1/entries')
+  await g.revise()
+  assert.match(g.text(1), /size 0/)
+  await g.toggle(1)
+  await act(async () => afterDelete.resolve([]))
+  const reopened = g.defer('1/entries')
+  await g.toggle(1)
+  assert.doesNotMatch(g.text(1), /first.example|first health/)
+  await act(async () => reopened.reject(new Error('entries unavailable')))
+  assert.doesNotMatch(g.text(1), /first.example|first health/)
+  assert.match(g.text(2), /other.example/)
+  assert.deepEqual(g.messages, ['entries unavailable'])
+})
+
+test('a subscription removed while collapsed stays hidden through a failed reopen', async t => {
+  const g = await mount(t)
+  g.replies['1/subscriptions'] = [{ id: 31, pool_id: 1, url_masked: 'feed.example', enabled: true }]
+  await g.reload(1)
+  const deletion = g.defer('delete')
+  await g.removeSubscription()
+  await g.toggle(1)
+  await act(async () => deletion.resolve())
+  assert.deepEqual(g.calls.slice(-2), ['DELETE 1/subscriptions/31', 'pools'])
+  const reopened = g.defer('1/subscriptions')
+  await g.toggle(1)
+  assert.doesNotMatch(g.text(1), /feed.example/)
+  await act(async () => reopened.reject(new Error('subscriptions unavailable')))
+  assert.doesNotMatch(g.text(1), /feed.example/)
+  assert.deepEqual(g.messages, ['proxySubscriptionRemoved', 'subscriptions unavailable'])
 })
 
 test('old entry and summary failures stay silent after a successful delete', async t => {
