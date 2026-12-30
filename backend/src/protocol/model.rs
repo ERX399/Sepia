@@ -3,6 +3,7 @@ use serde_json::{Map, Value, json};
 
 pub(crate) const UNRESOLVED_GEMINI_NAME: &str =
     "unsupported_feature: unresolved Gemini functionResponse.name";
+pub(crate) const UNSUPPORTED_GEMINI_SIGNATURE: &str = "unsupported_feature: thoughtSignature";
 
 pub(crate) fn client_conversion_reason(message: &str) -> Option<&'static str> {
     match message {

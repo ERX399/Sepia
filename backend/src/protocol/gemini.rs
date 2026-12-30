@@ -2,10 +2,53 @@ use super::model::*;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
+fn generation_config(root: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let mut generation = Map::new();
+    for field in ["generationConfig", "generation_config"] {
+        let Some(config) = root.get(field).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        // Only normalize controls at the top level. Schemas and extensions are opaque.
+        for (key, value) in object(config)? {
+            let key = match key.as_str() {
+                "candidate_count" => "candidateCount",
+                "max_output_tokens" => "maxOutputTokens",
+                "top_p" => "topP",
+                "stop_sequences" => "stopSequences",
+                other => other,
+            };
+            if let Some(previous) = generation.insert(key.into(), value.clone())
+                && previous != *value
+            {
+                return Err("conflicting generationConfig fields".into());
+            }
+        }
+    }
+    Ok(generation)
+}
+
 fn remove_shared_generation_fields(config: &mut Map<String, Value>) {
     for key in ["maxOutputTokens", "temperature", "topP", "stopSequences"] {
         config.remove(key);
     }
+}
+
+fn system_text(value: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let parts = object(value)?
+        .get("parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|part| {
+            let part = object(part)?;
+            check_part_metadata(part)?;
+            text(part.get("text"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(parts.join("\n")))
 }
 
 const INVALID_AUTO: &str = "invalid AUTO allowedFunctionNames";
@@ -48,13 +91,7 @@ fn auto_allowed_names(config: Option<&Value>, tools: &[Tool]) -> Result<Vec<Stri
 
 pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequest, String> {
     let root = object(&value)?;
-    let mut generation = root
-        .get("generationConfig")
-        .filter(|value| !value.is_null())
-        .map(object)
-        .transpose()?
-        .cloned()
-        .unwrap_or_default();
+    let mut generation = generation_config(root)?;
     let max_tokens = max_tokens(generation.get("maxOutputTokens"))?;
     let temperature = optional_number(&generation, "temperature")?;
     let top_p = optional_number(&generation, "topP")?;
@@ -67,24 +104,17 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
         Some(_) => return Err("unsupported_feature: multiple candidates".into()),
     }
     remove_shared_generation_fields(&mut generation);
-    let system = root
-        .get("systemInstruction")
-        .filter(|value| !value.is_null())
-        .map(|value| -> Result<String, String> {
-            Ok(object(value)?
-                .get("parts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|part| {
-                    let part = object(part)?;
-                    check_part_metadata(part)?;
-                    text(part.get("text"))
-                })
-                .collect::<Result<Vec<_>, _>>()?
-                .join("\n"))
-        })
-        .transpose()?;
+    if generation.get("thinkingConfig").is_some_and(Value::is_null) {
+        generation.remove("thinkingConfig");
+    }
+    let instruction = root.get("systemInstruction");
+    let alias = root.get("system_instruction");
+    // Check both sets of parts before comparing aliases so a signature cannot hide
+    // behind an unsigned instruction with the same text.
+    let system = system_text(instruction)?.or(system_text(alias)?);
+    if instruction.is_some() && alias.is_some() && instruction != alias {
+        return Err("conflicting systemInstruction and system_instruction".into());
+    }
     let messages = root
         .get("contents")
         .and_then(Value::as_array)
@@ -201,7 +231,9 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
                     key.as_str(),
                     "contents"
                         | "systemInstruction"
+                        | "system_instruction"
                         | "generationConfig"
+                        | "generation_config"
                         | "tools"
                         | "toolConfig"
                         | "tool_config"
@@ -222,7 +254,7 @@ fn check_part_metadata(part: &Map<String, Value>) -> Result<(), String> {
         .iter()
         .any(|key| part.get(*key).is_some_and(|value| !value.is_null()))
     {
-        return Err("unsupported_feature: thoughtSignature".into());
+        return Err(UNSUPPORTED_GEMINI_SIGNATURE.into());
     }
     Ok(())
 }
@@ -360,7 +392,7 @@ fn function_response_value(call_id: &str, name: &str, content: &str) -> Value {
 }
 
 fn request_contents(request: &ChatRequest) -> Result<Vec<Value>, String> {
-    // None marks an invalid or ambiguous ID. Later calls cannot make it unique.
+    // Keep invalid, ambiguous and completed IDs as None so reuse stays ambiguous.
     let mut calls: HashMap<&str, Option<&str>> = HashMap::new();
     let mut contents = Vec::with_capacity(request.messages.len());
     for message in &request.messages {
@@ -386,7 +418,13 @@ fn request_contents(request: &ChatRequest) -> Result<Vec<Value>, String> {
                     ..
                 } => {
                     let explicit = name.as_deref().filter(|name| !name.trim().is_empty());
-                    let resolved = match (calls.get(call_id.as_str()).copied(), explicit) {
+                    let known = if request.source_protocol == Protocol::OpenAI {
+                        // A Chat tool message completes its call, even when it supplies a name.
+                        calls.get_mut(call_id.as_str()).map(Option::take)
+                    } else {
+                        calls.get(call_id.as_str()).copied()
+                    };
+                    let resolved = match (known, explicit) {
                         (Some(Some(known)), None) => known,
                         (Some(Some(known)), Some(name)) if known == name => known,
                         (None, Some(name)) => name,
@@ -506,11 +544,19 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         value["toolConfig"] = json!({"functionCallingConfig":{"mode":mode,"allowedFunctionNames":request.allowed_tools}});
     }
-    value.as_object_mut().unwrap().extend(
-        request
-            .non_openai_extensions()
-            .filter(|(key, _)| !matches!(key.as_str(), "generationConfig" | "contents")),
-    );
+    value
+        .as_object_mut()
+        .unwrap()
+        .extend(request.non_openai_extensions().filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "generationConfig"
+                    | "generation_config"
+                    | "contents"
+                    | "systemInstruction"
+                    | "system_instruction"
+            )
+        }));
     Ok(value)
 }
 

@@ -1496,7 +1496,9 @@ pub async fn relay(
                             let feed = match feed {
                                 Ok(feed) => feed,
                                 Err(message) => {
-                                    retryable_failure = true;
+                                    let retry =
+                                        crate::relay::retryable_decode_error(*protocol, &message);
+                                    retryable_failure |= retry;
                                     state.routing_stats.record(
                                         route.id,
                                         provider.id,
@@ -1511,7 +1513,7 @@ pub async fn relay(
                                             provider_id: Some(provider.id),
                                             provider_key_id: Some(key_id),
                                             model,
-                                            status: "retry",
+                                            status: if retry { "retry" } else { "failed" },
                                             error: Some(&format!("{message} ({endpoint})")),
                                             input_tokens: 0,
                                             output_tokens: 0,
@@ -1672,7 +1674,9 @@ pub async fn relay(
                         let mut decoded: ChatResponse = match decoded {
                             Ok(response) => response,
                             Err(message) => {
-                                retryable_failure = true;
+                                let retry =
+                                    crate::relay::retryable_decode_error(*protocol, &message);
+                                retryable_failure |= retry;
                                 state.routing_stats.record(
                                     route.id,
                                     provider.id,
@@ -1687,7 +1691,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
-                                        status: "retry",
+                                        status: if retry { "retry" } else { "failed" },
                                         error: Some(&format!(
                                             "invalid upstream response ({endpoint}): {message}"
                                         )),
