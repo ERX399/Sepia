@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, ClipboardPaste, Globe, Pencil, Plus, RefreshCw, Rss, Trash2 } from 'lucide-react'
+import { useDeleteConfirmation } from './DeleteConfirmation'
 import { api, type ApiProxyEntry, type ApiProxyHealth, type ApiProxyPool, type ApiTunnelStatus } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, InfoTip, Modal, StatusText, Toggle } from './UI'
@@ -219,43 +220,43 @@ export function ProxyPoolSection() {
       await load()
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
-  // A deleted subscription takes its refresh job with it: the gateway no
-  // longer lists it, so the row stops following it instead of reporting a
-  // job that cannot be read.
-  const forgetRefreshes = (subscriptionIds: number[]) => setRefreshJobs((current) => {
-    const next = { ...current }
-    for (const id of subscriptionIds) delete next[id]
-    return next
+  const deletion = useDeleteConfirmation()
+  const removePool = (id: number, name: string) => deletion.request(name, 'proxyPoolDeleteWarning', async () => {
+    await api(`/api/v1/proxy-pools/${id}`, { method: 'DELETE' })
+    refreshes.forget(id)
+    setExpanded((current) => {
+      const next = new Set(current)
+      next.delete(id)
+      return next
+    })
+    await load()
+    notify(t('proxyPoolRemoved'))
   })
-  const removePool = async (pool: ProxyPool) => {
-    try {
-      await api(`/api/v1/proxy-pools/${pool.id}`, { method: 'DELETE' })
-      forgetRefreshes(Object.entries(refreshJobs).filter(([, job]) => job !== 'starting' && job.poolId === pool.id).map(([id]) => Number(id)))
-      await load()
-      notify(t('proxyPoolRemoved'))
-    }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
   const toggleEntry = async (poolId: number, entry: ProxyEntry) => {
     try {
       await api(`/api/v1/proxy-pools/${poolId}/entries/${entry.id}`, { method: 'PUT', body: JSON.stringify(proxyEntryInput({ ...proxyEntryDraftFrom(entry), enabled: !entry.enabled })) })
       await loadEntries(poolId); await load()
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
-  const removeEntry = async (poolId: number, entry: ProxyEntry) => {
-    try { await api(`/api/v1/proxy-pools/${poolId}/entries/${entry.id}`, { method: 'DELETE' }); await loadEntries(poolId); await load(); notify(t('proxyEntryRemoved')) }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
+  const removeEntry = (poolId: number, id: number, name: string) => deletion.request(name, 'proxyEntryDeleteWarning', async () => {
+    await api(`/api/v1/proxy-pools/${poolId}/entries/${id}`, { method: 'DELETE' })
+    await loadEntries(poolId)
+    await load()
+    notify(t('proxyEntryRemoved'))
+  })
   const toggleSubscription = async (poolId: number, subscription: ProxySubscription) => {
     try {
       await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}`, { method: 'PUT', body: JSON.stringify(proxySubscriptionInput({ ...proxySubscriptionDraftFrom(subscription), enabled: !subscription.enabled })) })
       await loadEntries(poolId)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
   }
-  const removeSubscription = async (poolId: number, subscription: ProxySubscription) => {
-    try { await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${subscription.id}`, { method: 'DELETE' }); forgetRefreshes([subscription.id]); await loadEntries(poolId); await load(); notify(t('proxySubscriptionRemoved')) }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
+  const removeSubscription = (poolId: number, id: number, name: string) => deletion.request(name, 'proxySubscriptionDeleteWarning', async () => {
+    await api(`/api/v1/proxy-pools/${poolId}/subscriptions/${id}`, { method: 'DELETE' })
+    refreshes.forget(poolId, id)
+    await loadEntries(poolId)
+    await load()
+    notify(t('proxySubscriptionRemoved'))
+  })
   const settleRefresh = async (job: ProxySubscriptionRefresh) => {
     // The tracker clears the job itself once this returns, so the row is not
     // removed here as well.
@@ -307,7 +308,7 @@ export function ProxyPoolSection() {
         <div><strong>{pool.name}</strong><span>{t('proxyPoolSummary', { count: pool.entryCount, threshold: pool.failThreshold, cooldown: pool.cooldownSeconds })}</span></div>
         <Toggle checked={pool.enabled} onChange={() => void togglePool(pool)} label={t('toggleNamed', { name: pool.name })} />
         <button type="button" className="icon-button" onClick={() => { setPoolEditing(pool); setPoolFormOpen(true) }} aria-label={t('editNamed', { name: pool.name })}><Pencil size={15} /></button>
-        <button type="button" className="icon-button danger-icon" onClick={() => void removePool(pool)} aria-label={t('deleteNamed', { name: pool.name })}><Trash2 size={15} /></button>
+        <button type="button" className="icon-button danger-icon" disabled={deletion.busy} onClick={() => removePool(pool.id, pool.name)} aria-label={t('deleteNamed', { name: pool.name })}><Trash2 size={15} /></button>
       </div>
       {expanded.has(pool.id) && <div className="proxy-pool-entries">
         <div className="proxy-subscriptions">
@@ -327,26 +328,28 @@ export function ProxyPoolSection() {
               <button type="button" className="icon-button" disabled={Boolean(refreshJob)} onClick={() => void refreshes.start(pool.id, subscription.id)} aria-label={t('proxySubscriptionRefreshNow')}><RefreshCw size={15} /></button>
               <Toggle checked={subscription.enabled} onChange={() => void toggleSubscription(pool.id, subscription)} label={t('toggleNamed', { name: subscription.urlMasked })} />
               <button type="button" className="icon-button" onClick={() => setSubscriptionForm({ poolId: pool.id, subscription })} aria-label={t('editNamed', { name: subscription.urlMasked })}><Pencil size={15} /></button>
-              <button type="button" className="icon-button danger-icon" onClick={() => void removeSubscription(pool.id, subscription)} aria-label={t('deleteNamed', { name: subscription.urlMasked })}><Trash2 size={15} /></button>
+              <button type="button" className="icon-button danger-icon" disabled={deletion.busy} onClick={() => removeSubscription(pool.id, subscription.id, `${subscription.urlMasked} #${subscription.id}`)} aria-label={t('deleteNamed', { name: subscription.urlMasked })}><Trash2 size={15} /></button>
             </div>
           })}
           {(subscriptions[pool.id] || []).length === 0 && <div className="empty-state">{t('proxySubscriptionEmpty')}</div>}
         </div>
         <div className="proxy-pool-entries-head"><button type="button" className="button text-button" onClick={() => setEntryForm({ poolId: pool.id, entry: null })}><Plus size={12} />{t('proxyEntryAdd')}</button><button type="button" className="button text-button" onClick={() => setImportForm(pool.id)}><ClipboardPaste size={12} />{t('proxyImportTitle')}</button><button type="button" className="button text-button" onClick={() => void loadEntries(pool.id)}><RefreshCw size={12} />{t('proxyHealthRefresh')}</button></div>
         {(entries[pool.id] || []).map((entry) => {
+          const deleteName = `${entry.isTunnel && entry.localPort ? proxyAddress(entry) : entry.host + ':' + entry.port} #${entry.id}`
           const entryHealth = health[pool.id]?.[String(entry.id)]
           const cooling = proxyCoolingDown(entryHealth, now)
           return <div className={`api-key-row proxy-entry-row ${entry.enabled ? '' : 'is-disabled'}`} key={entry.id}>
             <div><strong><code>{proxyAddress(entry)}</code></strong><span>{entry.isTunnel ? `${entry.scheme} · ${entry.host}:${entry.port} · ` : ''}{entry.source === 'subscription' ? `${t('proxyEntryFromSubscription')} · ` : ''}{entry.hasSecret || entry.isTunnel ? t('proxyEntryHasSecret') : t('proxyEntryNoSecret')} · {entryHealth ? t('proxyHealthSummary', { failures: entryHealth.consecutiveFailures, latency: entryHealth.lastLatencyMs ?? 0 }) : t('proxyHealthNone')}{cooling ? ` · ${t('proxyCooling')}` : ''}</span>{entryHealth?.lastError && <span className="proxy-entry-error">{entryHealth.lastError}</span>}</div>
             <Toggle checked={entry.enabled} onChange={() => void toggleEntry(pool.id, entry)} label={t('toggleNamed', { name: proxyAddress(entry) })} />
             {!entry.isTunnel && <button type="button" className="icon-button" onClick={() => setEntryForm({ poolId: pool.id, entry })} aria-label={t('editNamed', { name: proxyAddress(entry) })}><Pencil size={15} /></button>}
-            <button type="button" className="icon-button danger-icon" onClick={() => void removeEntry(pool.id, entry)} aria-label={t('deleteNamed', { name: proxyAddress(entry) })}><Trash2 size={15} /></button>
+            <button type="button" className="icon-button danger-icon" disabled={deletion.busy} onClick={() => removeEntry(pool.id, entry.id, deleteName)} aria-label={t('deleteNamed', { name: deleteName })}><Trash2 size={15} /></button>
           </div>
         })}
         {(entries[pool.id] || []).length === 0 && <div className="empty-state">{t('proxyPoolEntriesEmpty')}</div>}
       </div>}
     </div>)}
     {pools.length === 0 && <div className="empty-state">{t('proxyPoolEmpty')}</div>}
+    {deletion.dialog}
     <Modal open={poolFormOpen} onClose={() => setPoolFormOpen(false)} title={t(poolEditing ? 'proxyPoolEdit' : 'proxyPoolAdd')} description={t('proxyPoolDialogSubtitle')}>
       <PoolForm key={poolEditing?.id || 'new'} pool={poolEditing} onClose={() => setPoolFormOpen(false)} onSaved={load} />
     </Modal>

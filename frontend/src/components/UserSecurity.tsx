@@ -9,6 +9,7 @@ import {
   UserRound,
   Users,
 } from 'lucide-react'
+import { useDeleteConfirmation } from './DeleteConfirmation'
 import { api } from '../api'
 import { useWorkspace, useTranslation, useLocale } from '../workspace'
 import type { UserRole } from '../gateway-workspace'
@@ -79,15 +80,12 @@ export function PasskeySection() {
     }
   }
 
-  const removePasskey = async (id: number) => {
-    try {
-      await api(`/api/v1/passkeys/${id}`, { method: 'DELETE' })
-      await load()
-      notify(t('passkeyRemoved'))
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    }
-  }
+  const deletion = useDeleteConfirmation()
+  const removePasskey = (id: number, name: string) => deletion.request(name, 'passkeyDeleteWarning', async () => {
+    await api(`/api/v1/passkeys/${id}`, { method: 'DELETE' })
+    await load()
+    notify(t('passkeyRemoved'))
+  })
 
   return (
     <section className="settings-card glass-panel">
@@ -135,13 +133,15 @@ export function PasskeySection() {
           <button
             type="button"
             className="icon-button danger-icon"
-            onClick={() => void removePasskey(passkey.id)}
+            disabled={deletion.busy}
+            onClick={() => removePasskey(passkey.id, passkey.name)}
             aria-label={t('deleteNamed', { name: passkey.name })}
           >
             <Trash2 size={15} />
           </button>
         </div>
       ))}
+      {deletion.dialog}
       {passkeys.length === 0 && <div className="empty-state">{t('noPasskeys')}</div>}
     </section>
   )
