@@ -6,9 +6,13 @@
 //! file is written in the version 2 list layout only; the flat single-S3 file
 //! an older gateway wrote is read in place and migrates on the first change.
 use base64::Engine;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::FuturesOrdered};
 use hmac::{Hmac, Mac};
 use russh::keys::HashAlg;
+use russh_sftp::{
+    client::{RawSftpSession, rawsession::PendingWrite},
+    protocol::{FileAttributes, SftpHandle},
+};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
@@ -1906,16 +1910,28 @@ impl russh::client::Handler for HostKeyReader {
     }
 }
 
-/// An authenticated SSH session with an open SFTP channel.
+/// Uploads need WRITE receipts independently of the optional FSYNC.
 struct SftpConnection {
     // In-memory protocol tests use a duplex stream without an SSH transport.
     session: Option<russh::client::Handle<SftpClient>>,
-    sftp: russh_sftp::client::SftpSession,
+    sftp: RawSftpSession,
     path: String,
+    fsync: bool,
+    posix_rename: bool,
+    packet_limit: u64,
+    write_limit: u64,
 }
 
 impl SftpDest {
-    async fn connect(&self) -> Result<SftpConnection, RemoteFailure> {
+    async fn channel(
+        &self,
+    ) -> Result<
+        (
+            russh::client::Handle<SftpClient>,
+            russh::Channel<russh::client::Msg>,
+        ),
+        RemoteFailure,
+    > {
         let mut config = russh::client::Config::default();
         config.keepalive_interval = Some(Duration::from_secs(15));
         config.keepalive_max = 3;
@@ -1973,14 +1989,12 @@ impl SftpDest {
             .request_subsystem(true, "sftp")
             .await
             .map_err(ssh_failure)?;
-        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
-            .await
-            .map_err(sftp_failure)?;
-        Ok(SftpConnection {
-            session: Some(session),
-            sftp,
-            path: self.path.clone(),
-        })
+        Ok((session, channel))
+    }
+
+    async fn connect(&self) -> Result<SftpConnection, RemoteFailure> {
+        let (session, channel) = self.channel().await?;
+        SftpConnection::new(Some(session), channel.into_stream(), self.path.clone()).await
     }
 
     async fn store_until(
@@ -2005,21 +2019,83 @@ impl SftpDest {
     }
 
     async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
-        let connection = self.connect().await?;
-        let outcome = connection.fetch(id, limit, staging).await;
-        connection.finish().await;
+        let (session, channel) = self.channel().await?;
+        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+            .await
+            .map_err(sftp_failure)?;
+        let path = format!("{}/{id}.sepia", self.path);
+        let outcome = Self::fetch_file(&sftp, &path, limit, staging).await;
+        let _ = session
+            .disconnect(russh::Disconnect::ByApplication, "", "")
+            .await;
         outcome
+    }
+
+    async fn fetch_file(
+        sftp: &russh_sftp::client::SftpSession,
+        path: &str,
+        limit: u64,
+        staging: &Path,
+    ) -> Result<(), RemoteFailure> {
+        match sftp.metadata(path).await {
+            Ok(metadata) if metadata.size.is_some_and(|size| size > limit) => {
+                return Err(too_large());
+            }
+            Err(russh_sftp::client::error::Error::Status(status))
+                if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+            {
+                return Err(RemoteFailure::new(
+                    RemoteFailureCode::NotFound,
+                    "SFTP file does not exist",
+                ));
+            }
+            _ => {}
+        }
+        let file = sftp.open(path).await.map_err(sftp_failure)?;
+        copy_into_staging(file, limit, staging, |error| {
+            RemoteFailure::new(RemoteFailureCode::RemoteError, format!("SFTP: {error}"))
+        })
+        .await
     }
 }
 
 impl SftpConnection {
+    async fn new(
+        session: Option<russh::client::Handle<SftpClient>>,
+        stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+        path: String,
+    ) -> Result<Self, RemoteFailure> {
+        use russh_sftp::{client::Config, extensions};
+
+        let mut sftp = RawSftpSession::new(stream);
+        let version = sftp.init().await.map_err(sftp_failure)?;
+        let supports = |name: &str| version.extensions.get(name).is_some_and(|v| v == "1");
+        let limits = if supports(extensions::LIMITS) {
+            sftp.limits().await.map_err(sftp_failure)?.into()
+        } else {
+            Default::default()
+        };
+        sftp.set_limits(limits);
+        let config = Config::default();
+        let packet_limit = u64::from(config.max_write_packet_len.min(config.max_packet_len));
+        Ok(Self {
+            session,
+            sftp,
+            path,
+            fsync: supports(extensions::FSYNC),
+            posix_rename: supports(extensions::POSIX_RENAME),
+            packet_limit: packet_limit.min(limits.packet_len.unwrap_or(u64::MAX)),
+            write_limit: limits.write_len.unwrap_or(u64::MAX),
+        })
+    }
+
     fn remote_path(&self, name: &str) -> String {
         format!("{}/{}", self.path, name)
     }
 
     async fn remove_temporary(&self, path: &str) -> Result<(), RemoteFailureCode> {
-        match self.sftp.remove_file(path).await.map_err(sftp_failure) {
-            Ok(()) => Ok(()),
+        match self.sftp.remove(path).await.map_err(sftp_failure) {
+            Ok(_) => Ok(()),
             Err(e) if e.code == RemoteFailureCode::NotFound => Ok(()),
             Err(e) => Err(e.code),
         }
@@ -2048,38 +2124,28 @@ impl SftpConnection {
         let mut cancel_copy = stopped.clone();
         let preparing = tokio::spawn(async move {
             let prepare = async {
-                let mut file = original
+                let file = original
                     .create(&path, &destination_id, &name, &mut cancel_copy)
                     .await?;
-                // From exclusive OPEN through CLOSE this task owns the handle.
-                // Even a cancelled or failed write must take the same CLOSE path.
+                // Keep pending receipts outside the cancellable copy. Unlike
+                // File::flush, draining them here never submits an FSYNC.
+                let mut pending = FuturesOrdered::new();
                 let mut written = tokio::select! {
                     biased;
                     _ = cancel_copy.changed() => Err(transfer_timeout()),
-                    result = Self::write(&mut file, &source, &sent) => result,
+                    result = original.write(&file, &source, &sent, &mut pending) => result,
                 };
-                // russh-sftp 4 pops one failed WRITE per flush. Drain at most
-                // the session's entire window, including after cancellation.
-                // Otherwise close() can return a WRITE error without sending
-                // the tracked CLOSE. Never retry CLOSE itself.
-                for _ in 0..russh_sftp::client::Config::default().max_concurrent_writes {
-                    let Err(error) = file.flush().await else {
-                        break;
-                    };
-                    // WRITE refusals are plain I/O errors. A protocol status
-                    // here is an fsync refusal after the queue was drained.
-                    let sync_refused = matches!(
-                        error.get_ref().and_then(|e| e.downcast_ref()),
-                        Some(russh_sftp::client::error::Error::Status(_))
-                    );
-                    if written.is_ok() {
-                        written = Err(sftp_io_failure(error));
-                    }
-                    if sync_refused {
-                        break;
-                    }
+                while let Some(reply) = pending.next().await {
+                    written = written.and(reply.map(|_| ()).map_err(sftp_io_failure));
                 }
-                if let Err(error) = file.close().await {
+                if written.is_ok() && original.fsync {
+                    written = tokio::select! {
+                        biased;
+                        _ = cancel_copy.changed() => Err(transfer_timeout()),
+                        reply = original.sftp.fsync(&file) => reply.map(|_| ()).map_err(sftp_io_failure),
+                    };
+                }
+                if let Err(error) = original.sftp.close(file).await {
                     let failure = sftp_io_failure(error);
                     cleanup_unconfirmed(&destination_id, &name, failure.code);
                     return written.and(Err(failure));
@@ -2134,7 +2200,7 @@ impl SftpConnection {
         destination_id: &str,
         name: &str,
         cancelled: &mut tokio::sync::watch::Receiver<()>,
-    ) -> Result<russh_sftp::client::fs::File, RemoteFailure> {
+    ) -> Result<SftpHandle, RemoteFailure> {
         use russh_sftp::{
             client::error::Error,
             protocol::{OpenFlags, StatusCode},
@@ -2145,8 +2211,8 @@ impl SftpConnection {
             if cancelled.has_changed().is_err() {
                 return Err(transfer_timeout());
             }
-            match self.sftp.open_with_flags(path, flags).await {
-                Ok(file) => return Ok(file),
+            match self.sftp.open(path, flags, FileAttributes::empty()).await {
+                Ok(file) => return Ok(file.handle),
                 Err(Error::Status(status)) => {
                     if tried_mkdir || status.status_code != StatusCode::NoSuchFile {
                         return Err(sftp_failure(Error::Status(status)));
@@ -2154,7 +2220,7 @@ impl SftpConnection {
                     tried_mkdir = true;
                     tokio::select! {
                         _ = cancelled.changed() => return Err(transfer_timeout()),
-                        _ = self.sftp.create_dir(&self.path) => {}
+                        _ = self.sftp.mkdir(&self.path, FileAttributes::empty()) => {}
                     }
                 }
                 Err(error) => {
@@ -2168,10 +2234,26 @@ impl SftpConnection {
     }
 
     async fn write(
-        file: &mut russh_sftp::client::fs::File,
+        &self,
+        file: &SftpHandle,
         source: &Path,
         sent: &AtomicU64,
+        pending: &mut FuturesOrdered<PendingWrite>,
     ) -> Result<(), RemoteFailure> {
+        // Framed WRITE: length, type, request id, handle length, offset and data length.
+        let overhead = 25 + file.as_bytes().len() as u64;
+        let chunk = self
+            .packet_limit
+            .saturating_sub(overhead)
+            .min(self.write_limit) as usize;
+        if chunk == 0 {
+            return Err(RemoteFailure::new(
+                RemoteFailureCode::RemoteError,
+                "SFTP write limit too small",
+            ));
+        }
+        let window = russh_sftp::client::Config::default().max_concurrent_writes;
+        let mut offset = 0;
         let mut input = tokio::fs::File::open(source)
             .await
             .map_err(|_| staging_failure("backup file unavailable"))?;
@@ -2185,50 +2267,34 @@ impl SftpConnection {
                 break;
             }
             sent.fetch_add(n as u64, Ordering::Relaxed);
-            file.write_all(&buffer[..n])
-                .await
-                .map_err(sftp_io_failure)?;
+            for data in buffer[..n].chunks(chunk) {
+                if pending.len() >= window {
+                    pending
+                        .next()
+                        .await
+                        .expect("full write window")
+                        .map_err(sftp_io_failure)?;
+                }
+                let reply = self
+                    .sftp
+                    .write_nowait(file, offset, data)
+                    .map_err(sftp_io_failure)?;
+                pending.push_back(reply);
+                offset += data.len() as u64;
+            }
         }
         Ok(())
     }
 
     async fn publish(&self, id: &str, temporary: &str) -> Result<(), RemoteFailure> {
         let final_path = self.remote_path(&format!("{id}.sepia"));
-        let replaced = self
-            .sftp
-            .posix_rename(temporary, &final_path)
-            .await
-            .map_err(sftp_failure)?;
-        if !replaced {
-            self.sftp
-                .rename(temporary, &final_path)
-                .await
-                .map_err(sftp_failure)?;
+        if self.posix_rename {
+            self.sftp.posix_rename(temporary, &final_path).await
+        } else {
+            self.sftp.rename(temporary, &final_path).await
         }
-        Ok(())
-    }
-
-    async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
-        let path = self.remote_path(&format!("{id}.sepia"));
-        match self.sftp.metadata(&path).await {
-            Ok(metadata) if metadata.size.is_some_and(|size| size > limit) => {
-                return Err(too_large());
-            }
-            Err(russh_sftp::client::error::Error::Status(status))
-                if status.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
-            {
-                return Err(RemoteFailure::new(
-                    RemoteFailureCode::NotFound,
-                    "SFTP file does not exist",
-                ));
-            }
-            _ => {}
-        }
-        let file = self.sftp.open(&path).await.map_err(sftp_failure)?;
-        copy_into_staging(file, limit, staging, |error| {
-            RemoteFailure::new(RemoteFailureCode::RemoteError, format!("SFTP: {error}"))
-        })
-        .await
+        .map(|_| ())
+        .map_err(sftp_failure)
     }
 
     async fn finish(&self) {
@@ -2240,13 +2306,16 @@ impl SftpConnection {
     }
 }
 
-fn sftp_io_failure(error: io::Error) -> RemoteFailure {
-    let code = if error.kind() == io::ErrorKind::TimedOut {
-        RemoteFailureCode::Timeout
-    } else {
-        RemoteFailureCode::RemoteError
-    };
-    RemoteFailure::new(code, format!("SFTP: {error}"))
+fn sftp_io_failure(error: russh_sftp::client::error::Error) -> RemoteFailure {
+    use russh_sftp::client::error::Error;
+    match error {
+        Error::Timeout => sftp_failure(error),
+        Error::Status(status) => RemoteFailure::new(
+            RemoteFailureCode::RemoteError,
+            format!("SFTP: {}", status.error_message),
+        ),
+        other => RemoteFailure::new(RemoteFailureCode::RemoteError, format!("SFTP: {other}")),
+    }
 }
 
 fn ssh_failure(error: russh::Error) -> RemoteFailure {
@@ -2625,14 +2694,7 @@ mod temporary_tests {
     async fn memory_client(
         client: tokio::io::DuplexStream,
     ) -> Result<SftpConnection, RemoteFailure> {
-        let sftp = russh_sftp::client::SftpSession::new(client)
-            .await
-            .map_err(sftp_failure)?;
-        Ok(SftpConnection {
-            session: None,
-            sftp,
-            path: "/copies".into(),
-        })
+        SftpConnection::new(None, client, "/copies".into()).await
     }
 
     #[derive(Clone, Copy, PartialEq)]
@@ -2656,6 +2718,8 @@ mod temporary_tests {
         let gate = Arc::new(RequestPause::default());
         let mut initial = SftpStore {
             collide: reply == PendingReply::Refused,
+            // A cancelled OPEN must skip FSYNC even if the server advertises it.
+            fsync_delay: (reply == PendingReply::Open).then_some(CLEANUP_TIMEOUT + SFTP_GRACE),
             ..Default::default()
         };
         match reply {
@@ -2718,6 +2782,7 @@ mod temporary_tests {
         }
         let state = store.lock().await;
         assert_eq!(state.files[final_path], b"previous");
+        assert_eq!(state.fsyncs, 0);
         if reply == PendingReply::Refused {
             assert!(state.removes.is_empty());
             assert_eq!(state.files.len(), 2);
@@ -2760,6 +2825,46 @@ mod temporary_tests {
     }
 
     #[tokio::test]
+    async fn sftp_syncs_once_and_cleans_up_on_sync_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("archive");
+        let data: Vec<u8> = (0..=255).cycle().take(TRANSFER_CHUNK * 18).collect();
+        fs::write(&source, &data).unwrap();
+        for delay in [Duration::ZERO, Duration::from_millis(1300)] {
+            let initial = SftpStore {
+                fsync_delay: Some(delay),
+                ..Default::default()
+            };
+            let store: Store = Arc::new(initial.into());
+            let connection = connect_memory(store.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            connection.sftp.set_timeout(1);
+            let outcome = connection
+                .publish_until(
+                    "sftp",
+                    "item",
+                    &source,
+                    &Arc::new(AtomicU64::new(0)),
+                    Instant::now() + WATCHDOG,
+                    connect_memory(store.clone()),
+                )
+                .await;
+            let state = store.lock().await;
+            assert_eq!(state.fsyncs, 1);
+            if delay.is_zero() {
+                assert!(outcome.is_ok());
+                assert_eq!(state.files["/copies/item.sepia"], data);
+                assert!(state.removes.is_empty());
+            } else {
+                assert!(outcome.unwrap_err().code == RemoteFailureCode::Timeout);
+                assert_eq!(state.removes.len(), 1);
+                assert!(state.files.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn sftp_consecutive_write_refusals_keep_first_error_and_wait_for_close() {
         let directory = tempfile::tempdir().unwrap();
         let source = directory.path().join("archive");
@@ -2769,6 +2874,7 @@ mod temporary_tests {
         let final_path = "/copies/item.sepia";
         let mut initial = SftpStore {
             write_errors: ["first refusal", "second refusal"].into(),
+            fsync_delay: Some(Duration::ZERO),
             pause_close: Some(gate.clone()),
             ..Default::default()
         };
@@ -2797,6 +2903,7 @@ mod temporary_tests {
         {
             let state = store.lock().await;
             assert!(state.write_errors.is_empty());
+            assert_eq!(state.fsyncs, 0);
             assert!(state.removes.is_empty());
         }
         gate.release.notify_one();
@@ -2850,6 +2957,7 @@ mod temporary_tests {
         let connection = connect_memory(store.clone())
             .await
             .unwrap_or_else(|e| panic!("{}", e.detail));
+        assert_eq!(connection.posix_rename, !plain_rename);
         let reconnect = connect_memory(store.clone());
         let upload = tokio::spawn(async move {
             let limit = if cancel {

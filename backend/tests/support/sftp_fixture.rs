@@ -5,6 +5,7 @@ use russh_sftp::protocol::{
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::{Mutex, Notify};
 
@@ -17,6 +18,8 @@ pub struct SftpStore {
     pub plain_rename: bool,
     pub collide: bool,
     pub write_errors: VecDeque<&'static str>,
+    pub fsync_delay: Option<Duration>,
+    pub fsyncs: usize,
     pub pause: Option<Arc<RequestPause>>,
     pub pause_open: Option<Arc<RequestPause>>,
     pub pause_close: Option<Arc<RequestPause>>,
@@ -117,10 +120,16 @@ impl russh_sftp::server::Handler for MemorySftp {
         _extensions: HashMap<String, String>,
     ) -> Result<Version, Self::Error> {
         let mut version = Version::new();
-        if !self.store.lock().await.plain_rename {
+        let store = self.store.lock().await;
+        if !store.plain_rename {
             version
                 .extensions
                 .insert("posix-rename@openssh.com".to_string(), "1".to_string());
+        }
+        if store.fsync_delay.is_some() {
+            version
+                .extensions
+                .insert("fsync@openssh.com".into(), "1".into());
         }
         Ok(version)
     }
@@ -314,6 +323,15 @@ impl russh_sftp::server::Handler for MemorySftp {
         request: String,
         data: Vec<u8>,
     ) -> Result<Packet, Self::Error> {
+        if request == "fsync@openssh.com" {
+            let delay = {
+                let mut store = self.store.lock().await;
+                store.fsyncs += 1;
+                store.fsync_delay.ok_or(SftpCode::OpUnsupported)?
+            };
+            tokio::time::sleep(delay).await;
+            return Ok(Packet::Status(ok(id)));
+        }
         if request != "posix-rename@openssh.com" {
             return Err(SftpCode::OpUnsupported);
         }
