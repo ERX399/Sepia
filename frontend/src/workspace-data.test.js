@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { ApiError } from './api.ts'
 import { changedServerSettings, defaultSettings } from './settings.ts'
 import { emptyAnalytics, loadWorkspaceSnapshot, mergeServerSettings, WorkspaceRefreshQueue, completeWorkspaceMutation } from './workspace-data.ts'
 
@@ -351,4 +352,140 @@ test('mutation rejection is not misreported as a refresh failure', async () => {
   await assert.rejects(completeWorkspaceMutation(async () => { throw new Error('create rejected') }, async () => { refreshed = true }, () => { notified = true }), /create rejected/)
   assert.equal(refreshed, false)
   assert.equal(notified, false)
+})
+
+for (const stage of ['fetch', 'text']) {
+  test(`workspace deadline covers ${stage}, advances FIFO and ignores late results`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    const queue = new WorkspaceRefreshQueue()
+    const late = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    let signal
+    let commits = 0
+    const stuck = async (_, init) => {
+      signal = init?.signal
+      if (stage === 'fetch') {
+        started.resolve()
+        return late.promise
+      }
+      return { ok: true, status: 200, text() { started.resolve(); return late.promise } }
+    }
+    const first = queue.run(() => loadWorkspaceSnapshot(stuck, () => current, ['settings'], '', false, () => { commits++ }))
+    const next = queue.run(() => loadWorkspaceSnapshot(fixtureFetch([]), current, ['settings'], '', false))
+    await started.promise
+    t.mock.timers.tick(14999)
+    assert.equal(signal?.aborted, false)
+    t.mock.timers.tick(1)
+    await assert.rejects(first, { name: 'TimeoutError' })
+    assert.equal(signal.aborted, true)
+    assert.equal((await next).settings.workspace, 'Server workspace')
+    late.resolve(stage === 'fetch' ? Response.json({}) : '{}')
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(commits, 0)
+  })
+}
+
+for (const status of [401, 403]) {
+  for (const mode of ['stalled', 'interrupted']) {
+    test(`direct read preserves HTTP ${status} when the response body is ${mode}`, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] })
+      let body, signal
+      const fetch = async (_, init) => {
+        signal = init.signal
+        return new Response(new ReadableStream({ start(controller) { body = controller } }), { status })
+      }
+      const read = loadWorkspaceSnapshot(fetch, current, ['routes'], '', false)
+      await new Promise(resolve => setImmediate(resolve))
+      if (mode === 'stalled') {
+        t.mock.timers.tick(14999)
+        assert.equal(signal.aborted, false)
+        t.mock.timers.tick(1)
+        assert.equal(signal.aborted, true)
+        body.close()
+      } else {
+        body.error(new TypeError('connection lost'))
+      }
+      await assert.rejects(read, error => error instanceof ApiError && error.status === status)
+    })
+  }
+}
+
+test('parent cancellation takes precedence over a pending HTTP denial body', async () => {
+  const batch = new AbortController()
+  let body
+  const fetch = async () => new Response(new ReadableStream({ start(controller) { body = controller } }), { status: 401 })
+  const read = loadWorkspaceSnapshot(fetch, current, ['routes'], '', false, undefined, batch)
+  await new Promise(resolve => setImmediate(resolve))
+  batch.abort()
+  await assert.rejects(read, { name: 'AbortError' })
+  body.close()
+})
+
+for (const failing of ['settings', 'analytics']) {
+  for (const failFirst of [false, true]) {
+    test(`partial snapshot commits once when ${failing} fails ${failFirst ? 'first' : 'last'}`, async () => {
+      const failed = Promise.withResolvers()
+      const succeeded = Promise.withResolvers()
+      const fetch = url => url.includes(failing) ? failed.promise : succeeded.promise
+      const commits = []
+      const read = loadWorkspaceSnapshot(fetch, () => current, ['settings', 'analytics'], '7 days', false,
+        next => { commits.push(next) })
+      const rejected = assert.rejects(read, { status: 503 })
+      const fail = () => failed.resolve(Response.json({}, { status: 503 }))
+      const succeed = () => succeeded.resolve(Response.json(failing === 'analytics' ? { workspace_name: 'New' } : analytics))
+      if (failFirst) fail()
+      else succeed()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(commits.length, 0)
+      if (failFirst) succeed()
+      else fail()
+      await rejected
+      assert.equal(commits.length, 1)
+      const [next] = commits
+      if (failing === 'settings') {
+        assert.equal(next.settings, current.settings)
+        assert.equal(next.analytics.requests, analytics.requests)
+        assert.equal(next.analyticsPeriod, '7 days')
+      } else {
+        assert.equal(next.settings.workspace, 'New')
+        assert.equal(next.analytics, current.analytics)
+        assert.equal(next.analyticsPeriod, current.analyticsPeriod)
+      }
+    })
+  }
+}
+
+test('an entirely failed read never commits', async () => {
+  let commits = 0
+  await assert.rejects(loadWorkspaceSnapshot(async () => Response.json({}, { status: 503 }), () => current,
+    ['analytics', 'settings'], '', false, () => { commits++ }), { status: 503 })
+  assert.equal(commits, 0)
+})
+
+test('configuration mapping is atomic and a bad route cannot discard analytics or schedule a network retry', async () => {
+  const { readWorkspaceBatch } = await import('./workspace-data.ts')
+  const seeded = await loadWorkspaceSnapshot(fixtureFetch([]), current, ['providers'], '', false)
+  const fetch = url => url.endsWith('/routes') ? Response.json([{}]) : fixtureFetch([], {
+    provider: { ...provider, name: 'Rename' },
+  })(url)
+  const report = await readWorkspaceBatch(fetch, seeded, ['providers', 'analytics'], '7 days', false)
+  assert.equal(report.next.providers[0].name, 'Alpha')
+  assert.equal(report.next.providers[0].requests, '10')
+  assert.equal(report.next.routes, seeded.routes)
+  assert.equal(report.failed.get('providers'), report.failed.get('routes'))
+  assert.deepEqual([...report.applied], ['analytics'])
+  assert.deepEqual(report.retry, [])
+})
+
+test('a partial read preserves field aliases and rejects malformed values without replacing old data', async () => {
+  const { readWorkspaceBatch } = await import('./workspace-data.ts')
+  const groups = [{ id: 'new' }]
+  const fetch = async url => Response.json(url.endsWith('/groups') ? groups : url.endsWith('/keys') ? [] : {})
+  const report = await readWorkspaceBatch(fetch, current, ['groups', 'keys', 'modelGroups', 'analytics'], '7 days', false)
+  assert.deepEqual(report.next.channelGroups, groups)
+  assert.notEqual(report.next.clientKeys, current.clientKeys)
+  assert.equal(report.next.modelGroups, current.modelGroups)
+  assert.equal(report.next.analytics, current.analytics)
+  assert.equal(report.failed.size, 2)
+  assert.deepEqual(report.retry, [])
 })

@@ -15,7 +15,9 @@ import { RouteUpdateQueue } from './route-persist'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 import {
   emptyAnalytics,
-  loadWorkspaceSnapshot,
+  readGatewayResource,
+  readWorkspaceBatch,
+  workspaceFailure,
   workspaceDomains,
   completeWorkspaceMutation,
   WorkspaceRefreshQueue,
@@ -37,34 +39,8 @@ export function readSettings(): Settings {
   }
 }
 
-export function useGatewayWorkspace(): GatewayWorkspace {
-  const { notify } = useWorkspaceToast()
-  const [status, setStatus] = useState<ConnectionState>('loading')
-  const [initialization, setInitialization] = useState<boolean | null>(null)
-  const [error, setError] = useState('')
-  // Retire old role callbacks synchronously, even when React batches a logout
-  // and a same-name login. Keep the captured epoch paired with its session.
-  const sequence = useRef(0)
-  const authEpoch = useRef(0)
-  const authUsername = useRef<string>()
-  const [{ session, epoch: capturedEpoch }, setAuth] = useState<{ session: ConsoleSession | null; epoch: number }>({
-    session: null, epoch: 0,
-  })
-  const captureSession = useCallback((next: ConsoleSession | null, request = sequence.current) => {
-    if (request === sequence.current) {
-      if (!next || next.username !== authUsername.current) ++authEpoch.current
-      authUsername.current = next?.username
-    }
-    return { session: next, epoch: authEpoch.current }
-  }, [])
-  const loginScope = useMemo(() => ({ active: false }), [capturedEpoch])
-  useLayoutEffect(() => {
-    loginScope.active = true
-    return () => { loginScope.active = false }
-  }, [loginScope])
-  const [keySession, setKeySession] = useState<KeyPanelData | null>(null)
-  const [keyRestoreNotice, setKeyRestoreNotice] = useState<KeyRestoreNotice | null>(null)
-  const [data, setData] = useState<WorkspaceData>(() => ({
+function initialWorkspace(): WorkspaceData {
+  return {
     providers: [],
     routes: [],
     requests: [],
@@ -76,9 +52,60 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     plugins: [],
     version: '',
     settings: readSettings(),
-  }))
+  }
+}
+
+export function useGatewayWorkspace(): GatewayWorkspace {
+  const { notify } = useWorkspaceToast()
+  const [status, setStatus] = useState<ConnectionState>('loading')
+  const [initialization, setInitialization] = useState<boolean | null>(null)
+  const [error, setError] = useState('')
+  // Retire old role callbacks synchronously, even when React batches a logout
+  // and a same-name login. Keep the captured epoch paired with its session.
+  const sequence = useRef(0)
+  const unverifiedCheck = useRef<AbortController | null>(null)
+  const authEpoch = useRef(0)
+  const mounted = useRef(false)
+  const activeRead = useRef<AbortController | null>(null)
+  const liveRef = useRef<LiveRefreshCoalescer | null>(null)
+  const retireReads = useCallback((options: { liveError?: unknown; recheck?: boolean } = {}) => {
+    const current = ++sequence.current
+    unverifiedCheck.current?.abort()
+    unverifiedCheck.current = null
+    if (options.recheck) liveRef.current?.pauseForRecheck()
+    else liveRef.current?.cancel(options.liveError)
+    activeRead.current?.abort()
+    activeRead.current = null
+    return current
+  }, [])
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      retireReads()
+    }
+  }, [retireReads])
+  const authUsername = useRef<string>()
+  const [{ session, epoch: capturedEpoch }, setAuth] = useState<{ session: ConsoleSession | null; epoch: number }>({
+    session: null, epoch: 0,
+  })
+  const committedStatus = useRef<GatewayStatus>({ session: false, initialized: false })
+  useLayoutEffect(() => {
+    committedStatus.current = { session: session !== null, initialized: initialization === true }
+  }, [session, initialization])
+  const loginScope = useMemo(() => ({ active: false }), [capturedEpoch])
+  useLayoutEffect(() => {
+    loginScope.active = true
+    return () => { loginScope.active = false }
+  }, [loginScope])
+  const [keySession, setKeySession] = useState<KeyPanelData | null>(null)
+  const [keyRestoreNotice, setKeyRestoreNotice] = useState<KeyRestoreNotice | null>(null)
+  const [data, setData] = useState<WorkspaceData>(initialWorkspace)
   const dataRef = useRef(data)
-  dataRef.current = data
+  const publish = useCallback((next: WorkspaceData) => {
+    dataRef.current = next
+    setData(next)
+  }, [])
   const refreshQueue = useRef(new WorkspaceRefreshQueue())
   // Bumped only when a refresh touches the providers domain, so panels that
   // load their own provider-adjacent admin endpoints (e.g. proxy pools) reload
@@ -86,46 +113,103 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // would refetch them after every single inference request under load.
   const [providersRevision, setProvidersRevision] = useState(0)
   const periodRef = useRef('30 days')
+  const periodRevision = useRef(0)
+  const hasSnapshot = useRef(false)
+  const captureSession = useCallback((next: ConsoleSession | null, request = sequence.current, checkFailed = false) => {
+    if (request === sequence.current) {
+      if (!next || next.username !== authUsername.current) {
+        ++authEpoch.current
+        liveRef.current?.cancel()
+        activeRead.current?.abort()
+        // Public status may fail before or after this invalidation.
+        if (authUsername.current !== undefined) setAuth({ session: null, epoch: authEpoch.current })
+        if (hasSnapshot.current) {
+          publish(initialWorkspace())
+          if (!checkFailed) setStatus('loading')
+        }
+        hasSnapshot.current = false
+        periodRef.current = '30 days'
+      }
+      authUsername.current = next?.username
+    }
+    return { session: next, epoch: authEpoch.current }
+  }, [publish])
+
+  const refreshInternal = useCallback((
+    period: string | undefined,
+    domains: readonly WorkspaceDomain[],
+    background: boolean,
+    source: 'direct' | 'live' | 'recheck',
+  ) => {
+    const fromLive = source === 'live'
+    const current = sequence.current
+    const epoch = authEpoch.current
+    const issuedPeriod = periodRevision.current
+    if (!fromLive) liveRef.current?.supersede(domains)
+    const valid = () => mounted.current && current === sequence.current && epoch === authEpoch.current
+    return refreshQueue.current.run(async () => {
+      if (!valid() || authUsername.current === undefined) return
+      const batch = new AbortController()
+      activeRead.current = batch
+      const full = workspaceDomains.every(domain => domains.includes(domain))
+      const includeVersion = full && !dataRef.current.version
+      // Live reads can wait behind direct reads in the FIFO. Choose their period at execution.
+      const revision = fromLive ? periodRevision.current : issuedPeriod
+      try {
+        const report = await readWorkspaceBatch(
+          fetch, () => dataRef.current, domains, period ?? periodRef.current, includeVersion,
+          batch, () => revision === periodRevision.current,
+        )
+        if (!valid()) return
+        const failure = workspaceFailure(report.failed)
+        const complete = full && !failure && workspaceDomains.every(domain => report.applied.has(domain))
+        if (hasSnapshot.current || complete) {
+          hasSnapshot.current = true
+          if (report.applied.size) publish(report.next)
+          if (report.applied.has('providers')) setProvidersRevision(value => value + 1)
+          if (!fromLive) liveRef.current?.supersede(report.applied, true)
+          // A successful workspace read cannot verify the session or public
+          // status. Keep the retry gate if either failed during this check.
+          if (!failure && !unverifiedCheck.current) {
+            setStatus('ready')
+            setError('')
+          }
+        }
+        // Settle each write against its own domains before throwing the overall failure.
+        if (source === 'recheck') liveRef.current?.finishRecheck(report)
+        if (failure && !fromLive) throw failure.cause
+        return hasSnapshot.current ? report : { ...report, retry: [] }
+      } catch (cause) {
+        if (!valid()) return
+        if (cause instanceof ApiError && cause.status === 401) {
+          retireReads({ liveError: fromLive ? cause : undefined })
+          setAuth(captureSession(null))
+          setStatus('login')
+          void readCache.clear()
+          throw cause
+        }
+        if (!background) {
+          setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
+          setStatus('error')
+        }
+        throw cause
+      } finally {
+        if (activeRead.current === batch) activeRead.current = null
+      }
+    })
+  }, [captureSession, publish, retireReads])
   const refresh = useCallback(async (
     period = periodRef.current,
     domains: readonly WorkspaceDomain[] = workspaceDomains,
     options: { background?: boolean } = {},
   ) => {
-    const background = options.background === true
-    periodRef.current = period
-    const current = sequence.current
-    return refreshQueue.current.run(async () => {
-      if (current !== sequence.current) return
-      const includeVersion = domains.length === workspaceDomains.length && !dataRef.current.version
-      try {
-        await loadWorkspaceSnapshot(fetch, () => dataRef.current, domains, period, includeVersion, (next) => {
-          if (current !== sequence.current) return
-          dataRef.current = next
-          setData(next)
-          if (domains.includes('providers')) setProvidersRevision((value) => value + 1)
-          return next
-        })
-        if (current !== sequence.current) return
-        setStatus('ready')
-        setError('')
-      } catch (cause) {
-        if (current !== sequence.current) return
-        // Only an expired session changes the gate. Background failures keep
-        // the last good data instead of dropping the console offline.
-        if (cause instanceof ApiError && cause.status === 401) {
-          setAuth(captureSession(null))
-          setStatus('login')
-          // The session is gone: the answers cached for it must not outlive it.
-          void readCache.clear()
-          throw cause
-        }
-        if (background) throw cause
-        setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
-        setStatus('error')
-        throw cause
-      }
-    })
-  }, [captureSession])
+    if (period !== periodRef.current) {
+      periodRef.current = period
+      ++periodRevision.current
+      liveRef.current?.supersede(['analytics'], true)
+    }
+    await refreshInternal(period, domains, options.background === true, 'direct')
+  }, [refreshInternal])
   const providersRef = useRef(data.providers)
   providersRef.current = data.providers
   const refreshRef = useRef(refresh)
@@ -160,56 +244,56 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // Live event pushes and mutation-driven `run` refreshes share one debounce
   // pipeline, so a burst of pushes (or a push racing its own mutation) costs a
   // single workspace read.
-  const live = useMemo(() => new LiveRefreshCoalescer(
-    (domains, background) => refresh(
-      periodRef.current,
-      domains === 'all' ? workspaceDomains : domains,
-      { background },
+  const live = liveRef.current ?? (liveRef.current = new LiveRefreshCoalescer(
+    (domains, background) => refreshInternal(
+      undefined, domains === 'all' ? workspaceDomains : domains, background, 'live',
     ),
-  ), [refresh])
+  ))
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
-    const current = ++sequence.current
+    const current = retireReads({ recheck: true })
+    const check = new AbortController()
+    unverifiedCheck.current = check
+    let failed = false
     setError('')
     setKeyRestoreNotice(null)
     try {
       const [auth, gatewayStatus] = await Promise.all([
         // A slower public status read must not delay session invalidation.
-        api<ConsoleSession>('/api/v1/auth/session').then(
-          next => captureSession(next, current),
+        readGatewayResource<ConsoleSession>(fetch, '/api/v1/auth/session', check.signal).then(
+          next => captureSession(next, current, failed),
           (cause) => {
-            if (cause instanceof ApiError && cause.status === 401) return captureSession(null, current)
+            if (cause instanceof ApiError && cause.status === 401) return captureSession(null, current, failed)
             throw cause
           },
         ),
-        api<{ initialized: boolean; theme: ApiSharedTheme | null }>('/api/v1/auth/status'),
+        readGatewayResource<{ initialized: boolean; theme: ApiSharedTheme | null }>(
+          fetch, '/api/v1/auth/status', check.signal,
+        ),
       ])
       const result = { session: auth.session !== null, initialized: gatewayStatus.initialized }
       if (current !== sequence.current || auth.epoch !== authEpoch.current) return result
+      unverifiedCheck.current = null
       setAuth(auth)
       setInitialization(result.initialized)
-      if (result.session) await refresh()
+      if (result.session) await refreshInternal(periodRef.current, workspaceDomains, false, 'recheck')
       else {
         // Without a session the public status is the only gateway state there
         // is. It carries the theme the gateway shares, which the sign-in page
         // shows; with none this browser shows its own theme.
         const theme = gatewayStatus.theme
-        setData((current) => {
-          const shared: SharedTheme | null = theme
-            ? {
-                skin: theme.skin,
-                mode: theme.mode,
-                accent: theme.accent,
-                logStyle: theme.log_style,
-                navLayout: theme.nav_layout,
-                sidebarWidth: theme.sidebar_width,
-              }
-            : null
-          const settings = showingSharedTheme(current.settings, shared)
-          if (settings === current.settings) return current
-          const next = { ...current, settings }
-          dataRef.current = next
-          return next
-        })
+        const currentSettings = dataRef.current.settings
+        const shared: SharedTheme | null = theme
+          ? {
+              skin: theme.skin,
+              mode: theme.mode,
+              accent: theme.accent,
+              logStyle: theme.log_style,
+              navLayout: theme.nav_layout,
+              sidebarWidth: theme.sidebar_width,
+            }
+          : null
+        const settings = showingSharedTheme(currentSettings, shared)
+        if (settings !== currentSettings) publish({ ...dataRef.current, settings })
         // A key this tab signed in with outlives a reload: its panel is what
         // the tab shows.
         const key = result.initialized ? readStoredKey() : ''
@@ -233,61 +317,72 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       }
       return result
     } catch (cause) {
+      // A retired check has no new status and must leave inherited waiters
+      // to the newer check. A read timeout aborts only the child request.
+      if (check.signal.aborted) return committedStatus.current
+      failed = true
       if (current === sequence.current) {
+        live.finishRecheck()
         setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
         setStatus('error')
       }
       throw cause
     }
-  }, [captureSession, refresh])
+  }, [captureSession, live, publish, refreshInternal, retireReads])
   const run = useCallback(async <Value,>(
     operation: () => Promise<Value>,
     domains?: readonly WorkspaceDomain[],
     shouldNotifyRefreshError?: () => boolean,
   ) => {
+    const current = () => mounted.current && loginScope.active && authEpoch.current === capturedEpoch
     return completeWorkspaceMutation(
       operation,
-      () => live.schedule(domains ?? 'all', true),
+      () => current() ? live.schedule(domains ?? 'all', true) : Promise.resolve(),
       (cause) => notify(cause instanceof Error ? cause.message : String(cause)),
-      shouldNotifyRefreshError,
+      () => current() && (shouldNotifyRefreshError?.() ?? true),
     )
-  }, [live, notify])
-  const finishLogin = useCallback(async () => {
+  }, [capturedEpoch, live, loginScope, notify])
+  const finishLogin = useCallback(async (request: number) => {
+    if (request !== sequence.current) return
     // Invalidate the previous login before waiting for the new session read.
     const epoch = ++authEpoch.current
+    authUsername.current = undefined
     void readCache.clear()
     const next = await api<ConsoleSession>('/api/v1/auth/session')
-    if (epoch !== authEpoch.current) return
+    if (request !== sequence.current || epoch !== authEpoch.current) return
     setAuth(captureSession(next))
     setKeyRestoreNotice(null)
     setInitialization(true)
     await refresh()
   }, [captureSession, refresh])
   const login = useCallback(async (username: string, password: string) => {
-    ++sequence.current
+    const request = retireReads()
     await api('/api/v1/auth/login', {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     })
-    await finishLogin()
-  }, [finishLogin])
+    await finishLogin(request)
+  }, [finishLogin, retireReads])
   const loginWithPasskey = useCallback(async (credential: Record<string, unknown>, challenge: string) => {
-    ++sequence.current
+    const request = retireReads()
     await api('/api/v1/auth/passkey/login/finish', {
       method: 'POST',
       body: JSON.stringify({ challenge, credential }),
     })
-    await finishLogin()
-  }, [finishLogin])
+    await finishLogin(request)
+  }, [finishLogin, retireReads])
   const logout = useCallback(async () => {
+    const epoch = authEpoch.current
+    retireReads()
     await api('/api/v1/auth/logout', { method: 'POST' })
-    ++sequence.current
+    if (!mounted.current || epoch !== authEpoch.current) return
+    retireReads()
     setKeyRestoreNotice(null)
     setAuth(captureSession(null))
     setStatus('login')
     // Cached answers belong to the session that read them.
     void readCache.clear()
-  }, [captureSession])
+  }, [captureSession, retireReads])
   // A client key signs in with the key itself: no console session is made.
   // `keySessionEpoch` invalidates a panel read that was still on its way when
   // the key session changed: a refresh that lands after a sign-out must not
@@ -300,7 +395,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     // no request from this browser carries console authority while the key
     // panel is what it shows.
     await api('/api/v1/auth/logout', { method: 'POST' })
-    ++sequence.current
+    retireReads()
     ++keySessionEpoch.current
     storeKey(key)
     setKeyRestoreNotice(null)
@@ -311,7 +406,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     setError('')
     // Nothing read for a console session may be shown in this one.
     void readCache.clear()
-  }, [captureSession])
+  }, [captureSession, retireReads])
   const signOutKey = useCallback(async () => {
     ++keySessionEpoch.current
     clearStoredKey()
@@ -333,63 +428,54 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const liveSession = session !== null && status !== 'login'
   useEffect(() => {
     if (!liveSession) return
+    live.setHidden(document.hidden)
+    let closed = false
     const dirty = new Set<WorkspaceDomain>()
     let dirtyAll = false
     const source = new EventSource('/api/v1/events')
     const request = (domains: LiveRefreshDomains) => {
+      if (closed || capturedEpoch !== authEpoch.current) return
       if (document.hidden) {
         if (domains === 'all') dirtyAll = true
         else for (const domain of domains) dirty.add(domain)
         return
       }
-      void live.schedule(domains).catch(() => {
-        // Background failures keep the last good data; the next event or a
-        // reconnect retries. A 401 has already moved the console to login.
-      })
+      live.hint(domains)
     }
-    // Every open, including the first one, asks for one full refresh: events
-    // may have been missed before the stream connected. The coalescer merges
-    // it with the login refresh, so it costs at most one extra read.
+    // A reconnect may have missed changes while the stream was down.
     source.onopen = () => request('all')
     source.onmessage = (message) => {
       const domains = parseLiveEvent(message.data)
       if (domains !== null) request(domains)
     }
     const onVisibility = () => {
-      if (document.hidden) return
-      if (!dirtyAll && dirty.size === 0) return
-      const domains: LiveRefreshDomains = dirtyAll ? 'all' : [...dirty]
-      dirty.clear()
-      dirtyAll = false
-      request(domains)
+      if (closed || capturedEpoch !== authEpoch.current) return
+      if (!document.hidden && (dirtyAll || dirty.size)) {
+        request(dirtyAll ? 'all' : [...dirty])
+        dirty.clear()
+        dirtyAll = false
+      }
+      live.setHidden(document.hidden)
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
+      closed = true
       document.removeEventListener('visibilitychange', onVisibility)
       source.close()
-      live.cancel()
     }
-  }, [live, liveSession])
+  }, [capturedEpoch, live, liveSession])
 
   const setSettings = useCallback((update: React.SetStateAction<Settings>) => {
-    setData((current) => {
-      const settings = typeof update === 'function' ? update(current.settings) : update
-      if (settings === current.settings) return current
-      const next = { ...current, settings }
-      dataRef.current = next
-      return next
-    })
-  }, [])
+    const current = dataRef.current
+    const settings = typeof update === 'function' ? update(current.settings) : update
+    if (settings !== current.settings) publish({ ...current, settings })
+  }, [publish])
 
   const setChannelGroups = useCallback((update: React.SetStateAction<WorkspaceData['channelGroups']>) => {
-    setData((current) => {
-      const channelGroups = typeof update === 'function' ? update(current.channelGroups) : update
-      if (channelGroups === current.channelGroups) return current
-      const next = { ...current, channelGroups }
-      dataRef.current = next
-      return next
-    })
-  }, [])
+    const current = dataRef.current
+    const channelGroups = typeof update === 'function' ? update(current.channelGroups) : update
+    if (channelGroups !== current.channelGroups) publish({ ...current, channelGroups })
+  }, [publish])
 
   useEffect(() => {
     void checkGateway().catch(() => {})

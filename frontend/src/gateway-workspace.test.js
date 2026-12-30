@@ -43,15 +43,17 @@ async function mount(t) {
     './display-format.ts': { syncDisplayPrefs() {} },
     './read-cache.ts': { readCache: { clear() {} } },
     './components/WorkspaceToast': { useWorkspaceToast: () => ({}) },
-    './live-refresh': { LiveRefreshCoalescer: class {} },
+    './live-refresh': { LiveRefreshCoalescer: class { cancel() {} pauseForRecheck() {} finishRecheck() {} supersede() {} } },
     './workspace-data': {
+      readGatewayResource: (_, url) => modules['./api'].api(url),
       WorkspaceRefreshQueue: class { run(task) { return task() } },
       workspaceDomains: [],
-      loadWorkspaceSnapshot: async () => {},
+      readWorkspaceBatch: async (_, current) => ({ next: current(), applied: new Set(), failed: new Map(), retry: [] }),
+      workspaceFailure: () => undefined,
     },
   }
   const exports = {}
-  runInNewContext(outputText, { exports, require: id => modules[id] ?? {}, fetch() {} })
+  runInNewContext(outputText, { exports, AbortController, require: id => modules[id] ?? {}, fetch() {} })
   let workspace
   function Probe() {
     const value = exports.useGatewayWorkspace()
