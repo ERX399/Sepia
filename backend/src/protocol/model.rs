@@ -1,6 +1,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+pub(crate) const UNRESOLVED_GEMINI_NAME: &str =
+    "unsupported_feature: unresolved Gemini functionResponse.name";
+
+pub(crate) fn client_conversion_reason(message: &str) -> Option<&'static str> {
+    match message {
+        UNRESOLVED_GEMINI_NAME => Some(UNRESOLVED_GEMINI_NAME),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
@@ -181,8 +191,14 @@ pub fn thinking_level(level: Option<&Value>, budget: Option<&Value>) -> Option<S
 impl ChatRequest {
     pub(crate) fn needs_native_plugin_body(&self, target: Protocol) -> bool {
         target == Protocol::Gemini
-            && self.source_protocol == Protocol::Gemini
-            && !self.gemini_generation_extra.is_empty()
+            && ((self.source_protocol == Protocol::Gemini && !self.gemini_generation_extra.is_empty())
+                || self.messages.iter().any(|message| {
+                    message.responses_reasoning.is_none()
+                        && message
+                            .content
+                            .iter()
+                            .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+                }))
     }
 
     /// Other protocols can keep VALIDATED calls optional by exposing only

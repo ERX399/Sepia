@@ -455,3 +455,272 @@ async fn generation_projection_skips_only_incompatible_plugins() {
     assert_eq!(response.json::<Value>().await.unwrap()["candidates"][0]["content"]["parts"][0]["text"], "plugin");
     assert_eq!(store.plugin_kv_get("native", "fetch").await.unwrap().as_deref(), Some("called"));
 }
+
+const CHAT: &str = "/v1/chat/completions";
+const UNRESOLVED: &str = "unsupported_feature: unresolved Gemini functionResponse.name";
+
+fn chat_history() -> Value {
+    json!({"model":"route","messages":[
+        {"role":"assistant","content":null,"tool_calls":[
+            {"type":"function","id":"a","function":{"name":"weather","arguments":"{\"city\":\"NY\"}"}},
+            {"type":"function","id":"b","function":{"name":"time","arguments":"{}"}}
+        ]},
+        {"role":"tool","tool_call_id":"b","content":"noon"},
+        {"role":"tool","tool_call_id":"a","content":"sunny"}
+    ]})
+}
+
+fn orphan() -> Value {
+    json!({"model":"route","messages":[{"role":"tool","tool_call_id":"missing","content":"sunny"}]})
+}
+
+fn results(wire: &Value) -> Vec<Value> {
+    wire["contents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| message["parts"].as_array().unwrap())
+        .filter_map(|part| part.get("functionResponse").cloned())
+        .collect()
+}
+
+#[test]
+fn function_response_names_by_id() {
+    let anthropic = json!({"model":"route","max_tokens":128,"messages":[
+        {"role":"assistant","content":[
+            {"type":"tool_use","id":"a","name":"weather","input":{"city":"NY"}},
+            {"type":"tool_use","id":"b","name":"time","input":{}}
+        ]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"b","content":"noon"},
+            {"type":"text","text":"between"},
+            {"type":"tool_result","tool_use_id":"a","content":"sunny"}
+        ]}
+    ]});
+    let responses = json!({"model":"route","input":[
+        {"type":"function_call","call_id":"a","name":"weather","arguments":"{\"city\":\"NY\"}"},
+        {"type":"reasoning","summary":[]},
+        {"type":"function_call","call_id":"b","name":"time","arguments":"{}"},
+        {"type":"function_call_output","call_id":"b","output":"noon"},
+        {"type":"function_call_output","call_id":"a","output":"sunny"}
+    ]});
+    for mut request in [
+        decode_request(Protocol::OpenAI, chat_history(), None).unwrap(),
+        decode_request(Protocol::Anthropic, anthropic, None).unwrap(),
+        sepia_gateway::responses::decode_request(responses).unwrap(),
+    ] {
+        request.passthrough.insert("contents".into(), json!([]));
+        let wire = gemini(&request);
+        assert_eq!(wire["contents"][0]["role"], "model");
+        assert_eq!(wire["contents"][0]["parts"][0]["functionCall"]["args"]["city"], "NY");
+        assert_eq!(results(&wire), vec![
+            json!({"id":"b","name":"time","response":{"result":"noon"}}),
+            json!({"id":"a","name":"weather","response":{"result":"sunny"}})
+        ]);
+        if request.source_protocol == Protocol::Anthropic {
+            assert_eq!(wire["contents"][1]["parts"][1]["text"], "between");
+        }
+        if request.source_protocol == Protocol::OpenAIResponses {
+            assert_eq!(wire["contents"].as_array().unwrap().len(), 4);
+        }
+    }
+    let mut same = chat_history();
+    same["messages"][0]["tool_calls"][1]["function"]["name"] = json!("weather");
+    let request = decode_request(Protocol::OpenAI, same, None).unwrap();
+    let output = results(&gemini(&request));
+    assert_eq!(output.len(), 2);
+    assert!(output.iter().all(|result| result["name"] == "weather"));
+}
+
+#[test]
+fn function_response_name_rejection_is_target_local() {
+    let call = |id: &str, name: &str| json!({"role":"model","parts":[{"functionCall":{"id":id,"name":name}}]});
+    let result = |id: &str, name: Value| json!({"role":"user","parts":[
+        {"functionResponse":{"id":id,"name":name,"response":{"result":{"temp":15}}}}
+    ]});
+    let valid = call("a", "weather");
+    let unnamed = result("a", Value::Null);
+    let named = result("a", json!("weather"));
+    for contents in [
+        json!([unnamed]),
+        json!([unnamed,valid]),
+        json!([valid,valid,unnamed]),
+        json!([valid,call("a","time"),valid,named]),
+        json!([call("a"," "),named]),
+        json!([call("a",""),unnamed]),
+        json!([call(" ","weather"),result(" ",Value::Null)]),
+        json!([call(" a","weather"),unnamed]),
+        json!([valid,result("a",json!("time"))]),
+        json!([result("a",json!(" "))]),
+        json!([{"role":"user","parts":valid["parts"]},unnamed]),
+    ] {
+        let request = native(json!({"contents":contents})).unwrap();
+        assert_eq!(encode_request(Protocol::Gemini, &request, CANDIDATE).unwrap_err(), UNRESOLVED);
+        assert_eq!(encode_request(Protocol::Gemini, &request, "").unwrap_err(), "upstream model is required");
+    }
+    for contents in [
+        json!([valid,named]),
+        json!([named]),
+        json!([valid,result("a",json!(" "))]),
+        json!([valid,unnamed,valid]),
+    ] {
+        let request = native(json!({"contents":contents})).unwrap();
+        assert_eq!(results(&gemini(&request)), vec![
+            json!({"name":"weather","id":"a","response":{"result":{"temp":15}}})
+        ]);
+    }
+    let request = native(json!({"contents":[{"parts":[
+        {"functionResponse":{"name":"weather","response":{"result":true}}}
+    ]}]})).unwrap();
+    assert_eq!(results(&gemini(&request)), vec![
+        json!({"name":"weather","id":"","response":{"result":true}})
+    ]);
+    let request = decode_request(Protocol::OpenAI, orphan(), None).unwrap();
+    for protocol in OTHER_PROTOCOLS {
+        encode_request(protocol, &request, CANDIDATE).unwrap();
+    }
+}
+
+impl Gateway {
+    async fn database(&self) -> sqlx::SqlitePool {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(self.directory.path().join("gateway.db"));
+        sqlx::SqlitePool::connect_with(options).await.unwrap()
+    }
+
+    async fn assert_settled(&self, status: &str, input: i64, output: i64) {
+        let records = self.state.store.requests().await.unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, status);
+        assert_eq!((records[0].input_tokens, records[0].output_tokens), (input, output));
+        let reservations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM quota_reservations")
+            .fetch_one(&self.database().await)
+            .await
+            .unwrap();
+        assert_eq!(reservations, 0);
+    }
+}
+
+#[tokio::test]
+async fn gemini_name_error_fallback_and_reservation() {
+    for budget in [1, 0] {
+        let gateway = Gateway::new(&[Target::Gemini], budget, Default::default()).await;
+        let mut events = gateway.state.events.subscribe();
+        let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
+        assert_eq!(response.status(), 400);
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], UNRESOLVED);
+        assert!(gateway.hits().is_empty());
+        gateway.assert_settled("invalid", 0, 0).await;
+        let store = &gateway.state.store;
+        let records = store.requests().await.unwrap();
+        let attempts = store.attempts(&records[0].id).await.unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].status, "failed");
+        assert!(attempts[0].error.as_deref().unwrap().ends_with(UNRESOLVED));
+        let finished = std::iter::from_fn(|| events.try_recv().ok())
+            .filter(|domains| domains.as_slice() == sepia_gateway::events::REQUESTS_CHANGED)
+            .count();
+        assert_eq!(finished, 1);
+    }
+
+    let gateway = Gateway::new(&[Target::Gemini, Target::Chat], 1, Default::default()).await;
+    gateway.reply(Json(json!({
+        "id":"reply","model":CANDIDATE,
+        "choices":[{"message":{"role":"assistant","content":"recovered"},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":3,"completion_tokens":2}
+    })));
+    let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"], "recovered");
+    let hits = gateway.hits();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].0, CHAT);
+    gateway.assert_settled("success", 3, 2).await;
+    let store = &gateway.state.store;
+    let records = store.requests().await.unwrap();
+    let attempts = store.attempts(&records[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].status, "failed");
+    assert_eq!(attempts[1].status, "success");
+}
+
+#[tokio::test]
+async fn gemini_conversion_does_not_hide_other_failures() {
+    for budget in [1, 2] {
+        let gateway = Gateway::new(&[Target::Chat, Target::Gemini], budget, Default::default()).await;
+        gateway.reply(StatusCode::BAD_GATEWAY);
+        let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
+        assert_eq!(response.status(), 503);
+        let body = response.json::<Value>().await.unwrap();
+        let message = body["error"]["message"].as_str().unwrap();
+        if budget == 1 {
+            assert!(message.starts_with("attempt budget exhausted"));
+        } else {
+            assert_eq!(message, "all 1 upstream attempt(s) failed");
+            let records = gateway.state.store.requests().await.unwrap();
+            assert!(records[0].errors.iter().any(|error| error.ends_with(UNRESOLVED)));
+        }
+        assert_eq!(gateway.hits().len(), 1);
+        gateway.assert_settled("failed", 0, 0).await;
+    }
+
+    let gateway = Gateway::new(&[Target::Gemini, Target::Chat], 1, Default::default()).await;
+    sqlx::query("UPDATE provider_keys SET disabled = 1 WHERE provider_id IN (SELECT id FROM providers WHERE name = 'candidate-1')")
+        .execute(&gateway.database().await).await.unwrap();
+    let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
+    assert_eq!(response.status(), 503);
+    assert!(gateway.hits().is_empty());
+    gateway.assert_settled("failed", 0, 0).await;
+
+    let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
+    let mut over_limit = orphan();
+    over_limit["max_tokens"] = json!(100_001);
+    let response = gateway.post(CHAT).json(&over_limit).send().await.unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(gateway.hits().is_empty());
+    gateway.assert_settled("quota_denied", 0, 0).await;
+}
+
+#[tokio::test]
+async fn gemini_conversion_settlement_failure_is_internal() {
+    let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
+    sqlx::query("CREATE TRIGGER fail_settle BEFORE DELETE ON quota_reservations
+                 BEGIN SELECT RAISE(ABORT, 'forced settlement failure'); END")
+        .execute(&gateway.database().await).await.unwrap();
+    let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
+    assert_eq!(response.status(), 500);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], "request settlement unavailable");
+    assert!(gateway.hits().is_empty());
+}
+
+#[tokio::test]
+async fn gemini_resolves_names_before_plugin_projection() {
+    let wire = plugin_fallback(CHAT, chat_history()).await;
+    assert_eq!(results(&wire)[0]["name"], "time");
+    let gateway = Gateway::new(&[Target::Plugin], 1, Default::default()).await;
+    let response = gateway.post(CHAT).json(&orphan()).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], UNRESOLVED);
+    assert_eq!(gateway.state.store.plugin_kv_get("native", "fetch").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn cancellation_after_local_conversion_still_wins() {
+    let gateway = Gateway::new(&[Target::Gemini, Target::Chat], 1, Default::default()).await;
+    // Cancel between the first local rejection and the fallback leg.
+    sqlx::query("CREATE TRIGGER cancel_on_rejection AFTER INSERT ON attempts
+                 WHEN NEW.status = 'failed'
+                 BEGIN UPDATE api_responses SET cancel_requested = TRUE; END")
+        .execute(&gateway.database().await).await.unwrap();
+    let response = gateway
+        .post("/v1/responses")
+        .json(&json!({"model":"route","store":true,"input":[
+            {"type":"function_call_output","call_id":"missing","output":"sunny"}
+        ]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 409);
+    assert!(gateway.hits().is_empty());
+    gateway.assert_settled("cancelled", 0, 0).await;
+}

@@ -906,6 +906,8 @@ pub async fn relay(
     guard.observe_completion(state.clone(), request.model.clone(), request.stream);
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
+    let mut conversion: Option<&'static str> = None;
+    let mut other_local_failure = false;
     let mut quota_error = None;
     // Some(remaining) only when the attempt-budget check itself stopped the
     // walk: attempts_used/max_attempts explain why those candidates were never
@@ -932,12 +934,14 @@ pub async fn relay(
                 .iter()
                 .find(|provider| provider.id == *provider_id)
             else {
+                other_local_failure = true;
                 continue;
             };
             if persistent.is_some()
                 && (provider.protocol != ProviderProtocol::OpenAIResponsesOnly
                     || provider.plugin_id.is_some())
             {
+                other_local_failure = true;
                 continue;
             }
             if !state
@@ -946,6 +950,7 @@ pub async fn relay(
                 .await
                 .unwrap_or(false)
             {
+                other_local_failure = true;
                 continue;
             }
             // Unified-channel providers fail over across their addresses; a
@@ -1010,6 +1015,7 @@ pub async fn relay(
                             {
                                 Ok(Some(key)) => key,
                                 Ok(None) => {
+                                    other_local_failure = true;
                                     // A leg with no eligible key (scope miss,
                                     // disabled, cooling) used to be skipped
                                     // without a trace, so the console showed a
@@ -1037,6 +1043,7 @@ pub async fn relay(
                                     continue 'legs;
                                 }
                                 Err(_) => {
+                                    other_local_failure = true;
                                     if last_leg {
                                         continue 'addresses;
                                     }
@@ -1118,6 +1125,11 @@ pub async fn relay(
                         let mut encoded_body = match encoded {
                             Ok(body) => body,
                             Err(message) => {
+                                if let Some(reason) = crate::protocol::client_conversion_reason(&message) {
+                                    conversion.get_or_insert(reason);
+                                } else {
+                                    other_local_failure = true;
+                                }
                                 // Local encoding does not spend an upstream attempt.
                                 // A different protocol can still carry this request.
                                 record_attempt(
@@ -1156,6 +1168,7 @@ pub async fn relay(
                         {
                             Ok(value) => value,
                             Err(message) => {
+                                other_local_failure = true;
                                 record_attempt(
                                     &state,
                                     crate::observability::NewAttempt {
@@ -1941,6 +1954,16 @@ pub async fn relay(
         .await;
         let _ = guard.complete("failed", 0, 0, None).await;
         return error(StatusCode::SERVICE_UNAVAILABLE, message);
+    }
+    if attempts_used == 0 && !other_local_failure && let Some(reason) = conversion {
+        // Quota has already been reserved. Settle it before reporting a client error.
+        if guard.complete("invalid", 0, 0, None).await.is_err() {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request settlement unavailable",
+            );
+        }
+        return error(StatusCode::BAD_REQUEST, reason);
     }
     let _ = guard.complete("failed", 0, 0, None).await;
     // Every candidate that could produce an attempt did so and failed; the

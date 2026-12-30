@@ -286,6 +286,66 @@ pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
     }
     Err("unsupported_feature: non-text content".into())
 }
+
+fn function_response_body(content: &str) -> Value {
+    match serde_json::from_str::<Value>(content) {
+        Ok(value) if value.get("result").is_some() => value,
+        Ok(value) => json!({"result":value}),
+        Err(_) => json!({"result":content}),
+    }
+}
+
+fn function_response_value(call_id: &str, name: &str, content: &str) -> Value {
+    json!({"functionResponse":{
+        "id":call_id, "name":name, "response":function_response_body(content)
+    }})
+}
+
+fn request_contents(request: &ChatRequest) -> Result<Vec<Value>, String> {
+    // None marks an invalid or ambiguous ID. Later calls cannot make it unique.
+    let mut calls: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut contents = Vec::with_capacity(request.messages.len());
+    for message in &request.messages {
+        if message.responses_reasoning.is_some() {
+            continue;
+        }
+        let mut parts = Vec::with_capacity(message.content.len());
+        for block in &message.content {
+            match block {
+                ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => continue,
+                ContentBlock::ToolCall { id, name, .. }
+                    if message.role == Role::Assistant && !id.trim().is_empty() =>
+                {
+                    calls
+                        .entry(id.as_str())
+                        .and_modify(|known| *known = None)
+                        .or_insert_with(|| (!name.trim().is_empty()).then_some(name.as_str()));
+                }
+                ContentBlock::ToolResult {
+                    call_id,
+                    name,
+                    content,
+                    ..
+                } => {
+                    let explicit = name.as_deref().filter(|name| !name.trim().is_empty());
+                    let resolved = match (calls.get(call_id.as_str()).copied(), explicit) {
+                        (Some(Some(known)), None) => known,
+                        (Some(Some(known)), Some(name)) if known == name => known,
+                        (None, Some(name)) => name,
+                        _ => return Err(UNRESOLVED_GEMINI_NAME.into()),
+                    };
+                    parts.push(function_response_value(call_id, resolved, content));
+                    continue;
+                }
+                _ => {}
+            }
+            parts.push(content_block_value(block));
+        }
+        contents.push(json!({"role":gemini_role(message.role), "parts":parts}));
+    }
+    Ok(contents)
+}
+
 pub fn content_block_value(block: &ContentBlock) -> Value {
     match block {
         ContentBlock::Text(text) => json!({"text":text}),
@@ -333,9 +393,10 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             name,
             content,
             ..
-        } => {
-            json!({"functionResponse":{"id":call_id,"name":name,"response":if let Ok(value) = serde_json::from_str::<Value>(content) { if value.get("result").is_some() { value } else { json!({"result":value}) } } else { json!({"result":content}) }}})
-        }
+        } => match name {
+            Some(name) => function_response_value(call_id, name, content),
+            None => json!({"functionResponse":{"id":call_id,"response":function_response_body(content)}}),
+        },
         ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }
@@ -343,6 +404,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if model.is_empty() {
         return Err("upstream model is required".into());
     }
+    let contents = request_contents(request)?;
     let mut config = if request.source_protocol == Protocol::Gemini {
         request.gemini_generation_extra.clone()
     } else {
@@ -361,7 +423,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if !request.stop.is_empty() {
         config.insert("stopSequences".into(), json!(request.stop));
     }
-    let mut value = json!({"contents":request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":gemini_role(message.role),"parts":message.content.iter().filter(|block| !matches!(block, ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>(),"generationConfig":config});
+    let mut value = json!({"contents":contents,"generationConfig":config});
     if let Some(text) = &request.system {
         value["systemInstruction"] = json!({"parts":[{"text":text}]});
     }
@@ -380,7 +442,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     value.as_object_mut().unwrap().extend(
         request
             .non_openai_extensions()
-            .filter(|(key, _)| key != "generationConfig"),
+            .filter(|(key, _)| !matches!(key.as_str(), "generationConfig" | "contents")),
     );
     Ok(value)
 }
