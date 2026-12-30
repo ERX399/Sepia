@@ -468,6 +468,15 @@ test('hidden provider addresses need a correction or explicit removal before sav
   primary.endpoint = 'plugin://adapter'
   assert.equal(providerInput(primary).endpoint, primary.endpoint)
 
+  const single = mapProvider({ ...plugin, endpoint: primary.endpoint, endpoints: [
+    { id: 21, endpoint: '', endpoint_requires_edit: true },
+  ] })
+  const retained = single.endpoints[0]
+  retained.endpoint = primary.endpoint
+  assert.equal(providerInput(single).endpoints[0].endpoint_requires_edit, true)
+  retained.endpoint = '  '
+  assert.throws(() => providerInput(single), /saved address was hidden/)
+
   const provider = mapProvider({ ...remoteProvider, mode: 'unified', endpoints: [
     { id: 21, endpoint: remoteProvider.endpoint },
     { id: 23, endpoint: '', endpoint_requires_edit: true },

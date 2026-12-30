@@ -307,9 +307,11 @@ function rewriteWire(source: RewriteSource): WireRewrite {
     param_defaults: (source.paramDefaults || []).map(({ field, value }) => ({ field, value })),
   }
 }
+export function needsEndpointEdit(entry: { endpoint: string; endpointRequiresEdit?: boolean }) {
+  return entry.endpointRequiresEdit && !entry.endpoint.trim()
+}
 export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] = [], removedKeyIds?: number[]) {
-  if ((provider.endpointRequiresEdit && !provider.endpoint.trim()) ||
-      provider.endpoints.some((entry) => entry.endpointRequiresEdit && !entry.endpoint.trim())) {
+  if (needsEndpointEdit(provider) || provider.endpoints.some(needsEndpointEdit)) {
     throw new Error(translate(translations, browserLanguage() ?? 'English', 'endpointRequiresEdit'))
   }
   // Stored-key edits with a new value replace that row in place and travel
@@ -352,11 +354,16 @@ export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] 
   const active = provider.mode === 'unified' ? provider.endpoints : provider.endpoints.slice(0, 1)
   const endpoints = active.map((entry) => {
     const enteredKeys = entered.filter((key) => key.endpointId === entry.id)
-    return { id: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint, secrets: enteredKeys.map((key) => key.value.trim()), key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })) }
+    return {
+      id: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint,
+      ...(entry.endpointRequiresEdit ? { endpoint_requires_edit: true } : {}),
+      secrets: enteredKeys.map((key) => key.value.trim()),
+      key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })),
+    }
   })
   // On PUT, top-level scopes apply to every address with a matching key.
   const keyModels = removedKeyIds !== undefined && endpoints.length > 1 ? [] : endpoints[0]?.key_models || []
-  return { ...base, endpoint: endpoints[0]?.endpoint || provider.endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: keyModels, endpoints }
+  return { ...base, endpoint: endpoints[0].endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: keyModels, endpoints }
 }
 // Scope edits of already-stored keys are matched by stored key id, never by
 // draft position: adding or removing keys shifts positions and would otherwise

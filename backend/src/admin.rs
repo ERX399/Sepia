@@ -206,7 +206,8 @@ pub struct ProviderInput {
     proxy_pool_id: Option<Option<i64>>,
     #[serde(default = "default_mode")]
     mode: String,
-    /// Ordered addresses with optional stable identities, also used for single mode.
+    /// When supplied, the first address takes precedence over the legacy
+    /// top-level endpoint for both discovery and storage, even in single mode.
     #[serde(default)]
     endpoints: Vec<ProviderEndpointInput>,
     /// Built-in outbound request rewriting (headers/params/prompt/defaults).
@@ -2589,16 +2590,7 @@ async fn update_provider(
             );
         }
         endpoint = input.endpoints[0].endpoint.trim().to_string();
-        // A blank plugin address is normally valid, but must not overwrite
-        // an address hidden from the editor.
-        if endpoint.is_empty()
-            && (input.endpoints[0].endpoint_requires_edit
-                || crate::updates::validate_provider_endpoint(
-                    &existing.endpoint,
-                    existing.plugin_id.as_deref(),
-                )
-                .is_err())
-        {
+        if endpoint.is_empty() && input.endpoints[0].endpoint_requires_edit {
             return error(
                 StatusCode::BAD_REQUEST,
                 "provider endpoint requires editing",
@@ -3284,14 +3276,22 @@ async fn resolve_test_target(
         provider.plugin_id = input.plugin_id;
     }
     if let Some(endpoint) = endpoint_override {
-        crate::updates::validate_provider_endpoint(&endpoint, provider.plugin_id.as_deref())
-            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
         provider.endpoint = endpoint;
     }
     if let Some(binding) = input.proxy_pool_id {
         provider.proxy_pool_id = binding;
     }
+    // Validate the effective target, including a stored fallback. A draft
+    // override can still be tested while the stored address needs repair.
+    let validate_target = |provider: &crate::Provider| {
+        crate::updates::validate_provider_endpoint(
+            &provider.endpoint,
+            provider.plugin_id.as_deref(),
+        )
+        .map_err(|message| (StatusCode::BAD_REQUEST, message))
+    };
     if let Some(secret) = input.secret.filter(|secret| !secret.trim().is_empty()) {
+        validate_target(&provider)?;
         return Ok((provider, secret));
     }
     let addresses = state
@@ -3344,6 +3344,7 @@ async fn resolve_test_target(
             provider.endpoint = address.endpoint.clone();
         }
     }
+    validate_target(&provider)?;
     let secret = state
         .store
         .upstream_key_by_id(provider.id, key.id, &state.keys)

@@ -1904,6 +1904,39 @@ impl Store {
         }
         self.check_provider_group(id, input.group).await?;
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        if let Some(entry) = endpoints.and_then(|entries| entries.first())
+            && entry.endpoint.trim().is_empty()
+        {
+            // Only a single plugin address may be blank. Check the original
+            // binding and the retained row before either is overwritten,
+            // even when the client omitted the editor's redaction flag.
+            let rows = sqlx::query(
+                "SELECT p.endpoint AS primary_endpoint, p.plugin_id, e.id AS endpoint_id, e.endpoint
+                 FROM providers p LEFT JOIN provider_endpoints e ON e.provider_id = p.id
+                 WHERE p.id = ? ORDER BY e.position, e.id",
+            )
+            .bind(id)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let first = rows.first().ok_or("provider not found")?;
+            let plugin: Option<String> = first.get("plugin_id");
+            let retained = match entry.id {
+                Some(Some(id)) => rows
+                    .iter()
+                    .find(|row| row.get::<Option<i64>, _>("endpoint_id") == Some(id)),
+                Some(None) => None,
+                None => Some(first),
+            };
+            let primary: String = first.get("primary_endpoint");
+            let address = retained.and_then(|row| row.get::<Option<String>, _>("endpoint"));
+            for original in std::iter::once(primary).chain(address) {
+                if crate::updates::validate_provider_endpoint(&original, plugin.as_deref()).is_err()
+                {
+                    return Err("provider endpoint requires editing".into());
+                }
+            }
+        }
         Self::update_provider_tx(&mut tx, input).await?;
         for key_id in key_updates
             .iter()
