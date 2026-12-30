@@ -1255,7 +1255,9 @@ mod usage_rollup_tests {
             .usage_for("custom", "model", Some(&from), Some(&to), None)
             .await
             .unwrap();
-        assert_eq!(usage["totals"]["requests"], count);
+        // This fixture has only successful and pending requests. Model usage
+        // counts successes, while analytics includes the pending request too.
+        assert_eq!(usage["totals"]["requests"], count - pending);
         assert_eq!(usage["totals"]["cost_micros"], cost);
         let totals = store
             .analytics_for("custom", Some(&from), Some(&to), None)
