@@ -43,3 +43,18 @@ export async function mountProbe(t, read) {
   await render()
   return { current: () => current, render, unmount }
 }
+
+// JSX descriptors let tests drive the component's own buttons without
+// rendering its child widgets. The section heading takes its action as a prop.
+const element = (type, props) => ({ type, props })
+export const jsxRuntime = { jsx: element, jsxs: element }
+
+export function nodes(tree) {
+  if (Array.isArray(tree)) return tree.flatMap(nodes)
+  if (!tree?.props) return []
+  return [tree, ...nodes(tree.props.children), ...nodes(tree.props.action)]
+}
+
+export function label(tree) {
+  return nodes(tree).flatMap(({ props }) => [props.children].flat()).filter(child => typeof child === 'string').join(' ')
+}

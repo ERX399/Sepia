@@ -1351,6 +1351,7 @@ export const translations = {
   plazaSyncWriting: ['Saving the model catalog…', '正在写入模型目录…', 'モデルカタログを保存中…'],
   plazaSyncCancel: ['Cancel sync', '取消同步', '同期をキャンセル'],
   plazaSyncCancelled: ['Model data sync cancelled; the catalog was left unchanged.', '已取消模型数据同步，目录未更改。', 'モデルデータの同期をキャンセルしました。カタログは変更されていません。'],
+  plazaSyncRefreshFailed: ['Model data was saved, but providers and routes could not be refreshed.', '模型数据已保存，但供应商和路由列表刷新失败。', 'モデルデータを保存しましたが、プロバイダーとルートの一覧を更新できませんでした。'],
   plazaSyncFailed: ['Model data sync failed', '模型数据同步失败', 'モデルデータの同期に失敗しました'],
   plazaSyncSourcePending: ['{source}: waiting', '{source}：等待中', '{source}：待機中'],
   plazaSyncSourceDone: ['{source} ✓', '{source} ✓', '{source} ✓'],
