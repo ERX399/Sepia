@@ -1110,7 +1110,7 @@ async fn forward(
         eprintln!("set_request_route failed for {request_id}: {cause}");
     }
     if let Err(message) = guard.reserve(client.id, input_estimate, 1024).await {
-        if message.contains("quota") || message.contains("pricing") {
+        if crate::quota::is_quota_denial(&message) {
             guard.reject("quota_denied").await;
             return error(StatusCode::TOO_MANY_REQUESTS, message);
         }
@@ -1250,7 +1250,7 @@ async fn forward(
                     {
                         Ok(pricing) => pricing,
                         Err(message) => {
-                            if message.contains("quota") || message.contains("pricing") {
+                            if crate::quota::is_quota_denial(&message) {
                                 quota_error = Some(message);
                                 continue 'candidates;
                             }

@@ -222,8 +222,13 @@ pub async fn realtime_upgrade(
         .set_request_route(&request_id, &route.slug)
         .await;
     if let Err(message) = guard.reserve(client.id, 1, 1).await {
-        guard.reject("quota_denied").await;
-        return error(StatusCode::TOO_MANY_REQUESTS, message);
+        if crate::quota::is_quota_denial(&message) {
+            guard.reject("quota_denied").await;
+            return error(StatusCode::TOO_MANY_REQUESTS, message);
+        }
+        eprintln!("realtime quota reservation failed for {request_id}: {message}");
+        guard.reject("failed").await;
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "quota unavailable");
     }
     let session_id = uuid::Uuid::new_v4().to_string();
     if state

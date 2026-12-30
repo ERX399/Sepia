@@ -10,6 +10,23 @@ pub(crate) const PRICED_GATE: &str = "input_price_micros > 0 AND output_price_mi
 /// pricing for them. Never let edits to the catalog change historical counts.
 pub(crate) const PRICED_EXISTS: &str = "r.status = 'success' AND COALESCE(r.priced, CASE WHEN r.cost_micros > 0 THEN 1 ELSE 0 END) = 1";
 
+/// Whether a quota reservation failed because the client hit a quota or
+/// pricing limit, rather than because the quota store itself failed.
+///
+/// Reservation errors are plain strings, and database errors often mention
+/// quota tables or columns (for example `no such table: quota_usage`), so the
+/// decision matches the known denial messages exactly instead of searching
+/// for substrings.
+pub(crate) fn is_quota_denial(message: &str) -> bool {
+    matches!(
+        message,
+        "quota exceeded"
+            | "amount quota exceeded"
+            | "model quota exceeded"
+            | "amount quota requires model pricing"
+    )
+}
+
 async fn check_model_quota(
     connection: &mut crate::database::DatabaseTransaction<'_>,
     key_id: i64,

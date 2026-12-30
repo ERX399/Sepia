@@ -896,7 +896,7 @@ pub async fn relay(
         )
         .await
     {
-        if message.contains("quota") || message.contains("pricing") {
+        if crate::quota::is_quota_denial(&message) {
             guard.reject("quota_denied").await;
             return error(StatusCode::TOO_MANY_REQUESTS, message);
         }
@@ -1052,7 +1052,7 @@ pub async fn relay(
                         {
                             Ok(pricing) => pricing,
                             Err(message) => {
-                                if message.contains("quota") || message.contains("pricing") {
+                                if crate::quota::is_quota_denial(&message) {
                                     quota_error = Some(message);
                                     continue 'candidates;
                                 }
