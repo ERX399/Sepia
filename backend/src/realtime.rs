@@ -604,15 +604,16 @@ impl<'a> Forwarding<'a> {
                 if source.received(pong) {
                     continue;
                 }
-                if let Message::Ping(payload) = &message {
-                    // Register before send: a reply may arrive during flush.
-                    target.forwarding_ping(payload);
-                }
                 (message, false)
             };
             let bytes = message.len();
             let metadata = (!probe).then(|| frame_metadata(&message));
             source.pause();
+            if !probe && let Message::Ping(payload) = &message {
+                // Keep the source paused while waiting for space. Register
+                // before sending because the reply can arrive during flush.
+                target.forwarding_ping(payload).await;
+            }
             *writing = true;
             match timeout(self.limits.write, sink.send(message)).await {
                 Ok(Ok(())) => *writing = false,

@@ -2,6 +2,7 @@
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use std::{
+    collections::HashSet,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -57,12 +58,15 @@ pub(super) struct RealtimeLimits {
     pub write: Duration,
 }
 
+// At most 32 distinct WebSocket Ping payloads (4,000 bytes) per pending probe.
+const MAX_FORWARDED_PINGS: usize = 32;
+
 enum Phase {
     Idle(Instant),
     Sending,
     Waiting {
         deadline: Instant,
-        forwarded_ping: Option<Bytes>,
+        forwarded_pings: HashSet<Bytes>,
     },
 }
 
@@ -116,17 +120,28 @@ impl PeerLiveness {
         if matches!(self.phase, Phase::Sending) {
             self.phase = Phase::Waiting {
                 deadline: now + self.limits.grace,
-                forwarded_ping: None,
+                forwarded_pings: HashSet::new(),
             };
         }
     }
 
-    fn forwarding_ping(&mut self, payload: &[u8]) {
-        // RFC 6455 §5.5.3 permits replying only to the most recent Ping.
-        // Sending another Ping must never extend our original deadline.
-        if let Phase::Waiting { forwarded_ping, .. } = &mut self.phase {
-            *forwarded_ping = Some(Bytes::copy_from_slice(payload));
+    fn try_register_ping(&mut self, payload: &[u8]) -> bool {
+        // RFC 6455 §5.5.3 allows a peer to answer only the latest Ping it
+        // has seen. Earlier replies can still be in flight when we send more.
+        let Phase::Waiting {
+            forwarded_pings, ..
+        } = &mut self.phase
+        else {
+            return true;
+        };
+        if forwarded_pings.contains(payload) {
+            return true;
         }
+        if forwarded_pings.len() == MAX_FORWARDED_PINGS {
+            return false;
+        }
+        forwarded_pings.insert(Bytes::copy_from_slice(payload));
+        true
     }
 
     // Consume our replies locally, including duplicates from older probes.
@@ -143,7 +158,7 @@ impl PeerLiveness {
                 }
             } else if !matches!(
                 &self.phase,
-                Phase::Waiting { forwarded_ping: Some(ping), .. } if ping.as_ref() == payload
+                Phase::Waiting { forwarded_pings, .. } if forwarded_pings.contains(payload)
             ) {
                 return false;
             }
@@ -189,8 +204,19 @@ impl Heartbeat {
             .send_modify(|state| state.on_probe_flushed(Instant::now()));
     }
 
-    pub fn forwarding_ping(&self, payload: &[u8]) {
-        self.0.send_modify(|state| state.forwarding_ping(payload));
+    pub async fn forwarding_ping(&self, payload: &[u8]) {
+        let mut ready = false;
+        self.0
+            .send_modify(|state| ready = state.try_register_ping(payload));
+        if !ready {
+            // Only this writer can start the next probe. Wait for the reader
+            // to clear this one without evicting a reply or moving its deadline.
+            let _ = self
+                .0
+                .subscribe()
+                .wait_for(|state| matches!(state.phase, Phase::Idle(_)))
+                .await;
+        }
     }
 
     fn read_progress(&self) {
@@ -304,8 +330,8 @@ mod tests {
         let due = start + LIMITS.probe_after;
         let probe = peer.begin_probe(due).unwrap();
         peer.on_probe_flushed(due);
-        peer.forwarding_ping(b"first");
-        peer.forwarding_ping(b"last");
+        assert!(peer.try_register_ping(b"first"));
+        assert!(peer.try_register_ping(b"last"));
         let reply = due + Duration::from_secs(2);
         assert!(!peer.on_receive(Some(b"other"), reply));
         assert_eq!(peer.expires_at(), Some(due + LIMITS.grace));
@@ -320,6 +346,55 @@ mod tests {
         peer.on_probe_flushed(next);
         assert!(!peer.on_receive(Some(b"last"), next));
         assert_eq!(peer.expires_at(), Some(next + LIMITS.grace));
+    }
+
+    #[test]
+    fn delayed_reply_to_an_earlier_ping_clears_only_the_current_probe() {
+        let start = Instant::now();
+        let mut peer = PeerLiveness::new(LIMITS, start);
+        let due = start + LIMITS.probe_after;
+        peer.begin_probe(due).unwrap();
+        peer.on_probe_flushed(due);
+        assert!(peer.try_register_ping(b"A"));
+        assert!(peer.try_register_ping(b"B"));
+
+        let reply = due + Duration::from_millis(1500);
+        assert!(!peer.on_receive(Some(b"A"), reply));
+        let next = reply + LIMITS.probe_after;
+        assert_eq!(peer.probe_due(), Some(next));
+        assert!(peer.try_register_ping(b"C"));
+        assert!(!peer.on_receive(Some(b"B"), reply + Duration::from_secs(1)));
+        assert_eq!(peer.probe_due(), Some(next));
+
+        peer.begin_probe(next).unwrap();
+        peer.on_probe_flushed(next);
+        assert!(!peer.on_receive(Some(b"B"), next));
+        assert!(!peer.on_receive(Some(b"C"), next));
+        assert_eq!(peer.expires_at(), Some(next + LIMITS.grace));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_ping_set_preserves_the_first_reply_and_the_deadline() {
+        let heartbeat = Heartbeat::new(LIMITS);
+        heartbeat.probe_due().await;
+        heartbeat.begin_probe().unwrap();
+        heartbeat.flushed();
+        let deadline = Instant::now() + LIMITS.grace;
+        advance(LIMITS.grace / 2).await;
+        for n in 0..MAX_FORWARDED_PINGS {
+            heartbeat.forwarding_ping(&n.to_be_bytes()).await;
+        }
+        let first = 0usize.to_be_bytes();
+        assert!(futures_util::poll!(Box::pin(heartbeat.forwarding_ping(&first))).is_ready());
+        let pending = heartbeat.forwarding_ping(b"extra");
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert!(!heartbeat.received(Some(b"extra")));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(heartbeat.0.borrow().expires_at(), Some(deadline));
+        assert!(!heartbeat.received(Some(&first)));
+        assert!(futures_util::poll!(&mut pending).is_ready());
+        assert!(heartbeat.0.borrow().expires_at().is_none());
     }
 
     #[test]
