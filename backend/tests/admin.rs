@@ -3447,7 +3447,19 @@ async fn provider_address_projection_is_read_only_and_requires_correction() {
     }
     // Explicitly dropping the hidden row still permits a blank plugin address.
     input["endpoints"] = json!([{"id":second, "endpoint":""}]);
-    assert_eq!(put(&input).send().await.unwrap().status(), 200);
+    // The save must wait for a concurrent writer before reading the retained row.
+    let mut writer = pool.begin().await.unwrap();
+    sqlx::query("UPDATE provider_endpoints SET endpoint = ? WHERE id = ?")
+        .bind(plugin)
+        .bind(second)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    let (response, ()) = tokio::join!(put(&input).send(), async {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        writer.commit().await.unwrap();
+    });
+    assert_eq!(response.unwrap().status(), 200);
     let remaining = store.provider_endpoints(id).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert!(remaining[0].id == second && remaining[0].endpoint.is_empty());

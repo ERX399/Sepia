@@ -1903,7 +1903,13 @@ impl Store {
             }
         }
         self.check_provider_group(id, input.group).await?;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        // Reserve the SQLite writer before checking the original addresses so
+        // a concurrent commit cannot invalidate the snapshot before UPDATE.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
         if let Some(entry) = endpoints.and_then(|entries| entries.first())
             && entry.endpoint.trim().is_empty()
         {
