@@ -308,6 +308,77 @@ async fn persistent_reasoning_polls_native_background_and_replays_native_output(
 }
 
 #[tokio::test]
+async fn tool_arguments_survive_stored_native_previous_response() {
+    use axum::Json;
+
+    fn calls() -> Value {
+        json!([
+            {"type":"function_call","call_id":"a","name":"first"},
+            {"type":"function_call","call_id":"b","name":"second","arguments":null},
+            {"type":"function_call","call_id":"c","name":"third","arguments":{"x":1}},
+            {"type":"function_call","call_id":"d","name":"fourth","arguments":"{}"}
+        ])
+    }
+
+    let upstream = serve(Router::new().route(
+        "/v1/responses",
+        post(|Json(body): Json<Value>| async move {
+            let output = if body["input"] == "start" {
+                calls()
+            } else {
+                let input = body["input"].as_array().unwrap();
+                assert_eq!(input.len(), 9);
+                assert_eq!(&input[1..5], calls().as_array().unwrap());
+                for (call, result) in input[1..5].iter().zip(&input[5..]) {
+                    assert_eq!(result["call_id"], call["call_id"]);
+                    assert_eq!(result["type"], "function_call_output");
+                }
+                json!([{"type":"message","role":"assistant",
+                    "content":[{"type":"output_text","text":"continued"}]}])
+            };
+            Json(json!({"id":"resp_native","status":"completed","output":output}))
+        }),
+    ))
+    .await;
+    let (store, key, _directory) = store_with_route(
+        "native-calls.db",
+        ProviderProtocol::OpenAIResponsesOnly,
+        upstream,
+    )
+    .await;
+    let address = gateway(&store).await;
+    let client = reqwest::Client::new();
+    let send = async |body: &Value| -> Value {
+        client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    };
+    let mut body = json!({
+        "model":"chat","input":"start","tools":[{"type":"clock"}],
+        "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}
+    });
+    let first = send(&body).await;
+    assert_eq!(first["output"], calls());
+    body["previous_response_id"] = first["id"].clone();
+    body["input"] = Value::Array(
+        ["a", "b", "c", "d"]
+            .map(|id| json!({"type":"function_call_output","call_id":id,"output":"ok"}))
+            .into(),
+    );
+    let second = send(&body).await;
+    assert_eq!(second["output"][0]["content"][0]["text"], "continued");
+}
+
+#[tokio::test]
 async fn persistent_privacy_redacts_the_logged_and_sent_input_and_rechecks_history() {
     use axum::Json;
     let sent = Arc::new(Mutex::new(Vec::new()));

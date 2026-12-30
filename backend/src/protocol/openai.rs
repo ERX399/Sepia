@@ -175,7 +175,20 @@ fn tool_arguments(value: &Value) -> Result<String, String> {
     }
 }
 
-fn tool_call(value: &Value) -> Result<ContentBlock, String> {
+// Replayed client history accepts arbitrary JSON, including explicit null.
+fn history_tool_call(value: &Value) -> Result<ContentBlock, String> {
+    tool_call(value, |arguments| {
+        Ok(match arguments {
+            Value::String(raw) => raw.clone(),
+            other => other.to_string(),
+        })
+    })
+}
+
+fn tool_call(
+    value: &Value,
+    parse_arguments: fn(&Value) -> Result<String, String>,
+) -> Result<ContentBlock, String> {
     let call = object(value)?;
     let function = object(
         call.get("function")
@@ -186,7 +199,7 @@ fn tool_call(value: &Value) -> Result<ContentBlock, String> {
         id: call.get("id").and_then(Value::as_str).unwrap_or("").into(),
         name: text(function.get("name"))?,
         arguments: match function.get("arguments") {
-            Some(value) => tool_arguments(value)?,
+            Some(value) => parse_arguments(value)?,
             None => "{}".into(),
         },
     })
@@ -267,13 +280,13 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .into_iter()
             .flatten()
         {
-            content.push(tool_call(call)?);
+            content.push(history_tool_call(call)?);
         }
         if let Some(call) = message
             .get("function_call")
             .filter(|value| !value.is_null())
         {
-            content.push(tool_call(call)?);
+            content.push(history_tool_call(call)?);
         }
         if role == Role::Tool {
             content = vec![ContentBlock::ToolResult {
@@ -597,13 +610,13 @@ pub fn decode_response(value: Value) -> Result<ChatResponse, String> {
         .into_iter()
         .flatten()
     {
-        content.push(tool_call(call)?);
+        content.push(tool_call(call, tool_arguments)?);
     }
     if let Some(call) = message
         .get("function_call")
         .filter(|value| !value.is_null())
     {
-        content.push(tool_call(call)?);
+        content.push(tool_call(call, tool_arguments)?);
     }
     let (input_tokens, output_tokens) = usage(root, "prompt_tokens", "completion_tokens")?;
     let mut response = ChatResponse::from_content(

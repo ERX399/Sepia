@@ -1018,6 +1018,73 @@ fn chat_stream_calls_merge_metadata_and_buffer_by_sparse_index() {
 }
 
 #[test]
+fn tool_arguments_chat_history_accepts_legacy_values_but_upstream_is_strict() {
+    for (arguments, expected, allowed_upstream) in [
+        (None, "{}", true),
+        (Some(json!(null)), "null", false),
+        (Some(json!({"x":1})), r#"{"x":1}"#, true),
+        (Some(json!(r#"{ "x": 1 }"#)), r#"{ "x": 1 }"#, true),
+        (Some(json!([1])), "[1]", false),
+        (Some(json!(false)), "false", false),
+        (Some(json!(42)), "42", false),
+    ] {
+        let mut call = json!({"id":"c","type":"function","function":{"name":"f"}});
+        if let Some(value) = arguments {
+            call["function"]["arguments"] = value;
+        }
+        let message = json!({"role":"assistant","tool_calls":[call]});
+        let request = decode_request(
+            Protocol::OpenAI,
+            json!({"model":"chat","messages":[message]}),
+            None,
+        )
+        .unwrap();
+        let block = ContentBlock::ToolCall {
+            id: "c".into(),
+            name: "f".into(),
+            arguments: expected.into(),
+        };
+        assert_eq!(
+            request.messages[0].content.as_slice(),
+            std::slice::from_ref(&block)
+        );
+
+        let response = decode_response(Protocol::OpenAI, json!({"choices":[{"message":message}]}));
+        if allowed_upstream {
+            assert_eq!(response.unwrap().content, [block]);
+        } else {
+            assert!(response.unwrap_err().contains("tool arguments"));
+        }
+    }
+}
+
+#[test]
+fn tool_arguments_responses_history_distinguishes_missing_from_null() {
+    for (arguments, expected) in [
+        (None, "{}"),
+        (Some(json!(null)), "null"),
+        (Some(json!({"x":1})), r#"{"x":1}"#),
+        (Some(json!(r#"{ "x": 1 }"#)), r#"{ "x": 1 }"#),
+    ] {
+        let mut item = json!({"type":"function_call","call_id":"c","name":"f"});
+        if let Some(value) = arguments {
+            item["arguments"] = value;
+        }
+        let request = sepia_gateway::responses::decode_request(json!({
+            "model":"chat","input":[item]
+        }))
+        .unwrap();
+        let chat = encode_request(Protocol::OpenAI, &request, "upstream").unwrap();
+        let call = &chat["messages"][0]["tool_calls"][0];
+        assert_eq!(call["id"], "c");
+        assert_eq!(call["function"], json!({"name":"f","arguments":expected}));
+        let native = encode_request(Protocol::OpenAIResponses, &request, "upstream").unwrap();
+        item["arguments"] = expected.into();
+        assert_eq!(native["input"][0], item);
+    }
+}
+
+#[test]
 fn chat_stream_calls_object_snapshot_matches_json_and_replays_once() {
     for arguments in [json!({}), json!({"x":[1,{"s":"中文"}]})] {
         let call = json!({"id":"c","function":{"name":"f","arguments":arguments}});

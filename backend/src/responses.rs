@@ -194,7 +194,13 @@ pub fn decode_request_with_context(value: Value) -> Result<(ChatRequest, Respons
                             .get("call_id")
                             .and_then(Value::as_str)
                             .ok_or("function_call call_id is required")?;
-                        messages.push(json!({"role":"assistant","content":null,"tool_calls":[{"id":call_id,"type":"function","function":{"name":item.get("name"),"arguments":item.get("arguments")}}]}));
+                        let mut function = json!({"name":item.get("name")});
+                        if let Some(arguments) = item.get("arguments") {
+                            function["arguments"] = arguments.clone();
+                        }
+                        messages.push(json!({"role":"assistant","content":null,"tool_calls":[
+                            {"id":call_id,"type":"function","function":function}
+                        ]}));
                     }
                     "function_call_output" => {
                         let call_id = item
