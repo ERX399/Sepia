@@ -13,10 +13,8 @@ use base64::Engine;
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId};
-use russh_sftp::protocol::{
-    Attrs, Data, FileAttributes, Handle, Name, OpenFlags, Packet, SftpHandle, SftpString, Status,
-    StatusCode as SftpCode, Version,
-};
+#[path = "support/sftp_fixture.rs"]
+mod sftp_fixture;
 use sepia_gateway::{
     KeyStore, Store,
     backup::{self, BackupConfig},
@@ -24,6 +22,7 @@ use sepia_gateway::{
     store::UserRole,
 };
 use serde_json::{Value, json};
+use sftp_fixture::{MemorySftp, SftpStore};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -1073,12 +1072,6 @@ async fn a_remote_backup_is_fetched_from_the_first_destination_holding_it() {
 // SFTP: an in-process SSH server with an in-memory SFTP filesystem
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct SftpStore {
-    files: HashMap<String, Vec<u8>>,
-    directories: HashSet<String>,
-}
-
 #[derive(Clone)]
 struct SshServer {
     store: Arc<Mutex<SftpStore>>,
@@ -1139,238 +1132,11 @@ impl russh::server::Handler for SshSession {
             return session.channel_failure(channel_id);
         }
         session.channel_success(channel_id)?;
-        russh_sftp::server::run(
-            channel.into_stream(),
-            MemorySftp {
-                store: self.store.clone(),
-                handles: HashMap::new(),
-                next_handle: 0,
-            },
-        )
-        .await;
+        russh_sftp::server::run(channel.into_stream(), MemorySftp::new(self.store.clone())).await;
         Ok(())
     }
 }
 
-#[derive(Clone)]
-enum OpenFile {
-    Read { path: String },
-    Write { path: String, data: Vec<u8> },
-}
-
-/// An SFTP server over the shared in-memory store. A file may only be created
-/// inside a directory the server knows, so the gateway's "create the missing
-/// directory and retry" path is exercised for real.
-struct MemorySftp {
-    store: Arc<Mutex<SftpStore>>,
-    handles: HashMap<Vec<u8>, OpenFile>,
-    next_handle: u32,
-}
-
-fn parent(path: &str) -> &str {
-    path.rsplit_once('/')
-        .map(|(parent, _)| parent)
-        .unwrap_or("")
-}
-
-fn ok(id: u32) -> Status {
-    Status {
-        id,
-        status_code: SftpCode::Ok,
-        error_message: "Ok".to_string(),
-        language_tag: "en-US".to_string(),
-    }
-}
-
-fn size(id: u32, size: u64) -> Attrs {
-    Attrs {
-        id,
-        attrs: FileAttributes {
-            size: Some(size),
-            ..Default::default()
-        },
-    }
-}
-
-/// One length-prefixed string of an `extended` request, and what follows it.
-fn take_string(bytes: &[u8]) -> Option<(&[u8], String)> {
-    let length = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
-    let text = bytes.get(4..4 + length)?;
-    Some((
-        &bytes[4 + length..],
-        String::from_utf8_lossy(text).into_owned(),
-    ))
-}
-
-/// The two length-prefixed strings a `posix-rename` request carries.
-fn extended_strings(data: &[u8]) -> Option<(String, String)> {
-    let (rest, first) = take_string(data)?;
-    let (_, second) = take_string(rest)?;
-    Some((first, second))
-}
-
-impl russh_sftp::server::Handler for MemorySftp {
-    type Error = SftpCode;
-
-    fn unimplemented(&self) -> Self::Error {
-        SftpCode::OpUnsupported
-    }
-
-    async fn init(
-        &mut self,
-        _version: u32,
-        _extensions: HashMap<String, String>,
-    ) -> Result<Version, Self::Error> {
-        let mut version = Version::new();
-        version
-            .extensions
-            .insert("posix-rename@openssh.com".to_string(), "1".to_string());
-        Ok(version)
-    }
-
-    async fn open(
-        &mut self,
-        id: u32,
-        filename: SftpString,
-        pflags: OpenFlags,
-        _attrs: FileAttributes,
-    ) -> Result<Handle, Self::Error> {
-        let path = filename.to_string();
-        let file = if pflags.contains(OpenFlags::WRITE) {
-            if !self.store.lock().await.directories.contains(parent(&path)) {
-                return Err(SftpCode::NoSuchFile);
-            }
-            OpenFile::Write {
-                path,
-                data: Vec::new(),
-            }
-        } else {
-            if !self.store.lock().await.files.contains_key(&path) {
-                return Err(SftpCode::NoSuchFile);
-            }
-            OpenFile::Read { path }
-        };
-        self.next_handle += 1;
-        let handle = self.next_handle.to_be_bytes().to_vec();
-        self.handles.insert(handle.clone(), file);
-        Ok(Handle {
-            id,
-            handle: SftpHandle::from(handle),
-        })
-    }
-
-    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
-        if let Some(OpenFile::Write { path, data }) = self.handles.remove(handle.as_bytes()) {
-            self.store.lock().await.files.insert(path, data);
-        }
-        Ok(ok(id))
-    }
-
-    async fn read(
-        &mut self,
-        id: u32,
-        handle: SftpHandle,
-        offset: u64,
-        len: u32,
-    ) -> Result<Data, Self::Error> {
-        let Some(OpenFile::Read { path }) = self.handles.get(handle.as_bytes()) else {
-            return Err(SftpCode::Failure);
-        };
-        let store = self.store.lock().await;
-        let Some(bytes) = store.files.get(path) else {
-            return Err(SftpCode::NoSuchFile);
-        };
-        if offset >= bytes.len() as u64 {
-            return Err(SftpCode::Eof);
-        }
-        let end = (offset + len as u64).min(bytes.len() as u64) as usize;
-        Ok(Data {
-            id,
-            data: bytes[offset as usize..end].to_vec(),
-        })
-    }
-
-    async fn write(
-        &mut self,
-        id: u32,
-        handle: SftpHandle,
-        offset: u64,
-        data: Vec<u8>,
-    ) -> Result<Status, Self::Error> {
-        let Some(OpenFile::Write { data: buffer, .. }) = self.handles.get_mut(handle.as_bytes())
-        else {
-            return Err(SftpCode::Failure);
-        };
-        let end = offset as usize + data.len();
-        if buffer.len() < end {
-            buffer.resize(end, 0);
-        }
-        buffer[offset as usize..end].copy_from_slice(&data);
-        Ok(ok(id))
-    }
-
-    async fn stat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
-        match self.store.lock().await.files.get(&path.to_string()) {
-            Some(bytes) => Ok(size(id, bytes.len() as u64)),
-            None => Err(SftpCode::NoSuchFile),
-        }
-    }
-
-    async fn mkdir(
-        &mut self,
-        id: u32,
-        path: SftpString,
-        _attrs: FileAttributes,
-    ) -> Result<Status, Self::Error> {
-        self.store.lock().await.directories.insert(path.to_string());
-        Ok(ok(id))
-    }
-
-    async fn rename(
-        &mut self,
-        id: u32,
-        oldpath: SftpString,
-        newpath: SftpString,
-    ) -> Result<Status, Self::Error> {
-        let mut store = self.store.lock().await;
-        match store.files.remove(&oldpath.to_string()) {
-            Some(bytes) => {
-                store.files.insert(newpath.to_string(), bytes);
-                Ok(ok(id))
-            }
-            None => Err(SftpCode::NoSuchFile),
-        }
-    }
-
-    async fn remove(&mut self, id: u32, filename: SftpString) -> Result<Status, Self::Error> {
-        self.store.lock().await.files.remove(&filename.to_string());
-        Ok(ok(id))
-    }
-
-    async fn realpath(&mut self, id: u32, path: SftpString) -> Result<Name, Self::Error> {
-        Ok(Name {
-            id,
-            files: vec![russh_sftp::protocol::File::dummy(path)],
-        })
-    }
-
-    async fn extended(
-        &mut self,
-        id: u32,
-        request: String,
-        data: Vec<u8>,
-    ) -> Result<Packet, Self::Error> {
-        if request != "posix-rename@openssh.com" {
-            return Err(SftpCode::OpUnsupported);
-        }
-        let (oldpath, newpath) = extended_strings(&data).ok_or(SftpCode::BadMessage)?;
-        self.rename(id, SftpString::from(oldpath), SftpString::from(newpath))
-            .await
-            .map(Packet::Status)
-    }
-}
-
-/// An SSH server on a loopback port with the tracked test key as host key.
 async fn mock_sftp(store: Arc<Mutex<SftpStore>>) -> u16 {
     let mut config = russh::server::Config::default();
     config.keys = vec![PrivateKey::from_openssh(HOST_KEY).unwrap()];
@@ -1399,8 +1165,8 @@ async fn sftp_destination_copies_only_with_the_saved_host_key() {
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
     let store = Arc::new(Mutex::new(SftpStore {
-        files: HashMap::new(),
         directories: HashSet::from(["/srv/backups".to_string()]),
+        ..Default::default()
     }));
     let port = mock_sftp(store.clone()).await;
 
@@ -1480,6 +1246,10 @@ async fn sftp_destination_copies_only_with_the_saved_host_key() {
             .keys()
             .any(|path| path.ends_with(".tmp")),
         "the staged name must not survive the copy"
+    );
+    assert!(
+        store.lock().await.removes.is_empty(),
+        "a confirmed rename needs no cleanup"
     );
 
     // Private-key login with the same destination.
