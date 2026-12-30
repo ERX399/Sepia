@@ -1166,23 +1166,60 @@ fn remote_http_client() -> Result<reqwest::Client, RemoteFailure> {
         })
 }
 
-/// A file streamed as a request body without holding it in memory, counting
-/// in `sent` the bytes read for it so far.
+fn upload_unavailable(_: io::Error) -> RemoteFailure {
+    RemoteFailure::new(
+        RemoteFailureCode::LocalUnavailable,
+        "backup file unavailable",
+    )
+}
+
 async fn streaming_body(path: &Path, sent: Arc<AtomicU64>) -> Result<reqwest::Body, RemoteFailure> {
-    let mut file = tokio::fs::File::open(path).await.map_err(|_| {
-        RemoteFailure::new(
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(upload_unavailable)?;
+    Ok(counted_body(file, sent, None))
+}
+
+async fn s3_body(path: &Path, sent: Arc<AtomicU64>) -> Result<(u64, reqwest::Body), RemoteFailure> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(upload_unavailable)?;
+    let metadata = file.metadata().await.map_err(upload_unavailable)?;
+    if !metadata.is_file() {
+        return Err(RemoteFailure::new(
             RemoteFailureCode::LocalUnavailable,
-            "backup file unavailable",
-        )
-    })?;
+            "backup is not a regular file",
+        ));
+    }
+    let length = metadata.len();
+    Ok((length, counted_body(file, sent, Some(length))))
+}
+
+fn read_limit(remaining: Option<u64>) -> usize {
+    remaining.unwrap_or(u64::MAX).min(TRANSFER_CHUNK as u64) as usize
+}
+
+/// WebDAV reads to EOF. S3 must deliver exactly the advertised byte count.
+fn counted_body(
+    mut file: tokio::fs::File,
+    sent: Arc<AtomicU64>,
+    length: Option<u64>,
+) -> reqwest::Body {
     let stream = async_stream::stream! {
         let mut buffer = vec![0; TRANSFER_CHUNK];
-        loop {
-            match file.read(&mut buffer).await {
-                Ok(0) => break,
+        let mut remaining = length;
+        while remaining != Some(0) {
+            match file.read(&mut buffer[..read_limit(remaining)]).await {
+                Ok(0) => {
+                    if remaining.is_some() {
+                        yield Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    break;
+                }
                 Ok(n) => {
+                    remaining = remaining.map(|left| left - n as u64);
                     sent.fetch_add(n as u64, Ordering::Relaxed);
-                    yield Ok::<_, std::io::Error>(bytes::Bytes::copy_from_slice(&buffer[..n]));
+                    yield Ok(bytes::Bytes::copy_from_slice(&buffer[..n]));
                 }
                 Err(error) => {
                     yield Err(error);
@@ -1191,7 +1228,7 @@ async fn streaming_body(path: &Path, sent: Arc<AtomicU64>) -> Result<reqwest::Bo
             }
         }
     };
-    Ok(reqwest::Body::wrap_stream(stream))
+    reqwest::Body::wrap_stream(stream)
 }
 
 /// Copies `source` over `temporary` in 64 KiB blocks, counting in `sent` the
@@ -1406,7 +1443,10 @@ impl S3Dest {
             .header("x-amz-content-sha256", payload_hash)
             .header("authorization", authorization);
         if let Some((file, sent)) = body {
-            request = request.body(streaming_body(file, sent.clone()).await?);
+            let (length, body) = s3_body(file, sent.clone()).await?;
+            request = request
+                .header(reqwest::header::CONTENT_LENGTH, length)
+                .body(body);
         }
         request
             .send()
@@ -1907,6 +1947,65 @@ fn sftp_failure(error: russh_sftp::client::error::Error) -> RemoteFailure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn s3_stream_counts_exact_bytes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive");
+        let sent = Arc::new(AtomicU64::new(0));
+        for size in [
+            0,
+            1,
+            TRANSFER_CHUNK,
+            TRANSFER_CHUNK + 1,
+            3 * TRANSFER_CHUNK + 7,
+        ] {
+            let data = vec![42; size];
+            fs::write(&path, &data).unwrap();
+            sent.store(0, Ordering::Relaxed);
+            let (length, body) = s3_body(&path, sent.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            assert_eq!(length, size as u64);
+            let received = axum::body::to_bytes(axum::body::Body::new(body), size)
+                .await
+                .unwrap();
+            assert_eq!(received.as_ref(), data.as_slice());
+            assert_eq!(sent.load(Ordering::Relaxed), length);
+        }
+        assert_eq!(read_limit(Some((1u64 << 32) + 1)), TRANSFER_CHUNK);
+        fs::remove_file(&path).unwrap();
+        for invalid in [path.as_path(), directory.path()] {
+            assert!(matches!(
+                s3_body(invalid, sent.clone()).await,
+                Err(RemoteFailure {
+                    code: RemoteFailureCode::LocalUnavailable,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_stream_rejects_short_reads_and_stops_at_the_declared_length() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("archive");
+        for (initial, changed) in [("data", "da"), ("da", "data")] {
+            fs::write(&path, initial).unwrap();
+            let sent = Arc::new(AtomicU64::new(0));
+            let (_, body) = s3_body(&path, sent.clone())
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            fs::write(&path, changed).unwrap();
+            let received = axum::body::to_bytes(axum::body::Body::new(body), 4).await;
+            if changed.len() < initial.len() {
+                assert!(received.is_err());
+            } else {
+                assert_eq!(received.unwrap().as_ref(), initial.as_bytes());
+            }
+            assert_eq!(sent.load(Ordering::Relaxed), 2);
+        }
+    }
 
     fn legacy_file() -> serde_json::Value {
         serde_json::json!({

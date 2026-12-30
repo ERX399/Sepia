@@ -859,7 +859,7 @@ async fn listed_record(client: &reqwest::Client, base: &str, admin: &str, id: &s
 
 /// A minimal S3-compatible endpoint that re-derives the SigV4 signature
 /// from the raw request it received, independently of the gateway code.
-async fn mock_s3(directory: PathBuf) -> String {
+async fn mock_s3(directory: PathBuf, retry_first: bool) -> String {
     use axum::{
         Router,
         body::Bytes,
@@ -869,8 +869,12 @@ async fn mock_s3(directory: PathBuf) -> String {
     };
     use hmac::{Hmac, Mac};
     use sha2::{Digest, Sha256};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     #[derive(Clone)]
-    struct Bucket(PathBuf);
+    struct Bucket(PathBuf, Arc<AtomicBool>);
     fn verify(method: &str, headers: &HeaderMap, uri: &Uri, body: &[u8]) -> bool {
         let authorization = headers
             .get("authorization")
@@ -951,8 +955,22 @@ async fn mock_s3(directory: PathBuf) -> String {
         headers: HeaderMap,
         body: Bytes,
     ) -> StatusCode {
+        let lengths = headers.get_all(header::CONTENT_LENGTH);
+        let mut lengths = lengths.iter();
+        let Some(length) = lengths.next() else {
+            return StatusCode::LENGTH_REQUIRED;
+        };
+        if lengths.next().is_some()
+            || headers.contains_key(header::TRANSFER_ENCODING)
+            || length.as_bytes() != body.len().to_string().as_bytes()
+        {
+            return StatusCode::BAD_REQUEST;
+        }
         if !verify("PUT", &headers, &uri, &body) {
             return StatusCode::FORBIDDEN;
+        }
+        if bucket.1.swap(false, Ordering::Relaxed) {
+            return StatusCode::SERVICE_UNAVAILABLE;
         }
         let object = bucket.0.join(&key);
         std::fs::create_dir_all(object.parent().unwrap()).unwrap();
@@ -978,7 +996,7 @@ async fn mock_s3(directory: PathBuf) -> String {
     std::fs::create_dir_all(&directory).unwrap();
     let router = Router::new()
         .route("/bucket/{*key}", put(store_object).get(fetch_object))
-        .with_state(Bucket(directory));
+        .with_state(Bucket(directory, Arc::new(AtomicBool::new(retry_first))));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(axum::serve(listener, router).into_future());
@@ -992,7 +1010,7 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
     let object_store = directory.path().join("object-store");
-    let endpoint = mock_s3(object_store.clone()).await;
+    let endpoint = mock_s3(object_store.clone(), true).await;
     let s3 = |endpoint: &str, access_key: &str, secret_key: &str| json!({"name": "S3", "enabled": true, "target": {"kind": "s3", "endpoint": endpoint, "bucket": "bucket", "region": "us-east-1", "access_key": access_key, "secret_key": secret_key, "prefix": "sepia 2026"}});
 
     let rejected = client
@@ -1056,6 +1074,7 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
         .unwrap();
     let created = create_backup(&client, &base, &admin).await;
     assert_eq!(created["remote"], "uploaded", "{}", created["error"]);
+    assert_eq!(created["remotes"][0]["attempts"], 2);
     let id = created["id"].as_str().unwrap();
     let local =
         std::fs::read(directory.path().join("backups").join(format!("{id}.sepia"))).unwrap();
@@ -1246,7 +1265,7 @@ async fn legacy_s3_destination_file_migrates_into_the_list() {
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
     let object_store = directory.path().join("object-store");
-    let endpoint = mock_s3(object_store.clone()).await;
+    let endpoint = mock_s3(object_store.clone(), false).await;
 
     // The flat single-S3 object a gateway before destination lists wrote.
     let sealed = KeyStore::testing().encrypt("backup-secret").unwrap();
