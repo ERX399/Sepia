@@ -340,6 +340,7 @@ export function BackupSection() {
       read: async signal => parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store', signal })),
       accept: next => acceptRef.current(next),
       isActive: next => pendingBackups(next.backups).length > 0 || activeChecks(next.backups).length > 0 || !!activeCreation(next.creations),
+      hasWatch: () => !!watchedCreate.current || watchedChecks.current.length > 0 || watchedUploads.current.length > 0,
       setLoading,
       setError: cause => setStatusError(cause === null ? '' : errorText(cause)),
     })
