@@ -1,3 +1,4 @@
+use crate::private_file::{PrivateFile, open_private};
 use aes_gcm::aead::rand_core::RngCore;
 use aes_gcm::{
     Aes256Gcm, KeyInit,
@@ -5,7 +6,6 @@ use aes_gcm::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use sha2::{Digest, Sha256};
-use crate::private_file::{PrivateFile, open_private};
 use std::{
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -53,7 +53,10 @@ fn fail_at(stage: &str) -> io::Result<()> {
 fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .read(true)
@@ -96,7 +99,8 @@ fn publish(mut staged: PrivateFile, path: &Path) -> io::Result<bool> {
         fail_at("last directory sync")?;
         sync_parent(path)
     };
-    finish().map_err(|e| io::Error::other(format!("master key published, finalization failed: {e}")))?;
+    finish()
+        .map_err(|e| io::Error::other(format!("master key published, finalization failed: {e}")))?;
     Ok(true)
 }
 
@@ -108,7 +112,7 @@ fn load_or_publish(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
     {
         let mut master = Zeroizing::new([0; 32]);
         OsRng.fill_bytes(&mut *master);
-        let encoded = Zeroizing::new(BASE64.encode(&*master));
+        let encoded = Zeroizing::new(BASE64.encode(master.as_slice()));
         staged.writer().write_all(encoded.as_bytes())?;
     }
     publish(staged, path)?;
@@ -134,7 +138,9 @@ impl KeyStore {
         let bytes = load_or_publish(path).map_err(|e| e.to_string())?;
         let decoded = BASE64.decode(&*bytes).map_err(|e| e.to_string())?;
         Ok(Self::from_master(
-            decoded.try_into().map_err(|_| "invalid master key".to_string())?,
+            decoded
+                .try_into()
+                .map_err(|_| "invalid master key".to_string())?,
         ))
     }
     pub fn production(data_directory: &Path) -> Result<Self, String> {
@@ -201,7 +207,9 @@ impl KeyStore {
         }
         let path = directory.join("master-key");
         let encoded = if let Some(bytes) = read_existing(&path).map_err(|e| e.to_string())? {
-            std::str::from_utf8(&bytes).map_err(|_| "invalid master key")?.to_owned()
+            std::str::from_utf8(&bytes)
+                .map_err(|_| "invalid master key")?
+                .to_owned()
         } else {
             keyring::Entry::new("dev.sepia.gateway", "master-key")
                 .map_err(|error| error.to_string())?

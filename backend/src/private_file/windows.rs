@@ -13,19 +13,19 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree},
     Security::{
-        ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-        GetSecurityDescriptorControl, OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED,
-        SECURITY_ATTRIBUTES,
+        ACCESS_ALLOWED_ACE, ACL,
         Authorization::{
             ConvertStringSecurityDescriptorToSecurityDescriptorW, ConvertStringSidToSidW,
             GetSecurityInfo, SE_FILE_OBJECT,
         },
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetSecurityDescriptorControl,
+        OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
     },
     Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
         FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_READ_ATTRIBUTES,
-        FILE_FLAG_OPEN_REPARSE_POINT, GetFileInformationByHandle, READ_CONTROL,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        READ_CONTROL,
     },
     System::SystemServices::ACCESS_ALLOWED_ACE_TYPE,
 };
@@ -65,9 +65,13 @@ fn create<T>(
     // SAFETY: both strings and the returned descriptor live throughout creation.
     if unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            text.as_ptr(), 1, &mut descriptor, null_mut(),
+            text.as_ptr(),
+            1,
+            &mut descriptor,
+            null_mut(),
         )
-    } == 0 {
+    } == 0
+    {
         return Err(denied("could not construct private ACL"));
     }
     let descriptor = Local(descriptor);
@@ -85,8 +89,13 @@ pub(super) fn try_create_private_file(path: &Path) -> io::Result<File> {
         // SAFETY: create supplies a terminated path and a live security descriptor.
         let handle = unsafe {
             CreateFileW(
-                name, 0x4000_0000 | READ_CONTROL | FILE_READ_ATTRIBUTES, 0, attributes, CREATE_NEW,
-                FILE_ATTRIBUTE_NORMAL, null_mut(),
+                name,
+                0x4000_0000 | READ_CONTROL | FILE_READ_ATTRIBUTES,
+                0,
+                attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
             )
         };
         if handle == INVALID_HANDLE_VALUE {
@@ -115,7 +124,11 @@ pub(super) fn identity(file: &File) -> io::Result<Identity> {
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 pub(super) fn entry_identity(path: &Path) -> io::Result<Identity> {
@@ -127,7 +140,10 @@ pub(super) fn entry_identity(path: &Path) -> io::Result<Identity> {
 }
 
 pub(super) fn open(path: &Path) -> io::Result<File> {
-    OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
 }
 
 pub(super) fn check_directory(path: &Path) -> io::Result<()> {
@@ -174,8 +190,14 @@ fn check_acl(file: &File, directory: bool) -> io::Result<()> {
     // SAFETY: owner and acl borrow the descriptor until its LocalFree.
     let error = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-            &mut owner, null_mut(), &mut acl, null_mut(), &mut descriptor,
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut acl,
+            null_mut(),
+            &mut descriptor,
         )
     };
     if error != 0 {
@@ -185,7 +207,9 @@ fn check_acl(file: &File, directory: bool) -> io::Result<()> {
     let (mut control, mut revision) = (0, 0);
     // SAFETY: all inspected pointers are from GetSecurityInfo on a live handle.
     unsafe {
-        if owner.is_null() || acl.is_null() || EqualSid(user.0, owner) == 0
+        if owner.is_null()
+            || acl.is_null()
+            || EqualSid(user.0, owner) == 0
             || GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0
             || (!directory && (control & SE_DACL_PROTECTED == 0 || (*acl).AceCount != 1))
         {
@@ -206,8 +230,11 @@ fn check_acl(file: &File, directory: bool) -> io::Result<()> {
                 if !directory || !is_privileged(principal) {
                     return Err(denied("another account has access to the private file"));
                 }
-            } else if !directory && ((*ace).Mask != FILE_ALL_ACCESS || (*ace).Header.AceFlags != 0) {
-                return Err(denied("expected a single full-access service account grant"));
+            } else if !directory && ((*ace).Mask != FILE_ALL_ACCESS || (*ace).Header.AceFlags != 0)
+            {
+                return Err(denied(
+                    "expected a single full-access service account grant",
+                ));
             }
         }
     }
@@ -215,7 +242,9 @@ fn check_acl(file: &File, directory: bool) -> io::Result<()> {
 }
 
 fn is_privileged(principal: *mut c_void) -> bool {
-    use windows_sys::Win32::Security::{IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid};
+    use windows_sys::Win32::Security::{
+        IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    };
     // SAFETY: caller passes a valid SID in the live ACL.
     unsafe {
         IsWellKnownSid(principal, WinLocalSystemSid) != 0

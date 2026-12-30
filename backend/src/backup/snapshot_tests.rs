@@ -15,7 +15,12 @@ async fn source(directory: &Path) -> (Store, PathBuf) {
     (store, path)
 }
 
-async fn export(store: &Store, source: &Path, destination: &Path, route: usize) -> Result<(), String> {
+async fn export(
+    store: &Store,
+    source: &Path,
+    destination: &Path,
+    route: usize,
+) -> Result<(), String> {
     match route {
         0 => sqlite_snapshot(source, destination, true).await,
         1 => sqlite_snapshot(source, destination, false).await,
@@ -34,7 +39,10 @@ async fn s1_all_routes_refuse_occupied_names_without_taking_ownership() {
             let before = path.metadata().unwrap();
             assert!(export(&store, &source, &path, route).await.is_err());
             assert_eq!(fs::read(&path).unwrap(), bytes);
-            assert_eq!(path.metadata().unwrap().modified().unwrap(), before.modified().unwrap());
+            assert_eq!(
+                path.metadata().unwrap().modified().unwrap(),
+                before.modified().unwrap()
+            );
             assert_eq!(path.metadata().unwrap().permissions(), before.permissions());
             fs::remove_file(&path).unwrap();
         }
@@ -96,19 +104,42 @@ async fn s3_linked_sqlite_vacuum_requires_an_existing_empty_target() {
     let snapshot = OwnedSnapshot::reserve(&path).unwrap();
     let uri = snapshot.uri().unwrap();
     let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&source))
-        .await.unwrap();
-    let version: String = sqlx::query_scalar("SELECT sqlite_version()").fetch_one(&mut conn).await.unwrap();
+        .await
+        .unwrap();
+    let version: String = sqlx::query_scalar("SELECT sqlite_version()")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
     println!("linked SQLite {version}");
-    sqlx::query("VACUUM INTO ?").bind(&uri).execute(&mut conn).await.unwrap();
+    sqlx::query("VACUUM INTO ?")
+        .bind(&uri)
+        .execute(&mut conn)
+        .await
+        .unwrap();
     snapshot.check_complete().unwrap();
-    assert!(sqlx::query("VACUUM INTO ?").bind(&uri).execute(&mut conn).await.is_err());
+    assert!(
+        sqlx::query("VACUUM INTO ?")
+            .bind(&uri)
+            .execute(&mut conn)
+            .await
+            .is_err()
+    );
     assert!(snapshot.check_empty().is_err());
     snapshot.remove().unwrap();
     for statement in ["VACUUM INTO ?", "ATTACH DATABASE ? AS snapshot"] {
-        assert!(sqlx::query(statement).bind(&uri).execute(&mut conn).await.is_err());
+        assert!(
+            sqlx::query(statement)
+                .bind(&uri)
+                .execute(&mut conn)
+                .await
+                .is_err()
+        );
         assert!(!path.exists());
     }
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM request_bodies").fetch_one(&mut conn).await.unwrap();
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM request_bodies")
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
     assert_eq!(count, 1);
     conn.close().await.unwrap();
     store.pool.raw().close().await;
@@ -122,7 +153,16 @@ async fn s4_s5_every_failure_closes_resources_before_owned_cleanup() {
     let destination = out.path().join("copy");
     let other = out.path().join("unrelated");
     fs::write(&other, b"notes").unwrap();
-    for stage in ["migration", "attach", "copy", "commit", "detach", "isolation", "export", "target commit"] {
+    for stage in [
+        "migration",
+        "attach",
+        "copy",
+        "commit",
+        "detach",
+        "isolation",
+        "export",
+        "target commit",
+    ] {
         let input = match stage {
             "isolation" | "export" | "target commit" => SnapshotSource::Store(store.clone()),
             _ => SnapshotSource::Sqlite(path.clone()),
@@ -141,7 +181,10 @@ async fn s4_s5_every_failure_closes_resources_before_owned_cleanup() {
         assert!(hit.load(Ordering::SeqCst), "{stage}");
         assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
         assert_eq!(fs::read(&other).unwrap(), b"notes");
-        sqlx::query("SELECT 1").execute(store.pool.raw()).await.unwrap();
+        sqlx::query("SELECT 1")
+            .execute(store.pool.raw())
+            .await
+            .unwrap();
     }
     store.pool.raw().close().await;
 }
@@ -164,7 +207,12 @@ async fn s6_path_round_trip_and_replaced_reservation() {
     fs::rename(&path, &moved).unwrap();
     let replacement = crate::private_file::PrivateFile::create(&path).unwrap();
     replacement.release();
-    assert!(snapshot.build(SnapshotSource::Sqlite(source), true).await.is_err());
+    assert!(
+        snapshot
+            .build(SnapshotSource::Sqlite(source), true)
+            .await
+            .is_err()
+    );
     assert_eq!(path.metadata().unwrap().len(), 0);
     assert_eq!(moved.metadata().unwrap().len(), 0);
     #[cfg(unix)]
@@ -179,21 +227,36 @@ async fn s6_path_round_trip_and_replaced_reservation() {
 
 async fn assert_restore(snapshot: &Path, with_bodies: bool) {
     let dir = tempdir().unwrap();
-    let store = Store::connect(&dir.path().join("restored.db")).await.unwrap();
+    let store = Store::connect(&dir.path().join("restored.db"))
+        .await
+        .unwrap();
     restore::replace_from_snapshot(snapshot, &store, &KeyStore::testing(), &mut |_, _, _| {})
-        .await.unwrap();
+        .await
+        .unwrap();
     let pool = store.pool.raw();
-    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check").fetch_one(pool).await.unwrap();
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(pool)
+        .await
+        .unwrap();
     assert_eq!(integrity, "ok");
-    let bodies: i64 = sqlx::query_scalar("SELECT count(*) FROM request_bodies").fetch_one(pool).await.unwrap();
+    let bodies: i64 = sqlx::query_scalar("SELECT count(*) FROM request_bodies")
+        .fetch_one(pool)
+        .await
+        .unwrap();
     assert_eq!(bodies, i64::from(with_bodies));
     if with_bodies {
-        let body: String = sqlx::query_scalar("SELECT request_body FROM request_bodies").fetch_one(pool).await.unwrap();
+        let body: String = sqlx::query_scalar("SELECT request_body FROM request_bodies")
+            .fetch_one(pool)
+            .await
+            .unwrap();
         assert_eq!(body, "notes");
     }
     sqlx::query("INSERT INTO attempts(request_id,model,status,created_at) VALUES ('page','new','ok','later')")
         .execute(pool).await.unwrap();
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM attempts ORDER BY id").fetch_all(pool).await.unwrap();
+    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM attempts ORDER BY id")
+        .fetch_all(pool)
+        .await
+        .unwrap();
     assert_eq!(ids, [42, 43]);
     pool.close().await;
 }
@@ -245,18 +308,23 @@ async fn s7_cancelled_waiter_leaves_sql_and_archive_owners_in_charge() {
         snapshot.hook = Some(pause.clone());
         let (done, completed) = tokio::sync::oneshot::channel();
         let waiter = tokio::spawn(snapshot::finish_owned(async move {
-            let built = snapshot.build(SnapshotSource::Sqlite(source), false).await?;
+            let built = snapshot
+                .build(SnapshotSource::Sqlite(source), false)
+                .await?;
             let (_, guards, warning) = archive_snapshot(built, guards, move |path| {
                 pause("archive")?;
                 assert!(path.is_file());
                 Ok(())
-            }).await?;
+            })
+            .await?;
             assert!(warning.is_none());
             drop(guards);
             let _ = done.send(());
             Ok(())
         }));
-        tokio::time::timeout(std::time::Duration::from_secs(30), reached.notified()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), reached.notified())
+            .await
+            .unwrap();
         waiter.abort();
         let cancelled = waiter.await.is_err();
         let present = destination.exists();
@@ -277,29 +345,46 @@ async fn s7_archive_failure_cleans_only_our_file_and_cleanup_failure_keeps_the_r
     let destination = dir.path().join("copy");
     let maintenance = store.maintenance();
     let build = || {
-        OwnedSnapshot::reserve(&destination).unwrap()
+        OwnedSnapshot::reserve(&destination)
+            .unwrap()
             .build(SnapshotSource::Sqlite(source.clone()), true)
     };
     let failed = archive_snapshot(build().await.unwrap(), guards(&maintenance), |_| {
         Err::<(), _>("archive interrupted".to_string())
-    }).await;
+    })
+    .await;
     assert!(failed.is_err());
     assert!(!destination.exists());
     let directory = dir.path().join("backups");
     crate::private_file::ensure_directory(&directory).unwrap();
-    let id = format!("{}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%SZ"), hex::encode(b"report"));
+    let id = format!(
+        "{}-{}",
+        chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
+        hex::encode(b"report")
+    );
     let archive = directory.join(format!("{id}.sepia"));
     let output = archive.clone();
-    let (_, held, warning) = archive_snapshot(build().await.unwrap(), guards(&maintenance), move |path| {
-        fs::write(output, b"report").unwrap();
-        fs::rename(path, path.with_extension("moved")).unwrap();
-        fs::write(path, b"replacement").unwrap();
-        Ok(())
-    }).await.unwrap();
+    let (_, held, warning) =
+        archive_snapshot(build().await.unwrap(), guards(&maintenance), move |path| {
+            fs::write(output, b"report").unwrap();
+            fs::rename(path, path.with_extension("moved")).unwrap();
+            fs::write(path, b"replacement").unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
     assert!(warning.is_some());
-    let mut record = BackupRecord { id: id.clone(), ..BackupRecord::default() };
+    let mut record = BackupRecord {
+        id: id.clone(),
+        ..BackupRecord::default()
+    };
     assert!(record_local_archive(dir.path(), &mut record, warning).is_err());
-    assert!(read_record(dir.path(), &id).unwrap().error.contains("cleanup"));
+    assert!(
+        read_record(dir.path(), &id)
+            .unwrap()
+            .error
+            .contains("cleanup")
+    );
     assert_eq!(fs::read(&archive).unwrap(), b"report");
     assert_eq!(fs::read(&destination).unwrap(), b"replacement");
     drop(held);
@@ -313,6 +398,8 @@ async fn s8_manual_background_and_scheduled_archives_restore_and_release_mainten
     let (store, _) = source(dir.path()).await;
     let mut state = crate::server::AppState::for_testing(store).await;
     state.data_directory = dir.path().to_owned();
+    // Initialize the same continuity marker that archive verification expects at startup.
+    state.store.verify_keystore(&state.keys).await.unwrap();
     let marker = module_path!();
     configure_recovery(dir.path(), &state.keys, marker).unwrap();
     let manual = create_backup(&state, true).await.unwrap();
@@ -322,19 +409,28 @@ async fn s8_manual_background_and_scheduled_archives_restore_and_release_mainten
             let status = job.snapshot();
             match status["phase"].as_str() {
                 Some("failed") => panic!("background backup failed"),
-                Some("done") => break read_record(dir.path(), status["record_id"].as_str().unwrap()).unwrap(),
+                Some("done") => {
+                    break read_record(dir.path(), status["record_id"].as_str().unwrap()).unwrap();
+                }
                 _ => tokio::task::yield_now().await,
             }
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
     let remote_dir = tempdir().unwrap();
-    create_remote(dir.path(), &state.keys, &RemoteInput {
-        name: "folder".into(),
-        enabled: true,
-        target: remote::RemoteTargetInput::Local(remote::LocalInput {
-            directory: remote_dir.path().to_str().unwrap().into(),
-        }),
-    }).unwrap();
+    create_remote(
+        dir.path(),
+        &state.keys,
+        &RemoteInput {
+            name: "folder".into(),
+            enabled: true,
+            target: remote::RemoteTargetInput::Local(remote::LocalInput {
+                directory: remote_dir.path().to_str().unwrap().into(),
+            }),
+        },
+    )
+    .unwrap();
     let scheduled = create_scheduled_backup(&state).await.unwrap();
     assert_eq!(scheduled.remote, "uploaded");
     assert!(!scheduled.remotes.is_empty());
@@ -342,7 +438,9 @@ async fn s8_manual_background_and_scheduled_archives_restore_and_release_mainten
     assert!(state.maintenance().try_operation().is_ok());
     let backups = dir.path().join("backups");
     for record in [manual, background, scheduled] {
-        let verified = verify_archive(dir.path(), &record.id, marker).await.unwrap();
+        let verified = verify_archive(dir.path(), &record.id, marker)
+            .await
+            .unwrap();
         assert!(verified.verified);
         let archive = backups.join(format!("{}.sepia", record.id));
         let isolated = tempdir().unwrap();

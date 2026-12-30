@@ -1,7 +1,11 @@
 //! Only an exclusively created, private, empty file may be handed to SQLite.
 use crate::{private_file::PrivateFile, store::Store};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
-use std::{fs, io::ErrorKind, path::{Path, PathBuf}};
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 pub(super) enum SnapshotSource {
     Sqlite(PathBuf),
@@ -43,7 +47,10 @@ impl OwnedSnapshot {
     }
 
     fn size(&self) -> Result<u64, String> {
-        let metadata = self.file.verify().map_err(|e| format!("invalid snapshot: {e}"))?;
+        let metadata = self
+            .file
+            .verify()
+            .map_err(|e| format!("invalid snapshot: {e}"))?;
         // Never let SQLite recover from an unrelated journal or deliver a
         // database that needs a separate WAL. We do not own these names.
         for suffix in ["-journal", "-wal", "-shm"] {
@@ -72,9 +79,14 @@ impl OwnedSnapshot {
     }
 
     pub(super) fn uri(&self) -> Result<String, String> {
-        let mut uri = url::Url::from_file_path(self.path()).map_err(|_| "unsupported snapshot path")?;
-        if uri.host().is_some() || uri.to_file_path().as_deref() != Ok(self.path())
-            || self.path().components().any(|c| c == std::path::Component::ParentDir)
+        let mut uri =
+            url::Url::from_file_path(self.path()).map_err(|_| "unsupported snapshot path")?;
+        if uri.host().is_some()
+            || uri.to_file_path().as_deref() != Ok(self.path())
+            || self
+                .path()
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
         {
             return Err("snapshot path cannot be represented losslessly".into());
         }
@@ -101,7 +113,8 @@ impl OwnedSnapshot {
             .await
             .map_err(|_| "snapshot main file could not be opened")?;
         let schema = sqlx::query_scalar::<_, i64>("SELECT count(*) FROM sqlite_schema")
-            .fetch_one(&mut connection).await;
+            .fetch_one(&mut connection)
+            .await;
         let close = connection.close().await;
         if schema.is_err() || close.is_err() {
             return Err("snapshot main file could not be read independently".into());
@@ -124,7 +137,8 @@ impl OwnedSnapshot {
                 }
             }
             self.validate_main_file().await
-        }.await;
+        }
+        .await;
         match result {
             Ok(()) => Ok(self),
             Err(message) => match self.remove() {
@@ -135,7 +149,9 @@ impl OwnedSnapshot {
     }
 
     pub(super) fn remove(mut self) -> Result<(), String> {
-        self.file.remove().map_err(|e| format!("snapshot cleanup failed: {e}"))
+        self.file
+            .remove()
+            .map_err(|e| format!("snapshot cleanup failed: {e}"))
     }
 
     fn release(self) {
@@ -148,7 +164,12 @@ pub(crate) async fn export_store(
     destination: &Path,
     include_bodies: bool,
 ) -> Result<(), String> {
-    export(SnapshotSource::Store(source.clone()), destination, include_bodies).await
+    export(
+        SnapshotSource::Store(source.clone()),
+        destination,
+        include_bodies,
+    )
+    .await
 }
 
 pub(super) async fn export(
@@ -169,5 +190,7 @@ pub(super) async fn export(
 pub(super) async fn finish_owned<T: Send + 'static>(
     work: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::spawn(work).await.map_err(|_| "backup task did not finish")?
+    tokio::spawn(work)
+        .await
+        .map_err(|_| "backup task did not finish")?
 }

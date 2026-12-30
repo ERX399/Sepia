@@ -38,8 +38,14 @@ fn k1_before_first_write() {
     file.verify().unwrap();
     std::fs::hard_link(&path, &final_path).unwrap();
     file.remove().unwrap();
-    assert_eq!(open_private(&final_path).unwrap().metadata().unwrap().len(), 5);
-    assert_eq!(final_path.metadata().unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(
+        open_private(&final_path).unwrap().metadata().unwrap().len(),
+        5
+    );
+    assert_eq!(
+        final_path.metadata().unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
 }
 
 #[cfg(windows)]
@@ -58,7 +64,10 @@ fn k2_protected_acl_and_exclusive_non_inheritable_handle() {
     let published = folder.join("finished");
     std::fs::hard_link(&path, &published).unwrap();
     file.remove().unwrap();
-    assert_eq!(open_private(&published).unwrap().metadata().unwrap().len(), 5);
+    assert_eq!(
+        open_private(&published).unwrap().metadata().unwrap().len(),
+        5
+    );
     let inherited = folder.join("inherited");
     File::create(&inherited).unwrap();
     assert!(open_private(&inherited).is_err());
@@ -71,7 +80,10 @@ fn unsafe_parent_and_directory_links_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("backups");
     ensure_directory(&folder).unwrap();
-    assert_eq!(folder.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        folder.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
     let link = dir.path().join("link");
     symlink(&folder, &link).unwrap();
     assert!(PrivateFile::create(&link.join("blocked")).is_err());

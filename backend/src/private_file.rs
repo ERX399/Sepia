@@ -21,8 +21,14 @@ fn denied(message: &'static str) -> io::Error {
 }
 
 fn check_parent(path: &Path) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| denied("missing parent directory"))?;
-    check_directory(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
+    let parent = path
+        .parent()
+        .ok_or_else(|| denied("missing parent directory"))?;
+    check_directory(if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    })
 }
 
 fn check_directory(path: &Path) -> io::Result<()> {

@@ -235,9 +235,12 @@ async fn export_rows(
                 .map_err(|error| format!("cannot isolate the source snapshot: {error}"))?;
         }
         let mut write = target
-            .acquire().await
+            .acquire()
+            .await
             .map_err(|_| "snapshot database could not be opened")?;
-        sqlx::query("BEGIN").execute(&mut *write).await
+        sqlx::query("BEGIN")
+            .execute(&mut *write)
+            .await
             .map_err(|_| "snapshot write transaction failed")?;
         let copied = async {
             #[cfg(test)]
@@ -300,15 +303,19 @@ async fn export_rows(
             }
             #[cfg(test)]
             _destination.checkpoint("target commit")?;
-            sqlx::query("COMMIT").execute(&mut *write).await
+            sqlx::query("COMMIT")
+                .execute(&mut *write)
+                .await
                 .map_err(|_| "snapshot commit failed".to_string())
                 .map(|_| ())
-        }.await;
+        }
+        .await;
         if copied.is_err() {
             let _ = sqlx::query("ROLLBACK").execute(&mut *write).await;
         }
         copied
-    }.await;
+    }
+    .await;
     let ended = snapshot.rollback().await;
     if ended.is_err() {
         connection.close_on_drop();

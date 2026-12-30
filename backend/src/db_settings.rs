@@ -1440,7 +1440,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|_| "database configuration file could not be written".to_string())?;
     }
     pending.close();
-    pending.verify()
+    pending
+        .verify()
         .map_err(|_| "database configuration permissions could not be set".to_string())?;
     replace_file(&temporary, path)?;
     pending.release();

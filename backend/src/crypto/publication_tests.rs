@@ -22,7 +22,14 @@ fn k3_two_publishers_observe_one_file_and_one_commit() {
     let [(first, a), (second, b)] = handles.map(|task| task.join().unwrap());
     assert_ne!(first, second);
     assert_eq!(&*a, &*b);
-    assert_eq!(&*a, if first { b"first".as_slice() } else { b"second".as_slice() });
+    assert_eq!(
+        &*a,
+        if first {
+            b"first".as_slice()
+        } else {
+            b"second".as_slice()
+        }
+    );
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 

@@ -38,18 +38,30 @@ pub(super) fn create_directory(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn try_create_private_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 pub(super) fn open(path: &Path) -> io::Result<File> {
     // Do not block on a FIFO before we can reject its type.
-    OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
 }
 
 pub(super) fn check_private(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
-    if !metadata.is_file() || !owner(&metadata) || !matches!(metadata.mode() & 0o7777, 0o400 | 0o600) {
-        return Err(denied("expected a service-owned regular file with mode 0600 or 0400"));
+    if !metadata.is_file()
+        || !owner(&metadata)
+        || !matches!(metadata.mode() & 0o7777, 0o400 | 0o600)
+    {
+        return Err(denied(
+            "expected a service-owned regular file with mode 0600 or 0400",
+        ));
     }
     Ok(())
 }
