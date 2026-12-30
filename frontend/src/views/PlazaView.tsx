@@ -367,6 +367,11 @@ export function PlazaView() {
   )
   const pageSize = layout === 'grid' ? 48 : 60
   const modelPage = paginateFamilies(visible, page, pageSize)
+  // Keep a later catalog expansion from restoring a page that disappeared.
+  useEffect(() => {
+    if (page !== modelPage.page) setPage(modelPage.page)
+  }, [page, modelPage.page])
+
   // Vendor mode keeps the family pagination and only inserts one heading per
   // vendor in front of that vendor's families, so page size stays stable.
   const gridItems = useMemo(() => {

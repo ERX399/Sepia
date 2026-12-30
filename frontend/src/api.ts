@@ -392,7 +392,8 @@ export function keyInput(policy: KeyPolicy, original?: ApiClientKey, providers?:
     expires_at: expiresAt,
     mcp_enabled: policy.mcpEnabled === true,
     mcp_write: policy.mcpEnabled === true && policy.mcpWrite === true,
-    ...(providers ? { enabled: policy.enabled, policy: policyInput(policy, providers) } : {}),
+    ...(providers ? { policy: policyInput(policy, providers) } : {}),
+    ...(providers && policy.enabled !== original?.enabled ? { enabled: policy.enabled } : {}),
   }
 }
 // Creation is the only request that may carry key material. Metadata edits
