@@ -68,7 +68,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const liveRef = useRef<LiveRefreshCoalescer | null>(null)
   const retireReads = useCallback((options: { liveError?: unknown; recheck?: boolean } = {}) => {
     const current = ++sequence.current
-    liveRef.current?.cancel(options.liveError, options.recheck)
+    if (options.recheck) liveRef.current?.pauseForRecheck()
+    else liveRef.current?.cancel(options.liveError)
     activeRead.current?.abort()
     activeRead.current = null
     return current
@@ -130,8 +131,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     period: string | undefined,
     domains: readonly WorkspaceDomain[],
     background: boolean,
-    fromLive: boolean,
+    source: 'direct' | 'live' | 'recheck',
   ) => {
+    const fromLive = source === 'live'
     const current = sequence.current
     const epoch = authEpoch.current
     const issuedPeriod = periodRevision.current
@@ -163,6 +165,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
             setError('')
           }
         }
+        // Settle each write against its own domains before throwing the overall failure.
+        if (source === 'recheck') liveRef.current?.finishRecheck(report)
         if (failure && !fromLive) throw failure.cause
         return hasSnapshot.current ? report : { ...report, retry: [] }
       } catch (cause) {
@@ -194,7 +198,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       ++periodRevision.current
       liveRef.current?.supersede(['analytics'], true)
     }
-    await refreshInternal(period, domains, options.background === true, false)
+    await refreshInternal(period, domains, options.background === true, 'direct')
   }, [refreshInternal])
   const providersRef = useRef(data.providers)
   providersRef.current = data.providers
@@ -232,7 +236,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // single workspace read.
   const live = liveRef.current ?? (liveRef.current = new LiveRefreshCoalescer(
     (domains, background) => refreshInternal(
-      undefined, domains === 'all' ? workspaceDomains : domains, background, true,
+      undefined, domains === 'all' ? workspaceDomains : domains, background, 'live',
     ),
   ))
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
@@ -256,7 +260,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       if (current !== sequence.current || auth.epoch !== authEpoch.current) return result
       setAuth(auth)
       setInitialization(result.initialized)
-      if (result.session) await refresh()
+      if (result.session) await refreshInternal(periodRef.current, workspaceDomains, false, 'recheck')
       else {
         // Without a session the public status is the only gateway state there
         // is. It carries the theme the gateway shares, which the sign-in page
@@ -300,12 +304,13 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     } catch (cause) {
       failed = true
       if (current === sequence.current) {
+        live.finishRecheck()
         setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
         setStatus('error')
       }
       throw cause
     }
-  }, [captureSession, publish, refresh, retireReads])
+  }, [captureSession, live, publish, refreshInternal, retireReads])
   const run = useCallback(async <Value,>(
     operation: () => Promise<Value>,
     domains?: readonly WorkspaceDomain[],

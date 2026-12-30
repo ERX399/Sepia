@@ -55,6 +55,14 @@ type Batch = {
 
 const retryDelays = [1000, 4000]
 
+function settleWaiters(waiters: Waiter[], result: LiveResult | void) {
+  for (const waiter of waiters) {
+    const failure = result && workspaceFailure(result.failed, waiter.domains)
+    if (failure) waiter.reject(failure.cause)
+    else waiter.resolve()
+  }
+}
+
 function covers(batch: Batch | undefined, domain: WorkspaceDomain): boolean {
   if (!batch) return false
   return batch.everything || batch.domains.has(domain) || batch.automatic.has(domain) ||
@@ -65,6 +73,7 @@ function covers(batch: Batch | undefined, domain: WorkspaceDomain): boolean {
 export class LiveRefreshCoalescer {
   private active?: Batch
   private pending?: Batch
+  private recheckWaiters: Waiter[] = []
   private generation = 0
   private hidden = false
   private readonly retries = new Map<WorkspaceDomain, { attempts: number; due?: number }>()
@@ -187,19 +196,35 @@ export class LiveRefreshCoalescer {
     return batch
   }
 
-  /** Only the live batch that actually observed expiry owns its error. */
-  cancel(activeError?: unknown, rechecking = false) {
+  private detachBatches() {
     ++this.generation
     clearTimeout(this.retryTimer)
     this.retryTimer = undefined
-    if (rechecking) {
-      for (const retry of this.retries.values()) retry.due = undefined
-    } else {
-      this.retries.clear()
-    }
     const { active, pending } = this
     this.active = this.pending = undefined
     clearTimeout(pending?.timer)
+    return { active, pending }
+  }
+
+  /** A newer check inherits these subscriptions until identity is known. */
+  pauseForRecheck() {
+    const { active, pending } = this.detachBatches()
+    for (const retry of this.retries.values()) retry.due = undefined
+    for (const batch of [active, pending]) {
+      if (batch) this.recheckWaiters.push(...batch.waiters)
+    }
+  }
+
+  finishRecheck(result?: LiveResult) {
+    settleWaiters(this.recheckWaiters, result)
+    this.recheckWaiters = []
+  }
+
+  /** Only the live batch that actually observed expiry owns its error. */
+  cancel(activeError?: unknown) {
+    const { active, pending } = this.detachBatches()
+    this.retries.clear()
+    this.finishRecheck()
     for (const waiter of active?.waiters ?? []) {
       if (activeError !== undefined) waiter.reject(activeError)
       else waiter.resolve()
@@ -223,11 +248,7 @@ export class LiveRefreshCoalescer {
       const result = await this.handler(domains, batch.background)
       if (this.active !== batch) return
       this.recordResult(batch, result)
-      for (const waiter of batch.waiters) {
-        const failure = result && workspaceFailure(result.failed, waiter.domains)
-        if (failure) waiter.reject(failure.cause)
-        else waiter.resolve()
-      }
+      settleWaiters(batch.waiters, result)
     } catch (cause) {
       if (this.active === batch) for (const waiter of batch.waiters) waiter.reject(cause)
     } finally {

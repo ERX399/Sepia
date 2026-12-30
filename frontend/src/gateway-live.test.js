@@ -381,6 +381,107 @@ test('one write per caller, one read batch, and notifications only for intereste
   assert.equal(g.notifications.length, 2)
 })
 
+for (const elapsed of [100, 400]) {
+  for (const failed of ['groups', 'settings']) {
+    test(`same-session recheck at ${elapsed}ms keeps the groups waiter scoped when ${failed} fails`, async t => {
+      const g = await mount(t)
+      const original = g.current().session
+      const value = {}
+      const replacement = Promise.withResolvers()
+      g.replies.groups = () => new Promise(() => {})
+      let writes = 0, settled = false, checks = 0
+      const done = g.current().run(async () => { writes++; return value }, ['groups'], () => {
+        checks++
+        return true
+      }).then(result => { settled = true; return result })
+      await g.tick(elapsed)
+      const { session, checking } = await deferSession(g)
+      assert.equal(g.calls.length, elapsed === 400 ? 1 : 0)
+      if (elapsed === 400) assert.equal(g.calls[0].signal.aborted, true)
+      assert.equal(settled, false)
+
+      const failure = new api.ApiError('unavailable ' + failed, 503)
+      g.replies.groups = () => replacement.promise
+      if (failed === 'settings') g.replies.settings = () => { throw failure }
+      await React.act(async () => session.resolve(original))
+      assert.equal(g.calls.filter(c => c.part === 'groups').length, elapsed === 400 ? 2 : 1)
+      assert.equal(settled, false)
+      await React.act(async () => {
+        if (failed === 'groups') replacement.reject(failure)
+        else replacement.resolve(Response.json([]))
+        await assert.rejects(checking, error => error === failure)
+      })
+      assert.equal(await done, value)
+      await g.tick(10000)
+      assert.equal(writes, 1)
+      assert.equal(checks, failed === 'groups' ? 1 : 0)
+      assert.deepEqual(g.notifications, failed === 'groups' ? [failure.message] : [])
+      assert.equal(g.calls.filter(c => c.part === 'settings').length, 1)
+      assert.equal(g.calls.filter(c => c.part === 'groups').length, elapsed === 400 ? 2 : 1)
+    })
+  }
+}
+
+test('only the latest recheck settles both active and pending write subscribers', async t => {
+  const g = await mount(t)
+  const original = g.current().session
+  g.replies.groups = () => new Promise(() => {})
+  let settled = 0
+  const write = domain => g.current().run(async () => domain, [domain]).finally(() => { settled++ })
+  const active = write('groups')
+  await g.tick(400)
+  const pending = write('settings')
+  await g.tick(100)
+  const first = await deferSession(g)
+  const latest = await deferSession(g)
+  await React.act(async () => {
+    first.session.reject(new api.ApiError('expired', 401))
+    await first.checking
+  })
+  assert.equal(settled, 0)
+  g.replies.groups = []
+  g.replies.settings = unavailable
+  await React.act(async () => {
+    latest.session.resolve(original)
+    await assert.rejects(latest.checking, { status: 503 })
+  })
+  assert.deepEqual(await Promise.all([active, pending]), ['groups', 'settings'])
+  assert.equal(settled, 2)
+  assert.equal(g.notifications.length, 1)
+  assert.equal(g.calls.filter(c => c.part === 'settings').length, 1)
+})
+
+for (const outcome of ['identity change', 'unmount', 'session failure']) {
+  test(`a recheck releases a pending write on ${outcome}`, async t => {
+    const g = await mount(t)
+    const original = g.current().session
+    const value = {}
+    let settled = false
+    const done = g.current().run(async () => value, ['groups']).finally(() => { settled = true })
+    await g.tick(100)
+    const { session, checking } = await deferSession(g)
+    assert.equal(settled, false)
+    if (outcome === 'unmount') {
+      await g.unmount()
+      assert.equal(await done, value)
+      session.resolve(original)
+      await checking
+    } else {
+      await React.act(async () => {
+        if (outcome === 'identity change') {
+          g.replies.groups = unavailable
+          session.resolve({ ...original, username: original.username + '-changed' })
+        } else {
+          session.reject(new api.ApiError('session unavailable', 503))
+        }
+        await assert.rejects(checking, { status: 503 })
+      })
+    }
+    assert.equal(await done, value)
+    assert.equal(g.notifications.length, 0)
+  })
+}
+
 test('only two automatic retries, reset by success, merged on visibility restoration', async t => {
   const g = await mount(t)
   g.replies.analytics = unavailable

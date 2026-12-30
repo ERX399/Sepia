@@ -43,7 +43,7 @@ async function mount(t) {
     './display-format.ts': { syncDisplayPrefs() {} },
     './read-cache.ts': { readCache: { clear() {} } },
     './components/WorkspaceToast': { useWorkspaceToast: () => ({}) },
-    './live-refresh': { LiveRefreshCoalescer: class { cancel() {} supersede() {} } },
+    './live-refresh': { LiveRefreshCoalescer: class { cancel() {} pauseForRecheck() {} finishRecheck() {} supersede() {} } },
     './workspace-data': {
       WorkspaceRefreshQueue: class { run(task) { return task() } },
       workspaceDomains: [],
