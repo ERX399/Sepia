@@ -311,7 +311,9 @@ export default function SettingsView() {
     sent: null, edits: {}, shared: settings.sharedThemeEnabled, awaitingRead: [],
   })
   const saving = sent !== null
-  const draft = { ...settings, ...sent, ...edits }
+  // Keep the submitted switch and later edits visible until readback settles ownership.
+  const pendingThemeKeys: readonly (keyof Settings)[] = pendingShared === undefined ? [] : ['sharedThemeEnabled', ...themeKeys]
+  const draft = { ...settings, sharedThemeEnabled: pendingShared ?? settings.sharedThemeEnabled, ...sent, ...edits }
   const [rateText, setRateText] = useState<string | null>(null)
   const rateInput = rateText ?? String(draft.exchangeRate)
   const active = !!session && status === 'ready'
@@ -391,22 +393,31 @@ export default function SettingsView() {
   }, [settings, saving, isAdmin, isReplica, unconfirmed])
 
   const dirty = patchKeys({ ...sent, ...edits }).some((key) =>
-    (pendingShared === undefined || !themeKeys.includes(key)) && !equalValue(draft[key], settings[key])) ||
+    !pendingThemeKeys.includes(key) && !equalValue(draft[key], settings[key])) ||
     (draft.chinaMode && Number(rateInput) !== draft.exchangeRate)
   const hasDraft = dirty || awaitingRead.some((key) => key in edits)
-  const patchDraft = (patch: Patch) => dispatch({ type: 'edit', patch, settings })
+  const patchDraft = (patch: Patch) => {
+    if (pendingThemeKeys.some((key) => key in patch)) return
+    dispatch({ type: 'edit', patch, settings })
+  }
   const update = <K extends keyof Settings>(key: K, value: Settings[K]) =>
     patchDraft({ [key]: value })
   // While a theme is shared its parts belong to the gateway: only an
   // administrator of a primary gateway may change them, and the navigation
   // style and width shown are the shared ones rather than this browser's.
-  const themeLocked = lockedServerKeys.includes('themeSkin')
+  const themeLocked = pendingShared !== undefined || lockedServerKeys.includes('themeSkin')
   const shownNavLayout = draft.sharedThemeEnabled ? draft.navLayout : navPrefs.layout
   const shownNavWidth = draft.sharedThemeEnabled ? draft.sidebarWidth : navPrefs.width
 
-  const serverChanges = (values: Settings) => isAdmin ? Object.fromEntries(
-    Object.entries(changedServerSettings(values, settings)).filter(([key]) => !isReplica || isSiteLocalSetting(key)),
-  ) : {}
+  const serverChanges = (values: Settings) => {
+    if (!isAdmin) return {}
+    // A pending switch must neither replay the POST nor block unrelated local saves.
+    const candidate = { ...values }
+    for (const key of pendingThemeKeys) Object.assign(candidate, { [key]: settings[key] })
+    return Object.fromEntries(
+      Object.entries(changedServerSettings(candidate, settings)).filter(([key]) => !isReplica || isSiteLocalSetting(key)),
+    )
+  }
   const blocked = unconfirmed > 0 && Object.keys(serverChanges(draft)).length > 0
 
   // run resolves after a committed POST even if the subsequent settings read failed.
@@ -1209,7 +1220,7 @@ export default function SettingsView() {
                   <Toggle
                     label={t('sharedTheme')}
                     checked={draft.sharedThemeEnabled}
-                    disabled={!isAdmin || isReplica}
+                    disabled={!isAdmin || isReplica || pendingShared !== undefined}
                     onChange={() =>
                       patchDraft(
                         draft.sharedThemeEnabled
@@ -1306,11 +1317,11 @@ export default function SettingsView() {
                         type="button"
                         className={shownNavLayout === layout ? 'active' : ''}
                         aria-pressed={shownNavLayout === layout}
-                        onClick={() =>
-                          draft.sharedThemeEnabled
-                            ? update('navLayout', layout)
-                            : persistNav(setNavLayout(navPrefs, layout))
-                        }
+                        onClick={() => {
+                          if (themeLocked) return
+                          if (draft.sharedThemeEnabled) update('navLayout', layout)
+                          else persistNav(setNavLayout(navPrefs, layout))
+                        }}
                       >
                         {t(labelKey)}
                       </button>
@@ -1322,11 +1333,11 @@ export default function SettingsView() {
                     label={t('navWidth')}
                     value={String(shownNavWidth)}
                     options={sidebarWidths.map((width) => String(width))}
-                    onChange={(value) =>
-                      draft.sharedThemeEnabled
-                        ? update('sidebarWidth', Number(value))
-                        : persistNav(setSidebarWidth(navPrefs, Number(value)))
-                    }
+                    onChange={(value) => {
+                      if (themeLocked) return
+                      if (draft.sharedThemeEnabled) update('sidebarWidth', Number(value))
+                      else persistNav(setSidebarWidth(navPrefs, Number(value)))
+                    }}
                   />
                 </SettingRow>
                 </fieldset>

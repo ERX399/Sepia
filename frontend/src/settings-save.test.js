@@ -50,7 +50,8 @@ async function mount(t, initial = {}, role = {}) {
     '../self-update': { formatVersion: () => '' },
     '../model-normalize': { validateNormalizeRules: () => null },
     '../nav': {
-      readNavPrefs: () => nav, sidebarWidths: [216, 240],
+      readNavPrefs: () => nav, sidebarWidths: [216, 240, 264],
+      setNavLayout: (prefs, layout) => ({ ...prefs, layout }),
       setSidebarWidth: (prefs, width) => ({ ...prefs, width }),
       writeNavPrefs: (prefs) => Object.assign(nav, prefs),
     },
@@ -399,6 +400,101 @@ test('F04 retry clears satisfied theme edits and a later external switch clears 
   await s.refresh({ sharedThemeEnabled: false, themeMode: 'system' })
   assert.equal(s.button('followBrowser')['aria-pressed'], true)
   assert.equal(s.button('discardChanges').disabled, true)
+  assert.equal(s.posts.length, 1)
+})
+
+test('F04 failed share read keeps the in-flight width visible through a cross-tab save', async (t) => {
+  const s = await mount(t)
+  await s.click('appearance')
+  await s.change('sharedTheme')
+  await s.save()
+  assert.equal(s.posts[0].body.shared_theme_sidebar_width, 216)
+  await s.change('navWidth', '240')
+  await s.finish(false)
+  // Invoke the callbacks directly even when their fieldsets are disabled.
+  await s.change('navWidth', '264')
+  const shownWidth = s.field('navWidth').value
+  await s.click('general')
+  await s.click('retry')
+  await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: true, sidebarWidth: 216 }))
+  assert.equal(s.posts.length, 1)
+  await s.change('compactTables')
+  await s.save()
+  assert.deepEqual(s.posts[1].body, { shared_theme_sidebar_width: Number(shownWidth) })
+  assert.equal(shownWidth, '240')
+  await s.finish({ sidebarWidth: 240 })
+  assert.equal(s.workspace.settings.compact, true)
+  assert.equal(s.nav.width, 216)
+})
+
+test('F04 failed share read cannot turn a later local preference save into a shared theme write', async (t) => {
+  const s = await mount(t)
+  await s.click('appearance')
+  await s.change('sharedTheme')
+  await s.save()
+  await s.finish(false)
+  await s.change('sharedTheme')
+  await s.change('navWidth', '264')
+  await s.click('navLayoutOctopus')
+  await s.click('lightTheme')
+  assert.equal(s.field('sharedTheme').checked, true)
+  assert.equal(s.field('sharedTheme').disabled, true)
+  for (const control of [s.field('navWidth'), s.button('lightTheme'), s.button('sky')]) {
+    assert.ok(s.find((p) => p.disabled && [...elements(p.children)].includes(control)))
+  }
+  await s.click('retry')
+  await s.change('navWidth', '240')
+  await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: true, sidebarWidth: 216 }))
+  assert.equal(s.field('sharedTheme').disabled, false)
+  await s.click('general')
+  await s.change('compactTables')
+  await s.save()
+  assert.equal(s.posts.length, 1)
+  assert.equal(s.workspace.settings.compact, true)
+  assert.deepEqual(s.nav, { layout: 'sepia', width: 216 })
+})
+
+test('F04 failed unshare read cannot leave a hidden width or report an empty save', async (t) => {
+  const s = await mount(t)
+  await s.click('appearance')
+  await s.change('navWidth', '264')
+  await s.refresh({ sharedThemeEnabled: true, sidebarWidth: 216 })
+  await s.change('sharedTheme')
+  await s.save()
+  assert.deepEqual(s.posts[0].body, { shared_theme_enabled: false })
+  await s.finish(false)
+  await s.change('navWidth', '240')
+  const toggle = s.field('sharedTheme')
+  await s.click('retry')
+  await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: false }))
+  assert.equal(s.field('navWidth').value, '264')
+  const dirty = !s.button('discardChanges').disabled
+  await s.save()
+  assert.deepEqual(s.notices, ['read failed'])
+  assert.equal(dirty, false)
+  assert.equal(toggle.checked, false)
+  assert.equal(toggle.disabled, true)
+  assert.equal(s.posts.length, 1)
+  await s.change('navWidth', '240')
+  assert.equal(s.nav.width, 240)
+})
+
+test('F04 pending unshare keeps earlier theme edits separate from local-only saves', async (t) => {
+  const s = await mount(t, { sharedThemeEnabled: true })
+  await s.click('appearance')
+  await s.change('sharedTheme')
+  await s.save()
+  await s.click('lightTheme')
+  await s.finish(false)
+  await s.click('general')
+  await s.change('compactTables')
+  await s.save()
+  assert.equal(s.workspace.settings.compact, true)
+  assert.equal(s.workspace.settings.themeMode, 'dark')
+  await s.click('retry')
+  await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: false, themeMode: 'dark' }))
+  await s.save()
+  assert.equal(s.workspace.settings.themeMode, 'light')
   assert.equal(s.posts.length, 1)
 })
 
