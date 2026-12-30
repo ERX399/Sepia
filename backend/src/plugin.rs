@@ -112,6 +112,10 @@ fn default_ui_entry() -> String {
 
 impl Manifest {
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_and_collect_origins().map(|_| ())
+    }
+
+    fn validate_and_collect_origins(&self) -> Result<Vec<String>, String> {
         if self.host_api != HOST_API {
             return Err(format!("unsupported host_api {}", self.host_api));
         }
@@ -133,11 +137,6 @@ impl Manifest {
         for permission in &self.permissions {
             if !PERMISSIONS.contains(&permission.as_str()) {
                 return Err(format!("unknown permission {permission}"));
-            }
-        }
-        for origin in &self.http_origins {
-            if url::Url::parse(origin).is_err() {
-                return Err(format!("invalid http_origin {origin}"));
             }
         }
         if self.timeout_ms == 0 || self.timeout_ms > MAX_TIMEOUT_MS {
@@ -163,7 +162,29 @@ impl Manifest {
         {
             return Err("provider events require provider permission".into());
         }
-        Ok(())
+        self.http_origins
+            .iter()
+            .map(|value| declared_http_origin(value).map(|origin| origin.ascii_serialization()))
+            .collect()
+    }
+
+    fn allowed_http_url(&self, value: &str) -> Result<url::Url, String> {
+        let url = http_url(value)?;
+        let origin = url.origin();
+        // Stored manifests can predate canonicalization. Ignore invalid entries
+        // rather than turning a path-scoped declaration into a whole origin.
+        if self
+            .http_origins
+            .iter()
+            .any(|allowed| declared_http_origin(allowed).is_ok_and(|item| item == origin))
+        {
+            Ok(url)
+        } else {
+            Err(format!(
+                "origin {} not in http_origins",
+                origin.ascii_serialization()
+            ))
+        }
     }
     pub fn has_event(&self, event: &str) -> bool {
         self.events.iter().any(|item| item == event)
@@ -172,6 +193,35 @@ impl Manifest {
         self.permissions.iter().any(|item| item == permission)
     }
 }
+
+fn http_url(value: &str) -> Result<url::Url, String> {
+    let url = url::Url::parse(value).map_err(|_| "invalid http url")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("invalid http url".into());
+    }
+    Ok(url)
+}
+
+fn declared_http_origin(value: &str) -> Result<url::Origin, String> {
+    // Check the original spelling before URL parsing can collapse dot segments,
+    // backslashes or empty userinfo into an apparently bare origin.
+    let invalid = "invalid http_origin";
+    let (scheme, authority) = value.split_once("://").ok_or(invalid)?;
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https")
+        || authority.is_empty()
+        || authority.contains(['/', '\\', '@', '?', '#'])
+        || authority.ends_with(':')
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(invalid.into());
+    }
+    Ok(http_url(value).map_err(|_| invalid)?.origin())
+}
+
 fn valid_id(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.len() < 2 || bytes.len() > 64 || !bytes[0].is_ascii_lowercase() {
@@ -251,8 +301,8 @@ pub fn parse_package(bytes: &[u8]) -> Result<Package, String> {
         }
         return Err(format!("unexpected package entry {name}"));
     }
-    let manifest = manifest.ok_or("manifest.json missing")?;
-    manifest.validate()?;
+    let mut manifest = manifest.ok_or("manifest.json missing")?;
+    manifest.http_origins = manifest.validate_and_collect_origins()?;
     let wasm = wasm.ok_or("plugin.wasm missing")?;
     if let Some(ui_manifest) = &manifest.ui
         && !ui.contains_key(&ui_manifest.entry)
@@ -2333,20 +2383,7 @@ async fn host_http(
         .get("url")
         .and_then(Value::as_str)
         .ok_or("http url required")?;
-    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
-    let origin = format!(
-        "{}://{}{}",
-        parsed.scheme(),
-        parsed.host_str().unwrap_or(""),
-        parsed.port().map(|p| format!(":{p}")).unwrap_or_default()
-    );
-    if !manifest
-        .http_origins
-        .iter()
-        .any(|allowed| allowed.trim_end_matches('/') == origin)
-    {
-        return Err(format!("origin {origin} not in http_origins"));
-    }
+    let url = manifest.allowed_http_url(url)?;
     let method = payload
         .get("method")
         .and_then(Value::as_str)
@@ -3334,6 +3371,73 @@ mod tests {
     #[test]
     fn package_requires_wasm_magic_and_manifest() {
         assert!(parse_package(b"not a zip").is_err());
+    }
+
+    #[test]
+    fn package_stores_canonical_http_origins_and_legacy_manifests_match() {
+        use std::io::Write;
+        let manifest: Manifest = serde_json::from_value(json!({
+            "id": "demo", "name": "Demo", "version": "1.0.0",
+            "http_origins": [
+                "HTTPS://Example.COM:443/", "http://[0:0:0:0:0:0:0:1]:80", "https://bücher.example:8443"
+            ]
+        })).unwrap();
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("manifest.json", options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.start_file("plugin.wasm", options).unwrap();
+        zip.write_all(b"\0asm").unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let installed = parse_package(&bytes).unwrap().manifest;
+        assert_eq!(
+            installed.http_origins,
+            [
+                "https://example.com",
+                "http://[::1]",
+                "https://xn--bcher-kva.example:8443"
+            ]
+        );
+        for current in [manifest, installed] {
+            for request in [
+                "https://example.com/path?q=1",
+                "http://[::1]/",
+                "https://xn--bcher-kva.example:8443/api",
+            ] {
+                assert!(current.allowed_http_url(request).is_ok());
+            }
+            for request in [
+                "http://example.com",
+                "https://example.com:8443",
+                "https://other.example.com",
+                "https://bücher.example",
+            ] {
+                assert!(current.allowed_http_url(request).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_http_origins_cannot_grant_site_wide_access() {
+        for value in [
+            "ftp://example.com",
+            "https://example.com/sub",
+            "https://example.com/sub/..",
+            "https://example.com//",
+            "https://example.com?",
+            "https://example.com/#",
+            "https://@example.com",
+            "https://example.com\\",
+            "https:example.com",
+        ] {
+            let manifest: Manifest = serde_json::from_value(json!({
+                "id": "demo", "name": "Demo", "version": "1.0.0", "http_origins": [value]
+            }))
+            .unwrap();
+            assert_eq!(manifest.validate().unwrap_err(), "invalid http_origin");
+            assert!(manifest.allowed_http_url("https://example.com/").is_err());
+        }
     }
     #[test]
     fn package_reader_stops_at_the_first_excess_byte() {
