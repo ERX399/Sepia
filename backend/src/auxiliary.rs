@@ -847,14 +847,13 @@ fn build_request(
             Payload::None => builder,
             Payload::Json { bytes, value } => {
                 // Every attempt starts with the same privacy-checked payload.
-                if (!prepared.suno && prepared.model.as_deref() != Some(model))
-                    || !rewrite.param_replace.is_empty()
-                    || !rewrite.param_defaults.is_empty()
+                if !prepared.suno
+                    && (prepared.model.as_deref() != Some(model)
+                        || !rewrite.param_replace.is_empty()
+                        || !rewrite.param_defaults.is_empty())
                 {
                     let mut value = value.clone();
-                    if !prepared.suno
-                        && let Some(object) = value.as_object_mut()
-                    {
+                    if let Some(object) = value.as_object_mut() {
                         object.insert("model".into(), json!(model));
                     }
                     builder.json(&crate::rewrite::apply_raw_params(value, rewrite))
@@ -1835,6 +1834,74 @@ async fn record_attempt(state: &AppState, attempt: crate::observability::NewAtte
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn built_request(
+        prepared: &Prepared,
+        rewrite: &crate::rewrite::RewriteConfig,
+    ) -> reqwest::Request {
+        let provider = crate::Provider {
+            id: 1,
+            name: "test".into(),
+            protocol: ProviderProtocol::OpenAI,
+            endpoint: "https://example.invalid".into(),
+            models: vec![],
+            key_count: 1,
+            group_id: String::new(),
+            enabled: true,
+            plugin_id: None,
+            proxy_pool_id: None,
+            rewrite: Default::default(),
+        };
+        build_request(
+            &reqwest::Client::new(),
+            &provider,
+            "",
+            prepared,
+            rewrite,
+            "target",
+        )
+        .build()
+        .unwrap()
+    }
+
+    #[test]
+    fn suno_preserves_prepared_json_despite_chat_parameter_rules() {
+        let rewrite = crate::rewrite::RewriteConfig {
+            param_replace: vec![crate::rewrite::ParamReplaceRule {
+                field: "prompt".into(),
+                pattern: "original".into(),
+                replacement: "changed".into(),
+            }],
+            param_defaults: vec![crate::rewrite::ParamDefaultRule {
+                field: "temperature".into(),
+                value: json!(0.5),
+            }],
+            ..Default::default()
+        };
+        let body = Bytes::from_static(br#"{ "prompt": "original", "tags": "jazz" }"#);
+        let value = serde_json::from_slice(&body).unwrap();
+        let mut submit = json_prepared("suno/submit/music", Some("suno"), body.clone(), value);
+        submit.suno = true;
+        submit.model = Some("suno_music".into());
+        let request = built_request(&submit, &rewrite);
+        assert_eq!(request.body().unwrap().as_bytes().unwrap(), &body[..]);
+
+        let batch = Bytes::from_static(br#"{ "ids": ["upstream-id"] }"#);
+        let value = serde_json::from_slice(&batch).unwrap();
+        let mut fetch = json_prepared("suno/fetch", None, batch.clone(), value);
+        fetch.suno = true;
+        let request = built_request(&fetch, &rewrite);
+        assert_eq!(request.body().unwrap().as_bytes().unwrap(), &batch[..]);
+
+        let value = serde_json::from_slice(&body).unwrap();
+        let image = json_prepared("images/generations", None, body, value);
+        let request = built_request(&image, &rewrite);
+        let bytes = request.body().unwrap().as_bytes().unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(bytes).unwrap(),
+            json!({"model": "target", "prompt": "changed", "tags": "jazz", "temperature": 0.5})
+        );
+    }
 
     #[test]
     fn batch_logs_client_ids_and_sends_only_upstream_ids() {
