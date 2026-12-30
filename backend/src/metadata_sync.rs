@@ -106,6 +106,12 @@ pub struct MetadataSyncJob {
     cancel: watch::Sender<bool>,
     /// The job's outcome, once it has ended.
     finished: watch::Sender<Option<Result<serde_json::Value, String>>>,
+    #[cfg(test)]
+    pub(crate) before_write: crate::job_test::Pause,
+    #[cfg(test)]
+    pub(crate) writing: crate::job_test::Pause,
+    #[cfg(test)]
+    pub(crate) committed: crate::job_test::Pause,
 }
 
 impl MetadataSyncJob {
@@ -131,6 +137,12 @@ impl MetadataSyncJob {
             }),
             cancel: watch::channel(false).0,
             finished: watch::channel(None).0,
+            #[cfg(test)]
+            before_write: Default::default(),
+            #[cfg(test)]
+            writing: Default::default(),
+            #[cfg(test)]
+            committed: Default::default(),
         })
     }
 
@@ -215,9 +227,14 @@ impl MetadataSyncJob {
         self.progress.lock().unwrap().warnings = warnings.to_vec();
     }
 
-    /// The fetches are over and the catalog is about to be written.
-    pub fn set_writing(&self) {
-        self.progress.lock().unwrap().phase = "writing";
+    /// A write and an accepted cancellation are mutually exclusive.
+    pub(crate) fn try_begin_write(&self) -> bool {
+        let mut progress = self.progress.lock().unwrap();
+        if progress.phase != "fetching" || self.is_cancelled() {
+            return false;
+        }
+        progress.phase = "writing";
+        true
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -228,9 +245,14 @@ impl MetadataSyncJob {
         self.finished.borrow().is_none()
     }
 
-    pub fn cancel(&self) {
+    pub(crate) fn try_cancel(&self) -> bool {
+        let progress = self.progress.lock().unwrap();
+        if progress.phase != "fetching" {
+            return false;
+        }
         // `send_replace` records the flag even when no fetch is waiting on it.
         self.cancel.send_replace(true);
+        true
     }
 
     /// Resolves once the job has been cancelled.
@@ -246,9 +268,18 @@ impl MetadataSyncJob {
         }
     }
 
-    fn end(&self, phase: &'static str, outcome: Result<serde_json::Value, String>) {
-        self.progress.lock().unwrap().phase = phase;
-        // `send_replace` keeps the outcome even when nobody is waiting for it.
+    fn end(&self, outcome: Result<serde_json::Value, String>) {
+        let mut progress = self.progress.lock().unwrap();
+        let (phase, outcome) = match outcome {
+            Ok(summary) => ("done", Ok(summary)),
+            Err(_) if progress.phase == "fetching" && self.is_cancelled() => {
+                ("cancelled", Err(CANCELLED.to_string()))
+            }
+            Err(message) => ("failed", Err(message)),
+        };
+        // Publish both fields under the snapshot lock, including on a fetch failure
+        // racing the last cancellation request.
+        progress.phase = phase;
         self.finished.send_replace(Some(outcome));
     }
 }
@@ -308,18 +339,9 @@ fn start_configured(
         let outcome = crate::admin::sync_model_metadata_value(&task_state, Some(&task_job))
             .await
             .map_err(|(_, message)| message);
-        // A cancelled job changed nothing; one that applied the catalog
-        // announces it to open consoles, as the MCP tool does.
-        let cancelled = task_job.is_cancelled();
-        let phase = if cancelled {
-            "cancelled"
-        } else if outcome.is_ok() {
-            "done"
-        } else {
-            "failed"
-        };
-        task_job.end(phase, outcome);
-        if phase == "done" {
+        let applied = outcome.is_ok();
+        task_job.end(outcome);
+        if applied {
             task_state.events.publish(&["providers", "routes"]);
         }
     });
@@ -346,10 +368,7 @@ mod tests {
         use crate::job_test::{bounded, finished, race, source};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::Store::connect(&dir.path().join("catalog.db"))
-            .await
-            .unwrap();
-        let mut state = crate::server::AppState::for_testing(store).await;
+        let mut state = crate::job_test::state(dir.path()).await;
         let (url, mut requests) = source().await;
         state.metadata_source = url;
         let callers = state.clone();
@@ -363,7 +382,7 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &state.metadata_sync_jobs.get().unwrap()));
         let _pending = bounded(requests.recv()).await.unwrap();
         assert!(Arc::ptr_eq(&a, &super::start_sync(&state)));
-        state.metadata_sync_jobs.running().unwrap().cancel();
+        assert!(state.metadata_sync_jobs.running().unwrap().try_cancel());
         finished(&a.finished).await;
         assert_eq!(a.snapshot().phase, "cancelled");
         assert!(requests.is_empty());
@@ -371,8 +390,41 @@ mod tests {
 
         let next = super::start_sync(&state);
         assert!(!Arc::ptr_eq(&a, &next));
-        next.cancel();
+        assert!(next.try_cancel());
         finished(&next.finished).await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_write_have_one_winner() {
+        let pending = job();
+        let contenders = pending.clone();
+        let [cancelled, writing] = crate::job_test::race(move |i, barrier| {
+            barrier.wait();
+            if i == 0 {
+                contenders.try_cancel()
+            } else {
+                contenders.try_begin_write()
+            }
+        })
+        .await;
+        assert_ne!(cancelled, writing);
+        assert_eq!(pending.is_cancelled(), cancelled);
+        assert_eq!(pending.snapshot().phase == "writing", writing);
+    }
+
+    #[test]
+    fn fetch_failure_and_cancel_are_ordered_by_completion() {
+        let failed = job();
+        failed.end(Err(CANCELLED.into()));
+        assert!(!failed.try_cancel());
+        assert_eq!(failed.snapshot().phase, "failed");
+
+        let cancelled = job();
+        assert!(cancelled.try_cancel());
+        assert!(!cancelled.try_begin_write());
+        cancelled.end(Err("last source failed".into()));
+        assert_eq!(cancelled.snapshot().phase, "cancelled");
+        assert_eq!(cancelled.snapshot().error.as_deref(), Some(CANCELLED));
     }
 
     #[test]
@@ -411,11 +463,11 @@ mod tests {
         assert!(snapshot.sources[1].error.is_none());
         assert_eq!(snapshot.warnings.len(), 1);
 
-        job.set_writing();
+        assert!(job.try_begin_write());
         assert_eq!(job.snapshot().phase, "writing");
 
         let summary = json!({"count": 3, "prices_filled": 1});
-        job.end("done", Ok(summary.clone()));
+        job.end(Ok(summary.clone()));
         let snapshot = job.snapshot();
         assert_eq!(snapshot.phase, "done");
         assert_eq!(snapshot.result, Some(summary));
@@ -427,13 +479,13 @@ mod tests {
     fn a_cancelled_job_keeps_its_reason() {
         let job = job();
         assert!(!job.is_cancelled());
-        job.cancel();
+        assert!(job.try_cancel());
         assert!(job.is_cancelled());
 
         // The sync answers a cancelled fetch with the sentinel and the job
         // reports that reason instead of a result.
         job.source_done(Source::OpenRouter);
-        job.end("cancelled", Err(CANCELLED.to_string()));
+        job.end(Err(CANCELLED.to_string()));
         let snapshot = job.snapshot();
         assert_eq!(snapshot.phase, "cancelled");
         assert_eq!(snapshot.error.as_deref(), Some(CANCELLED));

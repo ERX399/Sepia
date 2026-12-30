@@ -31,6 +31,37 @@ pub async fn finished<T>(outcome: &watch::Sender<Option<T>>) {
     drop(bounded(receiver.wait_for(Option::is_some)).await.unwrap());
 }
 
+/// An optional pause on one test job, armed before releasing its source.
+#[derive(Default)]
+pub struct Pause(std::sync::Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>);
+
+impl Pause {
+    pub fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (arrive, arrived) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        *self.0.lock().unwrap() = Some((arrive, resume));
+        (arrived, release)
+    }
+
+    pub async fn wait(&self) {
+        let gate = self.0.lock().unwrap().take();
+        if let Some((arrive, resume)) = gate {
+            arrive.send(()).unwrap();
+            resume.await.unwrap();
+        }
+    }
+}
+
+pub async fn state(directory: &std::path::Path) -> crate::server::AppState {
+    let store = crate::Store::connect(&directory.join("jobs.db"))
+        .await
+        .unwrap();
+    let mut state = crate::server::AppState::for_testing(store).await;
+    state.data_directory = directory.to_owned();
+    state.http.lock().unwrap().1 = reqwest::Client::builder().no_proxy().build().unwrap();
+    state
+}
+
 /// Each request reports its arrival and waits for its own response.
 pub async fn source() -> (
     String,

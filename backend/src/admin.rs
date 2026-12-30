@@ -1765,12 +1765,14 @@ async fn metadata_sync_job(State(state): State<AppState>) -> Response {
 /// Cancels the running metadata sync job: the sources still being fetched
 /// are released at once and no catalog is applied.
 async fn cancel_metadata_sync(State(state): State<AppState>) -> Response {
-    match state.metadata_sync_jobs.running() {
-        Some(job) => {
-            job.cancel();
+    match state.metadata_sync_jobs.get() {
+        Some(job) if job.try_cancel() => {
             (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
         }
-        None => error(StatusCode::CONFLICT, "no metadata sync in progress"),
+        Some(job) if job.is_running() => {
+            error(StatusCode::CONFLICT, "metadata sync is already writing")
+        }
+        _ => error(StatusCode::CONFLICT, "no metadata sync in progress"),
     }
 }
 /// Multi-source model metadata sync shared by the console's job and the MCP
@@ -1901,12 +1903,6 @@ pub(crate) async fn sync_model_metadata_value(
     }
     if let Some(job) = job {
         job.set_warnings(&warnings);
-        // A cancel that landed while the last sources were still being
-        // parsed applies nothing.
-        if job.is_cancelled() {
-            return Err(cancelled());
-        }
-        job.set_writing();
     }
     if entries.is_empty() {
         return Err((
@@ -1915,6 +1911,15 @@ pub(crate) async fn sync_model_metadata_value(
         ));
     }
     let source_label = labels.join(" + ");
+    if let Some(job) = job {
+        #[cfg(test)]
+        job.before_write.wait().await;
+        if !job.try_begin_write() {
+            return Err(cancelled());
+        }
+        #[cfg(test)]
+        job.writing.wait().await;
+    }
     let prices_filled = match state
         .store
         .replace_catalog(&source_label, &entries, &snapshots)
@@ -1923,6 +1928,10 @@ pub(crate) async fn sync_model_metadata_value(
         Ok(filled) => filled,
         Err(message) => return Err((StatusCode::INTERNAL_SERVER_ERROR, message)),
     };
+    #[cfg(test)]
+    if let Some(job) = job {
+        job.committed.wait().await;
+    }
     // Prices/contexts feed cost-optimized and context-fit ordering.
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         eprintln!("management: runtime snapshot refresh failed: {message}");
@@ -5070,6 +5079,122 @@ async fn cancel_proxy_subscription_refresh(
             StatusCode::CONFLICT,
             "no proxy subscription refresh in progress",
         ),
+    }
+}
+
+#[cfg(test)]
+mod metadata_sync_tests {
+    use super::*;
+    use crate::job_test::{bounded, source};
+    use crate::metadata_sync::{MetadataSyncJob, MetadataSyncSnapshot, start_sync};
+
+    const CATALOG: &str = r#"{"data":[{"id":"sample-model"}]}"#;
+
+    async fn cancel(state: &AppState) -> StatusCode {
+        cancel_metadata_sync(State(state.clone())).await.status()
+    }
+
+    async fn terminal(job: &MetadataSyncJob) -> MetadataSyncSnapshot {
+        bounded(async {
+            loop {
+                let snapshot = job.snapshot();
+                match snapshot.phase {
+                    "fetching" | "writing" => {
+                        assert!(snapshot.result.is_none() && snapshot.error.is_none());
+                        tokio::task::yield_now().await;
+                    }
+                    "done" => {
+                        assert!(snapshot.result.is_some() && snapshot.error.is_none());
+                        return snapshot;
+                    }
+                    _ => {
+                        assert!(snapshot.result.is_none() && snapshot.error.is_some());
+                        return snapshot;
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn cancel_before_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::job_test::state(dir.path()).await;
+        let (url, mut requests) = source().await;
+        state.metadata_source = url;
+        let mut events = state.events.subscribe();
+        let job = start_sync(&state);
+        let (ready, release) = job.before_write.arm();
+        bounded(requests.recv())
+            .await
+            .unwrap()
+            .send(CATALOG)
+            .unwrap();
+        bounded(ready).await.unwrap();
+        assert_eq!(cancel(&state).await, StatusCode::ACCEPTED);
+        assert_eq!(cancel(&state).await, StatusCode::ACCEPTED);
+        release.send(()).unwrap();
+        assert_eq!(terminal(&job).await.phase, "cancelled");
+        assert_eq!(cancel(&state).await, StatusCode::CONFLICT);
+        assert!(state.store.model_metadata().await.unwrap().is_empty());
+        assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn commit_beats_late_cancel() {
+        for (fail_write, fail_refresh) in [(false, false), (true, false), (false, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut state = crate::job_test::state(dir.path()).await;
+            let (url, mut requests) = source().await;
+            state.metadata_source = url;
+            let mut events = state.events.subscribe();
+            let job = start_sync(&state);
+            let (writing, write) = job.writing.arm();
+            let (committed, refresh) = job.committed.arm();
+            bounded(requests.recv())
+                .await
+                .unwrap()
+                .send(CATALOG)
+                .unwrap();
+            bounded(writing).await.unwrap();
+            assert_eq!(job.snapshot().phase, "writing");
+            assert_eq!(cancel(&state).await, StatusCode::CONFLICT);
+            assert!(!job.is_cancelled());
+            if fail_write {
+                state.store.pool.raw().close().await;
+            }
+            write.send(()).unwrap();
+            if !fail_write {
+                bounded(committed).await.unwrap();
+                assert_eq!(state.store.model_metadata().await.unwrap().len(), 1);
+                assert_eq!(cancel(&state).await, StatusCode::CONFLICT);
+                assert!(!job.is_cancelled());
+                assert!(events.try_recv().is_err());
+                if fail_refresh {
+                    state.store.pool.raw().close().await;
+                }
+                refresh.send(()).unwrap();
+            }
+            let snapshot = terminal(&job).await;
+            if fail_write || fail_refresh {
+                assert_eq!(snapshot.phase, "failed");
+                if fail_refresh {
+                    assert!(snapshot.error.unwrap().contains("configuration saved"));
+                }
+            } else {
+                assert_eq!(snapshot.phase, "done");
+                assert_eq!(snapshot.result.unwrap()["count"], 1);
+            }
+            assert_eq!(cancel(&state).await, StatusCode::CONFLICT);
+            if !fail_write {
+                assert_eq!(
+                    bounded(events.recv()).await.unwrap(),
+                    ["providers", "routes"]
+                );
+            }
+            assert!(events.try_recv().is_err());
+        }
     }
 }
 
