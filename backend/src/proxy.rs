@@ -1478,23 +1478,10 @@ impl ProxyRuntime {
         direct: reqwest::Client,
         make_client: impl FnOnce(&Candidate) -> Result<reqwest::Client, String>,
     ) -> Selection {
-        let Some(pool_id) = pool_id.filter(|_| enabled) else {
+        let Ok(Some(candidate)) = self.pick_candidate(store, keys, pool_id, enabled).await else {
             return Selection::direct(direct);
         };
-        let ready = self.tunnel_ready();
-        let candidates = match store.candidates(pool_id, keys, &ready).await {
-            Ok(candidates) if !candidates.is_empty() => candidates,
-            _ => return Selection::direct(direct),
-        };
-        let index = {
-            let mut inner = self.inner.lock().unwrap();
-            let cursor = inner.cursors.entry(pool_id).or_insert(0);
-            let index = *cursor % candidates.len();
-            *cursor = cursor.wrapping_add(1);
-            index
-        };
-        let candidate = &candidates[index];
-        match make_client(candidate) {
+        match make_client(&candidate) {
             Ok(client) => Selection {
                 client,
                 entry_id: Some(candidate.entry_id),
@@ -1508,6 +1495,33 @@ impl ProxyRuntime {
                 Selection::direct(direct)
             }
         }
+    }
+
+    // None is an intentional direct connection. Only HTTP may also fall back
+    // to direct on Err, when the configured pool could not supply a node.
+    pub(crate) async fn pick_candidate(
+        &self,
+        store: &Store,
+        keys: &crate::KeyStore,
+        pool_id: Option<i64>,
+        enabled: bool,
+    ) -> Result<Option<Candidate>, ()> {
+        let Some(pool_id) = pool_id.filter(|_| enabled) else {
+            return Ok(None);
+        };
+        let ready = self.tunnel_ready();
+        let mut candidates = store
+            .candidates(pool_id, keys, &ready)
+            .await
+            .map_err(|_| ())?;
+        if candidates.is_empty() {
+            return Err(());
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let cursor = inner.cursors.entry(pool_id).or_insert(0);
+        let index = *cursor % candidates.len();
+        *cursor = cursor.wrapping_add(1);
+        Ok(Some(candidates.swap_remove(index)))
     }
 
     fn client_for(

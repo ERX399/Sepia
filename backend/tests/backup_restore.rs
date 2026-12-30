@@ -14,7 +14,9 @@ use sepia_gateway::{
     server::{AppState, app},
 };
 use serde_json::{Value, json};
-use tempfile::tempdir;
+#[path = "support/private_tempdir.rs"]
+mod private_tempdir;
+use private_tempdir::private_tempdir;
 use tokio::net::TcpListener;
 
 const ADMIN_PASSWORD: &str = "correct horse battery";
@@ -227,7 +229,7 @@ async fn login(base: &str, username: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_replaces_the_active_database_with_the_backup() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let store = Store::connect(&directory.path().join("sepia.db"))
         .await
         .unwrap();
@@ -301,7 +303,7 @@ async fn restore_adopts_the_master_key_of_another_gateway() {
     // The restoring gateway uses the debug key store, so the installed key
     // lands in its temporary directory and never in the developer's keyring.
     unsafe { std::env::set_var("SEPIA_DEV_INSECURE_KEYSTORE", "1") };
-    let source = tempdir().unwrap();
+    let source = private_tempdir();
     let source_store = Store::connect(&source.path().join("sepia.db"))
         .await
         .unwrap();
@@ -319,7 +321,7 @@ async fn restore_adopts_the_master_key_of_another_gateway() {
         .join(format!("{}.sepia", record.id));
 
     // A second gateway with its own master key and its own administrator.
-    let target = tempdir().unwrap();
+    let target = private_tempdir();
     let target_store = Store::connect(&target.path().join("sepia.db"))
         .await
         .unwrap();
@@ -382,7 +384,7 @@ async fn restore_adopts_the_master_key_of_another_gateway() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backup_without_an_administrator_is_refused_before_anything_is_replaced() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let store = Store::connect(&directory.path().join("sepia.db"))
         .await
         .unwrap();
@@ -396,7 +398,7 @@ async fn a_backup_without_an_administrator_is_refused_before_anything_is_replace
 
     // Re-encrypt the record's archive with a snapshot of an uninitialized
     // gateway: valid, decryptable, but nothing to sign in with.
-    let empty = tempdir().unwrap();
+    let empty = private_tempdir();
     let empty_store = Store::connect(&empty.path().join("sepia.db"))
         .await
         .unwrap();
@@ -476,7 +478,7 @@ async fn a_backup_without_an_administrator_is_refused_before_anything_is_replace
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_engine_generic_copy_round_trips_through_sqlite() {
     // The code path the server engines take, with SQLite on both sides.
-    let source = tempdir().unwrap();
+    let source = private_tempdir();
     let store = Store::connect(&source.path().join("sepia.db"))
         .await
         .unwrap();
@@ -487,7 +489,7 @@ async fn the_engine_generic_copy_round_trips_through_sqlite() {
         .await
         .unwrap();
 
-    let target = tempdir().unwrap();
+    let target = private_tempdir();
     let target_store = Store::connect(&target.path().join("sepia.db"))
         .await
         .unwrap();
@@ -515,7 +517,7 @@ async fn the_engine_generic_copy_round_trips_through_sqlite() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restore_endpoints_reject_bad_input_without_disturbing_the_database() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let store = Store::connect(&directory.path().join("sepia.db"))
         .await
         .unwrap();
@@ -619,7 +621,7 @@ async fn restore_endpoints_reject_bad_input_without_disturbing_the_database() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backup_file_is_uploaded_in_chunks_and_registered_as_a_local_backup() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let store = Store::connect(&directory.path().join("sepia.db"))
         .await
         .unwrap();
@@ -839,7 +841,7 @@ async fn upload_as_administrator(
 
 /// The archive of a seeded gateway, as a console uploads it.
 async fn archive_of(seed_name: &str) -> (tempfile::TempDir, Vec<u8>) {
-    let source = tempdir().unwrap();
+    let source = private_tempdir();
     let source_store = Store::connect(&source.path().join("sepia.db"))
         .await
         .unwrap();
@@ -859,7 +861,7 @@ async fn archive_of(seed_name: &str) -> (tempfile::TempDir, Vec<u8>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn import_finish_runs_as_a_job() {
     let (_source, bytes) = archive_of("From the backup").await;
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let store = Store::connect(&directory.path().join("sepia.db"))
         .await
         .unwrap();
@@ -929,7 +931,7 @@ async fn a_recovery_import_hands_the_console_a_restore_id() {
     // directory where the restore would stage the backup's key: the restore
     // stops there, before the database is touched and before the restart a
     // finished restore ends with.
-    let target = tempdir().unwrap();
+    let target = private_tempdir();
     let target_store = Store::connect(&target.path().join("sepia.db"))
         .await
         .unwrap();
@@ -1048,7 +1050,7 @@ async fn a_recovery_import_hands_the_console_a_restore_id() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_uninitialized_gateway_accepts_upload_chunks_only_with_its_bootstrap_token() {
-    let directory = tempdir().unwrap();
+    let directory = private_tempdir();
     let store = Store::connect(&directory.path().join("sepia.db"))
         .await
         .unwrap();
@@ -1113,7 +1115,7 @@ async fn an_uninitialized_gateway_accepts_upload_chunks_only_with_its_bootstrap_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_key_stage_lifts_the_maintenance_freeze() {
-    let source = tempdir().unwrap();
+    let source = private_tempdir();
     let source_store = Store::connect(&source.path().join("sepia.db"))
         .await
         .unwrap();
@@ -1127,7 +1129,7 @@ async fn a_failed_key_stage_lifts_the_maintenance_freeze() {
 
     // A gateway with another master key, and a directory where the staged key
     // would be written: staging it fails before the database is touched.
-    let target = tempdir().unwrap();
+    let target = private_tempdir();
     let target_store = Store::connect(&target.path().join("sepia.db"))
         .await
         .unwrap();
@@ -1278,7 +1280,7 @@ async fn mysql_backup_and_restore_when_test_server_configured() {
 async fn server_round_trip(kind: database::DatabaseKind, base_url: &str) {
     let isolated = ServerDatabase::create(kind, base_url).await;
     let url = isolated.url(base_url);
-    let server_dir = tempdir().unwrap();
+    let server_dir = private_tempdir();
     let server_store = Store::connect_url(&url).await.unwrap();
     let server = state_for(server_store, server_dir.path(), KeyStore::testing()).await;
     seed(&server.store, &server.keys, "Server").await;
@@ -1353,7 +1355,7 @@ async fn server_round_trip(kind: database::DatabaseKind, base_url: &str) {
     assert_seeded(&server.store, &server.keys, "Server").await;
 
     // 2. The same archive restores into a plain SQLite gateway.
-    let sqlite_dir = tempdir().unwrap();
+    let sqlite_dir = private_tempdir();
     let sqlite_store = Store::connect(&sqlite_dir.path().join("sepia.db"))
         .await
         .unwrap();

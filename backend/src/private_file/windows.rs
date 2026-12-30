@@ -8,7 +8,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
-    ptr::{addr_of, null, null_mut},
+    ptr::{addr_of, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree},
@@ -22,13 +22,25 @@ use windows_sys::Win32::{
         OWNER_SECURITY_INFORMATION, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
     },
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
-        READ_CONTROL,
+        BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE,
+        FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA,
+        GetFileInformationByHandle, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
     },
     System::SystemServices::ACCESS_ALLOWED_ACE_TYPE,
 };
+
+/// Rights that let an account create, replace or remove entries, the Windows
+/// counterpart of the group/other write bits a mode 0700 directory clears.
+const WRITE_ACCESS: u32 = FILE_WRITE_DATA
+    | FILE_APPEND_DATA
+    | FILE_DELETE_CHILD
+    | FILE_WRITE_EA
+    | FILE_WRITE_ATTRIBUTES
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER;
 
 struct Local(*mut c_void);
 
@@ -209,9 +221,9 @@ fn check_acl(file: &File, directory: bool) -> io::Result<()> {
     unsafe {
         if owner.is_null()
             || acl.is_null()
-            || EqualSid(user.0, owner) == 0
             || GetSecurityDescriptorControl(descriptor.0, &mut control, &mut revision) == 0
             || (!directory && (control & SE_DACL_PROTECTED == 0 || (*acl).AceCount != 1))
+            || (EqualSid(user.0, owner) == 0 && !(directory && is_privileged(owner)))
         {
             return Err(denied("private file owner or DACL is invalid"));
         }
@@ -226,8 +238,10 @@ fn check_acl(file: &File, directory: bool) -> io::Result<()> {
             }
             let principal = addr_of!((*ace).SidStart).cast_mut().cast();
             if EqualSid(user.0, principal) == 0 {
-                // Existing service directories may also grant SYSTEM and Administrators access.
-                if !directory || !is_privileged(principal) {
+                // An existing service directory, like a mode 0755 parent on Unix, may
+                // let other accounts list and read it, and may grant SYSTEM and
+                // Administrators access; none of them may be able to write to it.
+                if !directory || ((*ace).Mask & WRITE_ACCESS != 0 && !is_privileged(principal)) {
                     return Err(denied("another account has access to the private file"));
                 }
             } else if !directory && ((*ace).Mask != FILE_ALL_ACCESS || (*ace).Header.AceFlags != 0)
@@ -241,11 +255,13 @@ fn check_acl(file: &File, directory: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn is_privileged(principal: *mut c_void) -> bool {
+// SYSTEM and Administrators are the accounts Windows itself makes the owner of
+// everything an elevated service creates.
+// SAFETY: caller passes a valid SID from the live ACL or the owner.
+unsafe fn is_privileged(principal: *mut c_void) -> bool {
     use windows_sys::Win32::Security::{
         IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
-    // SAFETY: caller passes a valid SID in the live ACL.
     unsafe {
         IsWellKnownSid(principal, WinLocalSystemSid) != 0
             || IsWellKnownSid(principal, WinBuiltinAdministratorsSid) != 0

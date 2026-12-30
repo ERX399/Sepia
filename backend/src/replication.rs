@@ -443,6 +443,14 @@ impl Store {
         Ok(())
     }
 
+    /// Best-effort invalidation after a committed write. A notification failure
+    /// must not make callers retry a change that was already persisted.
+    pub(crate) async fn notify_replicas(&self) {
+        if let Err(error) = self.bump_config_version().await {
+            eprintln!("config version bump failed: {error}");
+        }
+    }
+
     /// Turns this gateway into a replica of `primary_url` and revokes every
     /// pairing it issued while it was a primary (a replica is never a source).
     pub async fn link_replica(

@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::net::TcpListener;
 
+#[path = "support/multipart.rs"]
+mod multipart;
+
 const WASM: &[u8] = include_bytes!("fixtures/echo.wasm");
 
 fn manifest_json() -> Value {
@@ -347,6 +350,57 @@ async fn invalid_wasm_install_is_rejected_without_poisoning_reload() {
     );
 }
 
+#[tokio::test]
+async fn multipart_install_requires_clean_eof_after_a_valid_package() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("multipart.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let base = format!("http://{address}");
+    let (client, cookie) = admin(address, &state).await;
+    let post = || {
+        client
+            .post(format!("{base}/api/v1/plugins/install"))
+            .header(http::header::COOKIE, &cookie)
+    };
+    let package = package_bytes(&manifest_json(), Some("ok"));
+    let mut fields = b"--upload\r\nContent-Disposition: form-data; name=\"package\"; filename=\"plugin.zip\"\r\n\r\n".to_vec();
+    fields.extend_from_slice(&package);
+    let router = Router::new()
+        .nest("/api/v1", sepia_gateway::admin::router(state.clone()))
+        .with_state(state.clone());
+    multipart::assert_rejections(router, post(), fields, "package field required").await;
+
+    let (status, body) = post_install(&client, &base, &cookie, b"invalid archive".to_vec()).await;
+    assert_eq!(status, 400);
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("invalid zip")
+    );
+    // Registration precedes the worker that validates, migrates, stores and reloads.
+    assert!(state.plugin_install_jobs.get().is_none());
+    assert!(state.plugin_install_jobs.get_for("echo").is_none());
+    assert!(store.plugin_records().await.unwrap().is_empty());
+
+    let form = reqwest::multipart::Form::new()
+        .text("package", "superseded")
+        .part(
+            "package",
+            reqwest::multipart::Part::bytes(package).file_name("plugin.zip"),
+        )
+        .text("extra", "ignored");
+    let response = post().multipart(form).send().await.unwrap();
+    assert_eq!(response.status(), 202);
+    let started = response.json().await.unwrap();
+    let done = wait_for_install(&client, &base, &cookie, &started).await;
+    assert_eq!(done["phase"], "done");
+    assert_eq!(store.plugin_records().await.unwrap().len(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_install_per_plugin_runs_at_a_time_and_keeps_its_own_job() {
     let directory = tempfile::tempdir().unwrap();
@@ -456,11 +510,7 @@ async fn plugin_preview_is_read_only_and_binds_the_package() {
     let base = format!("http://{address}/api/v1/plugins");
     let (client, cookie) = admin(address, &state).await;
     let mut manifest = manifest_json();
-    manifest["http_origins"] = json!([
-        "https://one.example/",
-        "http://two.example:8080",
-        "https://other.example/path"
-    ]);
+    manifest["http_origins"] = json!(["https://one.example/", "http://two.example:8080"]);
     let upload = |path: &str, bytes| {
         client
             .post(format!("{base}/install{path}"))
@@ -471,6 +521,20 @@ async fn plugin_preview_is_read_only_and_binds_the_package() {
             ))
     };
     let version = store.config_version().await.unwrap();
+    // Preview applies the same manifest validation as install: an origin
+    // install rejects is reported instead of offering a package that can
+    // never be installed.
+    let mut rejected = manifest.clone();
+    rejected["http_origins"] = json!(["https://one.example/", "https://other.example/path"]);
+    assert_eq!(
+        upload("/preview", package_bytes(&rejected, Some("ok")))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert!(state.plugin_install_jobs.get().is_none());
     let package = package_bytes(&manifest, Some("ok"));
     let preview: Value = upload("/preview", package.clone())
         .send()
@@ -483,7 +547,7 @@ async fn plugin_preview_is_read_only_and_binds_the_package() {
         preview["http_origins"],
         json!(["https://one.example", "http://two.example:8080"])
     );
-    assert_eq!(preview["http_origins_invalid"], true);
+    assert_eq!(preview["http_origins_invalid"], false);
     assert!(preview.get("config").is_none());
     assert_eq!(store.config_version().await.unwrap(), version);
     let digest = preview["sha256"].as_str().unwrap();

@@ -587,14 +587,21 @@ async fn complete_sync(
         Ok(_) => None,
         Err(_) => Some(SyncStatus::Failed),
     };
-    state
+    let status_write = state
         .store
         .finish_provider_model_sync(
             provider_id,
             status.as_ref().map(SyncStatus::stored_text).as_deref(),
         )
-        .await?;
+        .await;
+    // The status is also mirrored. Announce after writing it, but don't let a
+    // failed status write, readback or refresh hide a committed catalog.
+    if result.is_ok() {
+        state.store.notify_replicas().await;
+    }
+    status_write?;
     let mut result = result?;
+    result.models = state.store.provider(provider_id).await?.models;
     result.status = status;
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         eprintln!("provider model sync saved but snapshot refresh failed: {message}");
@@ -602,8 +609,6 @@ async fn complete_sync(
         return Err("models were saved but the runtime snapshot could not be refreshed".into());
     }
     state.events.publish(&["providers", "routes"]);
-    // The model lists changed: replicas learn about it through the version.
-    let _ = state.store.bump_config_version().await;
     Ok(result)
 }
 
@@ -632,7 +637,6 @@ async fn apply_discoveries(
         .store
         .apply_discovered_provider_models_checked(provider_id, &models, &expected_config)
         .await?;
-    let models = state.store.provider(provider_id).await?.models;
     Ok(ModelSyncResult {
         added_models,
         removed_models,

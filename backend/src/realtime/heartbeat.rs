@@ -3,6 +3,7 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use std::{
     collections::HashSet,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -10,21 +11,69 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncRead,
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::watch,
     time::{Instant, sleep_until},
 };
-use tokio_util::io::InspectReader;
 
 /// Shared by a socket and its WebSocket decoder. Keep only byte counts.
 #[derive(Clone, Default)]
 pub struct ReadProgress(Arc<AtomicUsize>);
 
+/// Transport whose reads credit the shared counter. Named so the egress
+/// transports can expose the wrapped stream type.
+pub struct Tracked<T> {
+    inner: T,
+    reads: Arc<AtomicUsize>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for Tracked<T> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let filled = buf.filled().len();
+        let result = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &result {
+            this.reads
+                .fetch_add(buf.filled().len() - filled, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Tracked<T> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 impl ReadProgress {
-    pub fn track<T: AsyncRead>(self, io: T) -> InspectReader<T, impl FnMut(&[u8])> {
-        InspectReader::new(io, move |data| {
-            self.0.fetch_add(data.len(), Ordering::Relaxed);
-        })
+    pub fn track<T>(self, inner: T) -> Tracked<T> {
+        Tracked {
+            inner,
+            reads: self.0,
+        }
     }
 
     pub(super) fn observe<S: Stream + Unpin>(

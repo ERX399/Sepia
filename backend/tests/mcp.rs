@@ -990,6 +990,7 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
     assert_eq!(tool_payload(&kept)["max_attempts"], serde_json::json!(5));
     assert_eq!(tool_payload(&renamed)["enabled"], true);
 
+    let version = gateway.store.config_version().await.unwrap();
     // Unknown channel prices are a tool error, not a silent success.
     let priced = gateway
         .call(
@@ -999,6 +1000,7 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
         )
         .await;
     assert_eq!(priced["result"]["isError"], true);
+    assert_eq!(gateway.store.config_version().await.unwrap(), version);
     let priced = gateway
         .call(
             &writer.plaintext,
@@ -1007,6 +1009,7 @@ async fn mcp_http_write_tools_update_the_gateway_and_audit_every_call() {
         )
         .await;
     assert_eq!(priced["result"]["isError"], false, "{priced:?}");
+    assert_eq!(gateway.store.config_version().await.unwrap(), version + 1);
 
     let usage = gateway
         .call(
@@ -1623,6 +1626,7 @@ async fn mcp_sync_model_metadata_publishes_the_console_refresh_domains() {
         .unwrap();
     gateway.handshake(&writer.plaintext).await;
     let mut refreshes = gateway.events.subscribe();
+    let version = gateway.store.config_version().await.unwrap();
 
     let synced = gateway
         .call(
@@ -1638,6 +1642,18 @@ async fn mcp_sync_model_metadata_publishes_the_console_refresh_domains() {
         .try_recv()
         .expect("a successful sync must publish a refresh");
     assert_eq!(published, vec!["providers", "routes"]);
+    assert!(refreshes.is_empty(), "catalog sync must publish only once");
+    assert_eq!(gateway.store.config_version().await.unwrap(), version + 1);
+}
+
+#[tokio::test]
+async fn mcp_publish_preserves_the_empty_full_refresh_hint() {
+    let gateway = McpGateway::start().await;
+    let state = sepia_gateway::server::AppState::for_testing(gateway.store.clone()).await;
+    let mut refreshes = state.events.subscribe();
+    sepia_gateway::mcp::publish(&state, &[]).await.unwrap();
+    assert!(refreshes.try_recv().unwrap().is_empty());
+    assert!(refreshes.is_empty());
 }
 
 #[tokio::test]
@@ -2243,6 +2259,7 @@ async fn mcp_write_reports_snapshot_failure_without_losing_persistence_or_events
         .unwrap();
     let mut events = gateway.events.subscribe();
 
+    let version = gateway.store.config_version().await.unwrap();
     // set_route_enabled commits, then reports the snapshot failure as a tool
     // error and still announces the persisted routes change.
     let failed = gateway
@@ -2253,6 +2270,7 @@ async fn mcp_write_reports_snapshot_failure_without_losing_persistence_or_events
         )
         .await;
     assert_eq!(failed["result"]["isError"], true, "{failed:?}");
+    assert_eq!(gateway.store.config_version().await.unwrap(), version + 1);
     let failed_payload = tool_payload(&failed);
     let message = failed_payload["error"].as_str().unwrap();
     assert!(

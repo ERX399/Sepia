@@ -1366,6 +1366,7 @@ async fn metadata_sync_runs_as_a_job_with_source_progress_and_can_be_cancelled()
         .unwrap();
     assert_eq!(stale.status(), 409);
 
+    let version = store.config_version().await.unwrap();
     // The request answers at once while the held source is still pending.
     let started = std::time::Instant::now();
     let sync = client
@@ -1439,6 +1440,7 @@ async fn metadata_sync_runs_as_a_job_with_source_progress_and_can_be_cancelled()
         .await
         .unwrap();
     assert_eq!(catalog_after, catalog_before);
+    assert_eq!(store.config_version().await.unwrap(), version);
     assert_eq!(store.catalog_meta().await.unwrap(), (None, None));
 
     // A second run releases the source: the job ends with the catalog applied.
@@ -1452,6 +1454,7 @@ async fn metadata_sync_runs_as_a_job_with_source_progress_and_can_be_cancelled()
     assert_eq!(sync.status(), 202);
     let job = wait_for_metadata_sync(&url(path), &cookie).await;
     assert_eq!(job["phase"], "done");
+    assert_eq!(store.config_version().await.unwrap(), version + 1);
     assert!(job["error"].is_null());
     assert!(job["result"]["count"].as_u64().unwrap() > 0);
     assert!(job["result"]["fetched_at"].as_str().is_some());

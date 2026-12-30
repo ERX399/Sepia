@@ -8,8 +8,8 @@
 use crate::{
     ProviderProtocol, Store, privacy,
     server::{
-        AppState, ProtocolCredential, error, extract_credential, model_allowed, route_for_model,
-        with_privacy_warning,
+        AppState, ProtocolCredential, error, extract_credential, model_allowed, multipart_error,
+        route_for_model, with_privacy_warning,
     },
 };
 use axum::{
@@ -483,19 +483,16 @@ async fn multipart_prepared(
 ) -> Result<Prepared, Box<Response>> {
     let mut parts = Vec::new();
     let mut model = None;
-    while let Ok(Some(field)) = multipart.next_field().await {
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => return Err(Box::new(multipart_error(err))),
+        };
         let name = field.name().unwrap_or_default().to_string();
         let file_name = field.file_name().map(str::to_owned);
         let content_type = field.content_type().map(str::to_owned);
-        let bytes = match field.bytes().await {
-            Ok(bytes) => bytes.to_vec(),
-            Err(_) => {
-                return Err(Box::new(error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid multipart field",
-                )));
-            }
-        };
+        let bytes = field.bytes().await.map_err(multipart_error)?.to_vec();
         if name == "model" && file_name.is_none() {
             model = String::from_utf8(bytes.clone())
                 .ok()
@@ -1452,7 +1449,7 @@ async fn forward_inner(
                             let error = crate::relay::http_attempt_error(
                                 status,
                                 &prepared.path,
-                                snapshot.log_bodies.then_some(bytes.as_slice()),
+                                (log_bodies && !redact).then_some(bytes.as_slice()),
                                 [&secret, &token],
                             );
                             record_attempt(
