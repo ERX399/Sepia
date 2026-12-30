@@ -153,11 +153,21 @@ pub async fn create_response(
             .map(|id| json!({"id":id}))
             .unwrap_or(Value::Null);
     }
-    if crate::responses::persistent_reasoning(&body)
-        && let Err(message) = crate::responses::validate_persistent_request(&body)
-    {
+    let persistent = crate::responses::persistent_reasoning(&body);
+    if persistent && let Err(message) = crate::responses::validate_persistent_request(&body) {
         return error(StatusCode::BAD_REQUEST, message);
     }
+    let admission = if persistent && background {
+        let Some(admission) = state.maintenance().track_interruptible() else {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database maintenance in progress",
+            );
+        };
+        Some(admission)
+    } else {
+        None
+    };
     let id = uuid::Uuid::new_v4().simple().to_string();
     let id_for_task = id.clone();
     let background_inbound = crate::server::InboundProtocol::OpenAIResponses;
@@ -194,16 +204,21 @@ pub async fn create_response(
         (store || background).then(|| (client.id, id.clone())),
     );
     if background {
+        let (activity, drain) = match admission {
+            Some((activity, drain)) => (activity, Some(drain)),
+            None => (state.maintenance().track(), None),
+        };
         {
             let mut tasks = state.response_tasks.lock().unwrap();
             let cleanup = ResponseTaskGuard {
                 tasks: state.response_tasks.clone(),
                 id: id.clone(),
             };
-            let activity = state.maintenance().track();
             let task = tokio::spawn(async move {
                 let _activity = activity;
                 let _cleanup = cleanup;
+                // Drop both guards before releasing the worker's activity.
+                let admission_guard = response_guard;
                 let _ = background_state
                     .store
                     .response_status(task_client.id, &response_id(&id_for_task), "in_progress")
@@ -237,10 +252,11 @@ pub async fn create_response(
                         client_key: task_client.id,
                         id: id_for_task,
                         input_items: input,
+                        drain,
                     }),
                 )
                 .await;
-                response_guard.finish_admission(response.status()).await;
+                admission_guard.finish_admission(response.status()).await;
             });
             tasks.insert(id.clone(), task);
         }
@@ -257,6 +273,7 @@ pub async fn create_response(
             client_key: client.id,
             id,
             input_items: input,
+            drain: None,
         }),
     )
     .await;

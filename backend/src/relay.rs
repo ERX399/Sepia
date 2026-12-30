@@ -136,6 +136,11 @@ impl Drop for PersistentPoll {
     }
 }
 
+pub(crate) enum PersistentResult {
+    Finished(serde_json::Value),
+    InterruptedByMaintenance,
+}
+
 pub(crate) async fn poll_persistent_response(
     client: &reqwest::Client,
     provider: &Provider,
@@ -143,15 +148,24 @@ pub(crate) async fn poll_persistent_response(
     headers: HeaderMap,
     response: reqwest::Response,
     timeout: std::time::Duration,
-) -> serde_json::Value {
+    drain: Option<&crate::maintenance::DrainWatch>,
+) -> PersistentResult {
+    use crate::maintenance::DrainWatch;
+    use PersistentResult::{Finished, InterruptedByMaintenance};
     use serde_json::{Value, json};
-    let failed = |message: &str| json!({"status":"failed","output":[],"error":{"code":"server_error","message":message}});
-    let Ok(mut value) = read_persistent_json(response).await else {
-        return failed("invalid upstream background submission response");
+    let failed = |message: &str| {
+        Finished(
+            json!({"status":"failed","output":[],"error":{"code":"server_error","message":message}}),
+        )
+    };
+    let mut value = match DrainWatch::until(drain, read_persistent_json(response)).await {
+        Some(Ok(value)) => value,
+        Some(Err(_)) => return failed("invalid upstream background submission response"),
+        None => return InterruptedByMaintenance,
     };
     let active = |value: &Value| matches!(value["status"].as_str(), Some("queued" | "in_progress"));
     if !active(&value) {
-        return value;
+        return Finished(value);
     }
     let Some(id) = value["id"].as_str().filter(|id| {
         id.starts_with("resp_")
@@ -199,18 +213,20 @@ pub(crate) async fn poll_persistent_response(
         }
         Ok(value)
     };
-    match tokio::time::timeout(
+    let polling = tokio::time::timeout(
         std::time::Duration::from_secs(PERSISTENT_TIMEOUT_SECONDS),
         wait,
-    )
-    .await
-    {
-        Ok(Ok(value)) => {
+    );
+    // The poll contains only sleeps and HTTP I/O. An interrupted poll leaves
+    // the guard armed for one best-effort cancellation on the original channel.
+    match DrainWatch::until(drain, polling).await {
+        Some(Ok(Ok(value))) => {
             poll.active = false;
-            value
+            Finished(value)
         }
-        Ok(Err(message)) => failed(message),
-        Err(_) => failed("upstream background polling timed out"),
+        Some(Ok(Err(message))) => failed(message),
+        Some(Err(_)) => failed("upstream background polling timed out"),
+        None => InterruptedByMaintenance,
     }
 }
 
@@ -597,17 +613,19 @@ impl ResponseGuard {
 }
 impl Drop for ResponseGuard {
     fn drop(&mut self) {
-        if let Some((client_key, id)) = self.identity.take()
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
-        {
+        if let Some((client_key, id)) = self.identity.take() {
             let store = self.store.clone();
-            let activity = store.maintenance().track();
+            let activity = store.maintenance().track_finalization();
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
             runtime.spawn(async move {
-                let _activity = activity;
                 let id = id.strip_prefix("resp_").unwrap_or(&id);
                 if let Err(error) = store.fail_active_response(client_key, id).await {
                     eprintln!("failed to finalize disconnected response {id}: {error}");
+                    return;
                 }
+                activity.finish_write();
             });
         }
     }

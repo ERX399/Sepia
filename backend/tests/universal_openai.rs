@@ -307,6 +307,329 @@ async fn persistent_reasoning_polls_native_background_and_replays_native_output(
     }
 }
 
+mod maintenance {
+    use super::*;
+    use axum::{Json, body::Body, http::StatusCode, response::IntoResponse, routing::get};
+    use std::time::Duration;
+    use tokio::{
+        sync::{Barrier, mpsc},
+        time::timeout,
+    };
+    use tower::ServiceExt;
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Submit,
+        SubmitBody,
+        Poll,
+        PollBody,
+        RetryAfter,
+        RetryRound,
+        Cooldown,
+        Completed,
+        UserCancelled,
+        UserAbort,
+        CancelRace,
+        CancelWriteFailed,
+        ResponseWriteFailed,
+        SettlementFailed,
+    }
+
+    #[derive(Clone)]
+    struct Upstream(Case, mpsc::UnboundedSender<&'static str>, Arc<Barrier>);
+
+    fn stalled_body(events: mpsc::UnboundedSender<&'static str>) -> Body {
+        Body::from_stream(async_stream::stream! {
+            yield Ok::<_, std::convert::Infallible>("{");
+            events.send("body").unwrap();
+            std::future::pending::<()>().await;
+        })
+    }
+
+    async fn submit(
+        State(Upstream(case, events, finish)): State<Upstream>,
+    ) -> axum::response::Response {
+        match case {
+            Case::CancelRace => {
+                events.send("submit").unwrap();
+                finish.wait().await;
+                Json(json!({"id":"resp_job","status":"completed","output":[]})).into_response()
+            }
+            Case::Poll | Case::PollBody => {
+                Json(json!({"id":"resp_job","status":"queued"})).into_response()
+            }
+            Case::SubmitBody => stalled_body(events).into_response(),
+            Case::RetryAfter => {
+                (StatusCode::TOO_MANY_REQUESTS, [("retry-after", "30")]).into_response()
+            }
+            Case::RetryRound => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            _ => {
+                events.send("submit").unwrap();
+                std::future::pending().await
+            }
+        }
+    }
+
+    async fn poll(State(Upstream(case, events, _)): State<Upstream>) -> Body {
+        if case == Case::PollBody {
+            return stalled_body(events);
+        }
+        events.send("poll").unwrap();
+        std::future::pending().await
+    }
+
+    async fn check_drain(case: Case) {
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let finish = Arc::new(Barrier::new(2));
+        let upstream = serve(
+            Router::new()
+                .route("/v1/responses", post(submit))
+                .route("/v1/responses/resp_job", get(poll))
+                .route(
+                    "/v1/responses/resp_job/cancel",
+                    post(
+                        |State(Upstream(_, events, _)): State<Upstream>| async move {
+                            events.send("cancel").unwrap();
+                            StatusCode::OK
+                        },
+                    ),
+                )
+                .with_state(Upstream(case, tx, finish.clone())),
+        )
+        .await;
+        let (store, key, directory) =
+            store_with_route("drain.db", ProviderProtocol::OpenAIResponsesOnly, upstream).await;
+        let pool = sqlx::SqlitePool::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("drain.db").display()
+        ))
+        .await
+        .unwrap();
+        if matches!(case, Case::CancelWriteFailed | Case::ResponseWriteFailed) {
+            sqlx::query("CREATE TRIGGER reject_cancel BEFORE UPDATE OF cancel_requested ON api_responses WHEN NEW.cancel_requested BEGIN SELECT RAISE(FAIL, 'cancel unavailable'); END")
+                .execute(&pool).await.unwrap();
+        }
+        if case == Case::ResponseWriteFailed {
+            sqlx::query("CREATE TRIGGER reject_failure BEFORE UPDATE OF status ON api_responses WHEN NEW.status = 'failed' BEGIN SELECT RAISE(FAIL, 'failure unavailable'); END")
+                .execute(&pool).await.unwrap();
+        }
+        if case == Case::SettlementFailed {
+            sqlx::query("CREATE TRIGGER reject_settlement BEFORE UPDATE OF status ON requests WHEN NEW.status = 'cancelled' BEGIN SELECT RAISE(FAIL, 'settlement unavailable'); END")
+                .execute(&pool).await.unwrap();
+        }
+        store.set_setting("max_attempts", &json!(0)).await.unwrap();
+        let state = AppState::for_testing(store.clone()).await;
+        if case == Case::Cooldown {
+            state
+                .key_health
+                .lock()
+                .await
+                .cooldowns
+                .insert(1, chrono::Utc::now() + chrono::Duration::seconds(60));
+        }
+        let router = app(state.clone());
+        let address = serve(router.clone()).await;
+        let conversation = store.create_conversation(1, &json!({}), &[]).await.unwrap();
+        let body = json!({"model":"chat","input":"start","background":true,
+            "conversation":conversation["id"],"reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},
+            "tools":[{"type":"clock"}]});
+        let client = reqwest::Client::new();
+        let request = client
+            .post(format!("http://{address}/v1/responses"))
+            .bearer_auth(&key)
+            .json(&body)
+            .build()
+            .unwrap();
+        let headers = request.headers().clone();
+        let queued: Value = client
+            .execute(request)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(queued["status"], "queued");
+        drop(client);
+        let id = queued["id"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("resp_")
+            .unwrap();
+        // The request has disconnected. Synchronize on upstream I/O or a
+        // committed attempt before starting the real maintenance drain.
+        match case {
+            Case::RetryAfter | Case::RetryRound | Case::Cooldown => loop {
+                if sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM attempts")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap()
+                    > 0
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            },
+            _ => {
+                let expected = match case {
+                    Case::Poll => "poll",
+                    Case::PollBody | Case::SubmitBody => "body",
+                    _ => "submit",
+                };
+                assert_eq!(events.recv().await, Some(expected));
+                if case == Case::Completed {
+                    let reply = json!({"status":"completed"});
+                    assert!(
+                        store
+                            .update_response(1, id, "completed", &reply, &[], &[])
+                            .await
+                            .unwrap()
+                    );
+                } else if case == Case::UserCancelled {
+                    assert!(store.request_response_cancel(1, id).await.unwrap());
+                }
+            }
+        }
+        let enter = state.maintenance().enter(Duration::from_secs(2));
+        let cancel = || async {
+            let mut request = axum::http::Request::post(format!("/v1/responses/resp_{id}/cancel"))
+                .extension(axum::extract::ConnectInfo(address))
+                .body(Body::empty())
+                .unwrap();
+            *request.headers_mut() = headers.clone();
+            let reply = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+            // Reading the response releases the HTTP gate's activity.
+            let bytes = axum::body::to_bytes(reply.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let (reply, freeze) = match case {
+            // Force the handler's task.abort() path while submission is blocked.
+            Case::UserAbort => (Some(cancel().await), enter.await),
+            Case::CancelRace => {
+                // Poll the HTTP gate first, then race the admitted cancellation
+                // against a real upstream completion and the freeze.
+                let (reply, freeze) = tokio::join!(biased; cancel(), async {
+                    finish.wait().await;
+                    enter.await
+                });
+                (Some(reply), freeze)
+            }
+            _ => (None, enter.await),
+        };
+        assert!(state.response_tasks.lock().unwrap().is_empty());
+        let stored = store.response(1, id).await.unwrap().unwrap();
+        if let Some(reply) = reply {
+            assert_eq!(reply["status"], stored.status);
+        }
+        let (response_status, request_status, attempt) = match case {
+            Case::Completed => ("completed", "success", "success"),
+            Case::CancelRace if stored.status == "completed" => ("completed", "success", "success"),
+            Case::CancelWriteFailed => ("failed", "failed", "failed"),
+            Case::ResponseWriteFailed => ("in_progress", "failed", "failed"),
+            Case::SettlementFailed => ("cancelled", "routing", "cancelled"),
+            Case::RetryAfter | Case::RetryRound => ("cancelled", "cancelled", "retry"),
+            Case::Cooldown => ("cancelled", "cancelled", "failed"),
+            _ => ("cancelled", "cancelled", "cancelled"),
+        };
+        assert_eq!(stored.status, response_status);
+        assert_eq!(stored.cancel_requested, response_status == "cancelled");
+        assert_eq!(stored.response_json.unwrap()["status"], response_status);
+        assert_eq!(
+            store.request_record(id).await.unwrap().unwrap().status,
+            request_status
+        );
+        let attempts: Vec<String> = sqlx::query_scalar("SELECT status FROM attempts")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        match case {
+            Case::UserAbort => assert!(attempts.is_empty()),
+            Case::CancelRace if stored.cancel_requested => {
+                // The HTTP handler can abort the worker before it records an attempt.
+                assert!(attempts.is_empty() || attempts == ["cancelled"]);
+            }
+            _ => assert_eq!(attempts, [attempt]),
+        }
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM quota_reservations), (SELECT SUM(tokens) FROM quota_usage), (SELECT COUNT(*) FROM conversation_items)"
+        ).fetch_one(&pool).await.unwrap();
+        if matches!(case, Case::ResponseWriteFailed | Case::SettlementFailed) {
+            assert_eq!(
+                freeze.err().as_deref(),
+                Some("database switch cancelled because request finalization failed")
+            );
+            assert!(state.maintenance().try_activity().is_some());
+            assert_eq!(counts.0, i64::from(case == Case::SettlementFailed));
+            assert_eq!(counts.2, 0);
+            return;
+        }
+        let _freeze = freeze.unwrap();
+        assert_eq!(counts, (0, 0, i64::from(response_status == "completed")));
+        if matches!(case, Case::Poll | Case::PollBody) {
+            assert_eq!(events.recv().await, Some("cancel"));
+        }
+        assert!(events.try_recv().is_err());
+
+        // Bypass the HTTP gate to exercise the second admission before INSERT.
+        let rejected =
+            sepia_gateway::response_api::create_response(State(state), headers, address.ip(), body)
+                .await;
+        assert_eq!(rejected.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM api_responses")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_interrupts_persistent_waits() {
+        for case in [
+            Case::Submit,
+            Case::SubmitBody,
+            Case::Poll,
+            Case::PollBody,
+            Case::RetryAfter,
+            Case::RetryRound,
+            Case::Cooldown,
+        ] {
+            timeout(Duration::from_secs(10), check_drain(case))
+                .await
+                .unwrap_or_else(|_| panic!("timed out at {case:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn drain_fails_when_terminal_writes_keep_failing() {
+        for case in [Case::ResponseWriteFailed, Case::SettlementFailed] {
+            timeout(Duration::from_secs(10), check_drain(case))
+                .await
+                .unwrap_or_else(|_| panic!("timed out at {case:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn one_terminal_wins_drain_race() {
+        for case in [
+            Case::Completed,
+            Case::UserCancelled,
+            Case::UserAbort,
+            Case::CancelRace,
+            Case::CancelWriteFailed,
+        ] {
+            timeout(Duration::from_secs(10), check_drain(case))
+                .await
+                .unwrap_or_else(|_| panic!("timed out at {case:?}"));
+        }
+    }
+}
+
 #[tokio::test]
 async fn tool_arguments_survive_stored_native_previous_response() {
     use axum::Json;

@@ -1,5 +1,6 @@
 use crate::{
     KeyStore, ProviderProtocol, Store,
+    maintenance::DrainWatch,
     plugin::HookError,
     protocol::{
         ChatResponse, Protocol, StreamEvent, decode_request, decode_response, thinking_level,
@@ -604,6 +605,61 @@ pub struct ResponseLifecycle {
     pub client_key: i64,
     pub id: String,
     pub input_items: Vec<Value>,
+    pub(crate) drain: Option<DrainWatch>,
+}
+impl ResponseLifecycle {
+    // Use the same guarded write as explicit cancellation, without aborting
+    // our own task. A competing terminal write owns the response and its history.
+    async fn finish_drain(
+        &self,
+        state: &AppState,
+        guard: Option<&crate::lifecycle::RequestGuard>,
+        attempt: Option<crate::observability::NewAttempt<'_>>,
+    ) -> Response {
+        let outcome = match state
+            .store
+            .request_response_cancel(self.client_key, &self.id)
+            .await
+        {
+            Ok(true) => Some("cancelled"),
+            Ok(false) => match state.store.response(self.client_key, &self.id).await {
+                Ok(Some(stored)) => match stored.status.as_str() {
+                    "completed" | "incomplete" => Some("success"),
+                    "cancelled" => Some("cancelled"),
+                    "failed" => Some("failed"),
+                    _ => None,
+                },
+                _ => None,
+            },
+            Err(_) => None,
+        };
+        let status = outcome.unwrap_or("failed");
+        if let Some(mut attempt) = attempt {
+            attempt.status = status;
+            if state.store.record_attempt(attempt).await.is_err() {
+                eprintln!("maintenance attempt write failed");
+            }
+        }
+        if let Some(guard) = guard
+            && guard.complete(status, 0, 0, None).await.is_err()
+        {
+            // RequestGuard still owns the reservation and tracks its fallback.
+            eprintln!("maintenance request settlement failed");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "request state unavailable",
+            );
+        }
+        if outcome.is_none() {
+            // Leave the response armed for ResponseGuard::finish_admission.
+            eprintln!("maintenance response cancellation failed");
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "response state unavailable",
+            );
+        }
+        StatusCode::NO_CONTENT.into_response()
+    }
 }
 pub async fn relay(
     state: AppState,
@@ -659,6 +715,14 @@ pub async fn relay(
     // Answered like an unknown key: the response must not say the key exists.
     if !Store::ip_allowed(&policy, peer) {
         return error(StatusCode::UNAUTHORIZED, "invalid API key");
+    }
+    let drain = response_state
+        .as_ref()
+        .and_then(|lifecycle| lifecycle.drain.as_ref());
+    if let Some(lifecycle) = &response_state
+        && drain.is_some_and(DrainWatch::interrupted)
+    {
+        return lifecycle.finish_drain(&state, None, None).await;
     }
     let initial_model = path.map(|path| path.0).unwrap_or("").to_string();
     let request_id = match if let Some(lifecycle) = &response_state {
@@ -971,7 +1035,8 @@ pub async fn relay(
         .max_attempts
         .map(|number| number as usize)
         .unwrap_or(snapshot.max_attempts);
-    loop {
+    let mut interrupted_attempt = None;
+    'rounds: loop {
         let attempts_before_round = attempts_used;
         let mut next_ready = None;
         // Only failures that could plausibly recover (transport errors, retryable
@@ -1029,6 +1094,9 @@ pub async fn relay(
                     // positions would repeat a key when earlier rows are cooling.
                     let mut attempted_keys = Vec::new();
                     loop {
+                        if drain.is_some_and(DrainWatch::interrupted) {
+                            break 'rounds;
+                        }
                         if let Some(lifecycle) = &response_state
                             && state
                                 .store
@@ -1255,7 +1323,10 @@ pub async fn relay(
                                 continue 'candidates;
                             }
                         };
-                        if fake_stream && let Some(body) = out_body.as_object_mut() {
+                        // Keep the wire mode consistent after parameter and upstream hooks.
+                        if (fake_stream || persistent.is_some())
+                            && let Some(body) = out_body.as_object_mut()
+                        {
                             body.insert("stream".into(), false.into());
                         }
                         let out_headers = crate::rewrite::merge_headers(
@@ -1289,6 +1360,20 @@ pub async fn relay(
                                 state.http(),
                             )
                             .await;
+                        if drain.is_some_and(DrainWatch::interrupted) {
+                            break 'rounds;
+                        }
+                        let interrupted = || crate::observability::NewAttempt {
+                            request_id: &request_id,
+                            provider_id: Some(provider.id),
+                            provider_key_id: Some(key_id),
+                            model,
+                            status: "cancelled",
+                            error: None,
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            latency_ms: attempt_started.elapsed().as_millis() as i64,
+                        };
                         let upstream = if provider.plugin_id.is_some() {
                             crate::plugin::provider_fetch(
                                 &state,
@@ -1304,17 +1389,18 @@ pub async fn relay(
                             )
                             .await
                         } else {
-                            crate::relay::call_with_overrides(
+                            let overrides = crate::relay::Overrides {
+                                body: Some(out_body),
+                                headers: out_headers,
+                            };
+                            let send = crate::relay::call_with_overrides(
                                 &selection.client,
                                 &target,
                                 &secret,
                                 &rewritten_request,
                                 &effective_model,
                                 *protocol,
-                                &crate::relay::Overrides {
-                                    body: Some(out_body),
-                                    headers: out_headers,
-                                },
+                                &overrides,
                                 crate::relay::Timeouts {
                                     first_byte_seconds: if persistent
                                         .is_some_and(|context| !context.background)
@@ -1325,8 +1411,12 @@ pub async fn relay(
                                     },
                                     stream_idle_seconds: snapshot.stream_idle_timeout_seconds,
                                 },
-                            )
-                            .await
+                            );
+                            let Some(result) = DrainWatch::until(drain, send).await else {
+                                interrupted_attempt = Some(interrupted());
+                                break 'rounds;
+                            };
+                            result
                         };
                         // Attribute proxy health from the attempt outcome. A
                         // connection-level transport failure or a 407 counts
@@ -1462,7 +1552,16 @@ pub async fn relay(
                                 .unwrap_or(0)
                                 .min(snapshot.retry_after_cap_seconds);
                             let body = if snapshot.log_bodies && status.as_u16() != 407 {
-                                crate::relay::read_http_error_body(response).await
+                                let Some(body) = DrainWatch::until(
+                                    drain,
+                                    crate::relay::read_http_error_body(response),
+                                )
+                                .await
+                                else {
+                                    interrupted_attempt = Some(interrupted());
+                                    break 'rounds;
+                                };
+                                body
                             } else {
                                 None
                             };
@@ -1503,9 +1602,14 @@ pub async fn relay(
                                         key_id,
                                         chrono::Utc::now() + chrono::Duration::seconds(60),
                                     );
-                                    if delay > 0 {
-                                        tokio::time::sleep(std::time::Duration::from_secs(delay))
-                                            .await;
+                                    if delay > 0
+                                        && DrainWatch::interrupted_sleep(
+                                            drain,
+                                            std::time::Duration::from_secs(delay),
+                                        )
+                                        .await
+                                    {
+                                        break 'rounds;
                                     }
                                 }
                                 if status == StatusCode::UNAUTHORIZED
@@ -1680,15 +1784,27 @@ pub async fn relay(
                             return with_privacy_warning(stream, privacy_warning.as_deref());
                         }
                         let result = match (persistent, poll_headers) {
-                            (Some(_), Some(headers)) => Ok(crate::relay::poll_persistent_response(
-                                &selection.client,
-                                &target,
-                                &secret,
-                                headers,
-                                response,
-                                std::time::Duration::from_secs(snapshot.first_byte_timeout_seconds),
-                            )
-                            .await),
+                            (Some(_), Some(headers)) => {
+                                match crate::relay::poll_persistent_response(
+                                    &selection.client,
+                                    &target,
+                                    &secret,
+                                    headers,
+                                    response,
+                                    std::time::Duration::from_secs(
+                                        snapshot.first_byte_timeout_seconds,
+                                    ),
+                                    drain,
+                                )
+                                .await
+                                {
+                                    crate::relay::PersistentResult::Finished(value) => Ok(value),
+                                    crate::relay::PersistentResult::InterruptedByMaintenance => {
+                                        interrupted_attempt = Some(interrupted());
+                                        break 'rounds;
+                                    }
+                                }
+                            }
                             (Some(_), None) => crate::relay::read_persistent_json(response).await,
                             (None, _) => response.json().await.map_err(|_| "invalid upstream JSON"),
                         };
@@ -1997,7 +2113,9 @@ pub async fn relay(
             // Every candidate failed this round; wait before the next round so
             // an all-down upstream is not hammered. Retry-After and key cooldowns
             // are still honored inside the round.
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if DrainWatch::interrupted_sleep(drain, std::time::Duration::from_secs(5)).await {
+                break;
+            }
             continue;
         }
         if quota_error.is_some() {
@@ -2015,10 +2133,19 @@ pub async fn relay(
                         std::time::Duration::from_secs(1),
                         std::time::Duration::from_secs(60),
                     );
-                tokio::time::sleep(wait).await;
+                if DrainWatch::interrupted_sleep(drain, wait).await {
+                    break;
+                }
             }
             None => break,
         }
+    }
+    if let Some(lifecycle) = &response_state
+        && drain.is_some_and(DrainWatch::interrupted)
+    {
+        return lifecycle
+            .finish_drain(&state, Some(&guard), interrupted_attempt)
+            .await;
     }
     if let Some(message) = quota_error {
         let _ = guard.complete("quota_denied", 0, 0, None).await;
