@@ -62,6 +62,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // Retire old role callbacks synchronously, even when React batches a logout
   // and a same-name login. Keep the captured epoch paired with its session.
   const sequence = useRef(0)
+  const unverifiedCheck = useRef<number>()
   const authEpoch = useRef(0)
   const mounted = useRef(false)
   const activeRead = useRef<AbortController | null>(null)
@@ -160,7 +161,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
           if (report.applied.size) publish(report.next)
           if (report.applied.has('providers')) setProvidersRevision(value => value + 1)
           if (!fromLive) liveRef.current?.supersede(report.applied, true)
-          if (!failure) {
+          // A successful workspace read cannot verify the session or public
+          // status. Keep the retry gate if either failed during this check.
+          if (!failure && unverifiedCheck.current !== current) {
             setStatus('ready')
             setError('')
           }
@@ -241,6 +244,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   ))
   const checkGateway = useCallback(async (): Promise<GatewayStatus> => {
     const current = retireReads({ recheck: true })
+    unverifiedCheck.current = current
     let failed = false
     setError('')
     setKeyRestoreNotice(null)
@@ -258,6 +262,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       ])
       const result = { session: auth.session !== null, initialized: gatewayStatus.initialized }
       if (current !== sequence.current || auth.epoch !== authEpoch.current) return result
+      unverifiedCheck.current = undefined
       setAuth(auth)
       setInitialization(result.initialized)
       if (result.session) await refreshInternal(periodRef.current, workspaceDomains, false, 'recheck')

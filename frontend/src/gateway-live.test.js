@@ -141,8 +141,11 @@ async function deferSession(g) {
   return { session, checking }
 }
 
-for (const order of ['late 401', 'early 401', 'late identity change']) {
-  test(`public status failure remains retryable after ${order}`, async t => {
+for (const [order, sse] of [
+  ['late 401'], ['early 401'], ['late identity change'],
+  ['late 401', true], ['late identity change', true],
+]) {
+  test(`public status failure remains retryable after ${sse ? 'SSE success and ' : ''}${order}`, async t => {
     const g = await mount(t)
     const original = g.current().session
     const status = Promise.withResolvers()
@@ -162,13 +165,22 @@ for (const order of ['late 401', 'early 401', 'late identity change']) {
       await assert.rejects(checking, error => error === failure)
     })
     assert.equal(g.current().status, 'error')
+    if (sse) {
+      g.hint('requests')
+      await g.tick(400)
+      assert.deepEqual(g.calls.map(c => c.part), ['requests'])
+      assert.equal(g.current().status, 'error')
+      assert.equal(g.current().error, failure.message)
+    }
     if (order !== 'early 401') await invalidate()
     await g.tick(60000)
     assert.equal(g.current().status, 'error')
     assert.equal(g.current().error, failure.message)
     assert.ok(!g.current().session)
     assert.equal(g.current().providers.length, 0)
-    assert.equal(g.calls.length, 0)
+    assert.equal(g.current().version, '')
+    assert.equal(g.source(), undefined)
+    assert.equal(g.calls.length, sse ? 1 : 0)
 
     g.gateway.status = { initialized: true }
     g.gateway.session = original
