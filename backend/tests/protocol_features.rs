@@ -928,3 +928,242 @@ fn gemini_cross_frame_tool_calls_keep_unique_indices_through_chat_and_responses(
     assert_eq!(replayed[1]["call_id"], "call_b");
     assert_eq!(replayed[1]["arguments"], "{\"n\":2}");
 }
+
+fn chat_calls(calls: Value) -> String {
+    let chunk = json!({"choices":[{"delta":{"tool_calls":calls}}]});
+    format!("data: {chunk}\n\n")
+}
+
+const CHAT_FINISH: &str =
+    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+
+#[test]
+fn chat_stream_calls_merge_metadata_and_buffer_by_sparse_index() {
+    let frames = [
+        chat_calls(json!([
+            {"index":90001,"function":{"arguments":"["}},
+            {"id":"a","function":{"arguments":null}}
+        ])),
+        chat_calls(json!([
+            {"index":90001,"id":"b","function":{"name":"list","arguments":"1"}},
+            {"function":{"name":"empty","arguments":{}}}
+        ])),
+        chat_calls(json!([
+            {"index":90001,"id":"b","function":{"name":"list","arguments":"1"}},
+            {"id":"a","function":{"name":"empty","arguments":{}}},
+            {"index":7,"function":{"name":"later","arguments":"{}"}}
+        ])),
+        chat_calls(json!([{"index":90001,"id":"","function":{"name":"","arguments":"]"}}])),
+        CHAT_FINISH.into(),
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":2}}\n\n".into(),
+        "data: [DONE]\n\n".into(),
+    ];
+    let mut decoder = SseDecoder::new(Protocol::OpenAI);
+    let events = frames
+        .iter()
+        .flat_map(|frame| decoder.decode(frame).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        events,
+        decode_sse(Protocol::OpenAI, &frames.concat()).unwrap()
+    );
+    let starts: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            StreamEvent::ToolCallStart { index, id, name } => {
+                Some((*index, id.as_str(), name.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        [(90001, "b", "list"), (0, "a", "empty"), (7, "", "later")]
+    );
+    for (index, expected) in [(90001, "[11]"), (0, "{}"), (7, "{}")] {
+        let mut started = false;
+        let mut arguments = String::new();
+        for event in &events {
+            match event {
+                StreamEvent::ToolCallStart { index: i, .. } if *i == index => started = true,
+                StreamEvent::ToolCallDelta {
+                    index: i,
+                    arguments: part,
+                } if *i == index => {
+                    assert!(started);
+                    arguments.push_str(part);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(arguments, expected);
+    }
+    assert!(matches!(
+        events.as_slice(),
+        [
+            ..,
+            StreamEvent::Stop(sepia_gateway::protocol::FinishReason::ToolUse),
+            StreamEvent::Usage {
+                input_tokens: 4,
+                output_tokens: 2,
+                ..
+            }
+        ]
+    ));
+    assert!(
+        decode_sse(Protocol::OpenAI, "data: [DONE]\n\n")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn tool_arguments_chat_history_accepts_legacy_values_but_upstream_is_strict() {
+    for (arguments, expected, allowed_upstream) in [
+        (None, "{}", true),
+        (Some(json!(null)), "null", false),
+        (Some(json!({"x":1})), r#"{"x":1}"#, true),
+        (Some(json!(r#"{ "x": 1 }"#)), r#"{ "x": 1 }"#, true),
+        (Some(json!([1])), "[1]", false),
+        (Some(json!(false)), "false", false),
+        (Some(json!(42)), "42", false),
+    ] {
+        let mut call = json!({"id":"c","type":"function","function":{"name":"f"}});
+        if let Some(value) = arguments {
+            call["function"]["arguments"] = value;
+        }
+        let message = json!({"role":"assistant","tool_calls":[call]});
+        let request = decode_request(
+            Protocol::OpenAI,
+            json!({"model":"chat","messages":[message]}),
+            None,
+        )
+        .unwrap();
+        let block = ContentBlock::ToolCall {
+            id: "c".into(),
+            name: "f".into(),
+            arguments: expected.into(),
+        };
+        assert_eq!(
+            request.messages[0].content.as_slice(),
+            std::slice::from_ref(&block)
+        );
+
+        let response = decode_response(Protocol::OpenAI, json!({"choices":[{"message":message}]}));
+        if allowed_upstream {
+            assert_eq!(response.unwrap().content, [block]);
+        } else {
+            assert!(response.unwrap_err().contains("tool arguments"));
+        }
+    }
+}
+
+#[test]
+fn tool_arguments_responses_history_distinguishes_missing_from_null() {
+    for (arguments, expected) in [
+        (None, "{}"),
+        (Some(json!(null)), "null"),
+        (Some(json!({"x":1})), r#"{"x":1}"#),
+        (Some(json!(r#"{ "x": 1 }"#)), r#"{ "x": 1 }"#),
+    ] {
+        let mut item = json!({"type":"function_call","call_id":"c","name":"f"});
+        if let Some(value) = arguments {
+            item["arguments"] = value;
+        }
+        let request = sepia_gateway::responses::decode_request(json!({
+            "model":"chat","input":[item]
+        }))
+        .unwrap();
+        let chat = encode_request(Protocol::OpenAI, &request, "upstream").unwrap();
+        let call = &chat["messages"][0]["tool_calls"][0];
+        assert_eq!(call["id"], "c");
+        assert_eq!(call["function"], json!({"name":"f","arguments":expected}));
+        let native = encode_request(Protocol::OpenAIResponses, &request, "upstream").unwrap();
+        item["arguments"] = expected.into();
+        assert_eq!(native["input"][0], item);
+    }
+}
+
+#[test]
+fn chat_stream_calls_object_snapshot_matches_json_and_replays_once() {
+    for arguments in [json!({}), json!({"x":[1,{"s":"中文"}]})] {
+        let call = json!({"id":"c","function":{"name":"f","arguments":arguments}});
+        let response = decode_response(
+            Protocol::OpenAI,
+            json!({"choices":[{"message":{"tool_calls":[call]}}]}),
+        )
+        .unwrap();
+        let ContentBlock::ToolCall {
+            arguments: expected,
+            ..
+        } = &response.content[0]
+        else {
+            panic!()
+        };
+        let mut decoder = SseDecoder::new(Protocol::OpenAI);
+        assert_eq!(expected, &arguments.to_string());
+        let frame = chat_calls(json!([call]));
+        assert!(matches!(decoder.decode(&frame).unwrap().as_slice(),
+            [StreamEvent::ToolCallStart {..}, StreamEvent::ToolCallDelta {arguments, ..}] if arguments == expected));
+        assert!(decoder.decode(&frame).unwrap().is_empty());
+        for empty in [json!(null), json!("")] {
+            assert!(
+                decoder
+                    .decode(&chat_calls(json!([{"function":{"arguments":empty}}])))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_stream_calls_reject_conflicts_missing_names_and_excess_state() {
+    for bad in [
+        json!({"id":"other"}),
+        json!({"function":{"name":"other"}}),
+        json!({"function":{"arguments":{"x":2}}}),
+        json!({"function":{"arguments":"{}"}}),
+        json!({"function":{"arguments":[]}}),
+        json!({"function":{"arguments":1}}),
+        json!({"function":{"arguments":true}}),
+    ] {
+        let mut decoder = SseDecoder::new(Protocol::OpenAI);
+        decoder
+            .decode(&chat_calls(
+                json!([{"id":"a","function":{"name":"f","arguments":{}}}]),
+            ))
+            .unwrap();
+        assert!(decoder.decode(&chat_calls(json!([bad]))).is_err());
+    }
+    for incomplete in [json!({"id":"a"}), json!({"function":{"arguments":"{"}})] {
+        let mut decoder = SseDecoder::new(Protocol::OpenAI);
+        assert!(
+            decoder
+                .decode(&chat_calls(json!([incomplete])))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(decoder.decode(CHAT_FINISH).is_err());
+    }
+    let mut decoder = SseDecoder::new(Protocol::OpenAI);
+    decoder
+        .decode(&chat_calls(json!([{"function":{"arguments":"{"}}])))
+        .unwrap();
+    assert!(
+        decoder
+            .decode(&chat_calls(json!([{"function":{"arguments":{}}}])))
+            .is_err()
+    );
+    let mut decoder = SseDecoder::new(Protocol::OpenAI);
+    let pending = chat_calls(json!([{"function":{"arguments":"x".repeat(512*1024)}}]));
+    decoder.decode(&pending).unwrap();
+    decoder.decode(&pending).unwrap();
+    assert!(decoder.decode(&pending).is_err_and(|e| e.contains("limit")));
+    let calls = (0..=1024).map(|i| json!({"index":i,"id":"a"})).collect();
+    assert!(
+        decode_sse(Protocol::OpenAI, &chat_calls(Value::Array(calls)))
+            .unwrap_err()
+            .contains("limit")
+    );
+}
