@@ -19,7 +19,8 @@ hex = "0.4"
 lmfpd = "0.4.0"
 hmac = "0.12"
 http = "1"
-hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["client-legacy", "service", "tokio"] }
 ipnet = "2"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 rand = "0.9"
@@ -41,7 +42,7 @@ redis = { version = "0.32", features = ["tokio-comp", "connection-manager"] }
 subtle = "2"
 thiserror = "2"
 tar = "0.4"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "signal", "fs", "process", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "signal", "fs", "process", "sync", "io-util"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs", "compression-gzip", "limit"] }
@@ -54,6 +55,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 rmcp = { version = "3.12", features = ["server", "macros", "transport-streamable-http-server", "transport-streamable-http-server-session"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 p256 = { version = "0.14", features = ["ecdsa"] }
 serde_cbor_2 = "0.13"
