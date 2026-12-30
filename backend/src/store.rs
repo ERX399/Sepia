@@ -4124,6 +4124,25 @@ impl Store {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    /// Expiry cleanup must not remove a replacement issued after the read.
+    pub(crate) async fn plugin_secret_delete_if_unchanged(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        nonce: &str,
+        ciphertext: &str,
+    ) -> Result<(), String> {
+        sqlx::query("DELETE FROM plugin_secrets WHERE plugin_id = ? AND key = ? AND nonce = ? AND ciphertext = ?")
+            .bind(plugin_id)
+            .bind(key)
+            .bind(nonce)
+            .bind(ciphertext)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 /// Merges optional MCP grants over the stored (or default) values. Turning read
