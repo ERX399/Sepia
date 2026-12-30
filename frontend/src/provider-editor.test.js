@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { act } from 'react'
-import { ApiError, mapProvider } from './api.ts'
+import { ApiError, mapProvider, needsEndpointEdit } from './api.ts'
 import * as models from './fetch-models.ts'
 import * as drafts from './key-drafts.ts'
 import * as rewrite from './rewrite.ts'
@@ -31,7 +31,7 @@ async function mount(t, { overview = false, create = false } = {}) {
     return pending.promise
   }
   const ui = componentTest(t, workspace, {
-    api: { api, ApiError, providerInput: () => ({}) },
+    api: { api, ApiError, needsEndpointEdit, providerInput: () => ({}) },
     'fetch-models': models, 'key-drafts': drafts, rewrite, 'management-list': management,
     'use-live-read': { useLiveRead: () => ({}) }, nav: { resolveHashPage: () => 'Overview' },
     'self-update': { formatVersion: () => '' },

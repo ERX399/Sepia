@@ -19,6 +19,7 @@ function compile(path) {
 const viewSource = compile('./components/SettingsView.tsx')
 const shellSource = compile('./components/AppShell.tsx')
 const appSource = compile('./App.tsx')
+const editorSource = compile('./use-provider-editor.ts')
 
 function* nodes(tree) {
   for (const node of React.Children.toArray(tree)) {
@@ -83,6 +84,7 @@ async function mount(t, initial = {}, role = {}) {
   modules['./workspace'] = modules['../workspace']
   modules['./nav'] = navigation
   modules['./use-live-read'] = { useLiveRead: () => ({}) }
+  modules['./use-provider-editor'] = load(editorSource)
   modules['./components/SettingsView'] = load(viewSource)
   modules['./components/AppShell'] = load(shellSource)
   const { default: App } = load(appSource)

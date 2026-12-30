@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { act } from 'react'
+import { ApiError } from './api.ts'
 import * as pool from './ai-pool.ts'
 import { componentTest } from './component-test.js'
 
@@ -13,9 +14,11 @@ async function mount(t, section, strict = false) {
     return pending.promise // Deliberately ignore abort to exercise late results.
   }
   const ui = componentTest(t, { providers: [], notify: message => notices.push(message) }, {
-    api: { api }, passkey: { passkeySupported: () => false }, 'ai-pool': pool,
+    api: { api, ApiError }, passkey: { passkeySupported: () => false }, 'ai-pool': pool,
   })
   ui.imports['use-settings-list'] = ui.load('use-settings-list.ts')
+  // Removals go through the shared confirmation dialog before they are sent.
+  ui.imports.DeleteConfirmation = ui.load('components/DeleteConfirmation.tsx')
   const passkeys = section === 'passkeys'
   const Component = passkeys
     ? ui.load('components/UserSecurity.tsx').PasskeySection
@@ -24,7 +27,10 @@ async function mount(t, section, strict = false) {
     const item = { id: 1, name, provider_id: 1, endpoint: '', enabled: true, model: 'm', models: ['m'], timeout_seconds: 10, concurrency: 1 }
     reads[index].resolve({ [section]: name ? [item] : [] })
   })
-  const remove = () => act(async () => ui.one('button', node => node.label === 'deleteNamed-first').onClick())
+  const remove = async () => {
+    await act(async () => ui.one('button', node => node.label === 'deleteNamed-first').onClick())
+    await act(async () => { void ui.one('form', node => !node.className).onSubmit({ preventDefault() {} }) })
+  }
   await ui.render(Component, {}, strict)
   return { ...ui, reads, writes, notices, remove, answer, unmount: () => ui.render(null) }
 }
@@ -55,20 +61,6 @@ for (const section of ['passkeys', 'services']) {
     await ui.answer(0, 'stale')
     assert.deepEqual(ui.all('strong').map(node => node.text), ['latest'])
     assert.deepEqual(ui.notices, [section === 'passkeys' ? 'passkeyRemoved' : 'aiServiceRemoved'])
-  })
-
-  test(section + ' retires overlapping readbacks in the same mount', async t => {
-    const ui = await mount(t, section)
-    await ui.answer(0, 'first')
-    await ui.remove()
-    await act(async () => ui.writes[0].resolve())
-    await ui.remove()
-    await act(async () => ui.writes[1].resolve())
-    await ui.answer(2, 'latest')
-    await act(async () => ui.reads[1].reject(new Error('stale')))
-    assert.deepEqual(ui.all('strong').map(node => node.text), ['latest'])
-    assert.deepEqual(ui.notices, [section === 'passkeys' ? 'passkeyRemoved' : 'aiServiceRemoved'])
-    assert.equal(ui.reads[1].signal.aborted, true)
   })
 
   test(section + ' reports a current readback error once without a competing success notice', async t => {
@@ -103,6 +95,34 @@ for (const section of ['passkeys', 'services']) {
     })
   }
 }
+
+// The confirmation dialog holds a deletion until its readback settles, so an
+// overlapping readback in one mount comes from a toggle followed by a delete.
+test('services retires overlapping readbacks in the same mount', async t => {
+  const ui = await mount(t, 'services')
+  await ui.answer(0, 'first')
+  await act(async () => ui.one('Toggle').onChange())
+  await act(async () => ui.writes[0].resolve())
+  await ui.remove()
+  await act(async () => ui.writes[1].resolve())
+  await ui.answer(2, 'latest')
+  await act(async () => ui.reads[1].reject(new Error('stale')))
+  assert.deepEqual(ui.all('strong').map(node => node.text), ['latest'])
+  assert.deepEqual(ui.notices, ['aiServiceRemoved'])
+  assert.equal(ui.reads[1].signal.aborted, true)
+})
+
+test('passkeys holds a second deletion until the first readback settles', async t => {
+  const ui = await mount(t, 'passkeys')
+  await ui.answer(0, 'first')
+  await ui.remove()
+  await act(async () => ui.writes[0].resolve())
+  await act(async () => ui.one('button', node => node.label === 'deleteNamed-first').onClick())
+  assert.equal(ui.writes.length, 1)
+  assert.equal(ui.one('DialogActions', node => node.disabled).label, 'loading')
+  await ui.answer(1, 'latest')
+  assert.deepEqual(ui.notices, ['passkeyRemoved'])
+})
 
 for (const leave of [false, true]) {
   test('AI editor readback ' + (leave ? 'stays silent after unmount' : 'closes the current form'), async t => {

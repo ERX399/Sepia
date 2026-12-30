@@ -35,7 +35,10 @@ export function componentTest(t, workspace, modules) {
       : React.createElement(tag, { ...props, key })
   }
 
-  const window = { HTMLIFrameElement: class {}, location: { hash: '' }, addEventListener() {}, removeEventListener() {} }
+  const window = {
+    HTMLIFrameElement: class {}, location: { hash: '' }, addEventListener() {}, removeEventListener() {},
+    setTimeout, clearTimeout,
+  }
   const presentation = new Proxy({}, { get: (_, name) => name })
   const imports = {
     react: React,
