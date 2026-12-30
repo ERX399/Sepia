@@ -1290,7 +1290,7 @@ impl<'a> Inspection<'a> {
                     self.auxiliary_value(field, text && part);
                 }
             }
-            // Numeric embedding inputs are already encoded.
+            Value::Number(number) => self.protected(&number.to_string()),
             _ => {}
         }
     }
@@ -1310,6 +1310,18 @@ impl<'a> Inspection<'a> {
     }
 }
 
+// Only a numeric vector or a batch of numeric vectors is already encoded.
+fn is_encoded_embedding_input(input: &Value) -> bool {
+    let Value::Array(items) = input else {
+        return false;
+    };
+    items.iter().all(Value::is_number)
+        || items.iter().all(|item| {
+            item.as_array()
+                .is_some_and(|vector| vector.iter().all(Value::is_number))
+        })
+}
+
 pub(crate) fn inspect_auxiliary(
     policy: &Policy,
     key: &[u8; 32],
@@ -1322,6 +1334,9 @@ pub(crate) fn inspect_auxiliary(
             inspection.protected(name);
             if path == "suno/fetch" && name == "ids" {
                 // These are already authorized gateway task IDs.
+                continue;
+            }
+            if path == "embeddings" && name == "input" && is_encoded_embedding_input(field) {
                 continue;
             }
             let text = match path {
@@ -1347,8 +1362,8 @@ pub(crate) fn inspect_auxiliary(
                 ),
                 _ => false,
             };
-            if path == "moderations"
-                && name == "input"
+            // Join parts of one logical text, keeping batch entries independent.
+            if ((path == "moderations" && name == "input") || (text && name == "content"))
                 && let Value::Array(parts) = field
             {
                 inspection.check_text_parts(parts);
@@ -1806,6 +1821,58 @@ mod tests {
             let outcome = inspect_auxiliary(&policy, &key, path, &mut body);
             assert_eq!(outcome.decision, decision, "{path}");
             assert_eq!(body, original);
+        }
+    }
+
+    #[test]
+    fn auxiliary_numbers_and_split_text_follow_native_privacy_decisions() {
+        use serde_json::json;
+        let parts = json!([{"type":"text","text":"42"},{"type":"text","text":"42"}]);
+        for (action, expected) in [
+            (Action::Warn, Decision::Warn),
+            (Action::Block, Decision::Block),
+            (Action::Redact, Decision::Block),
+        ] {
+            let policy = policy(&HashMap::from([
+                ("privacy_enabled".into(), json!(true)),
+                ("privacy_action".into(), json!(action)),
+                ("privacy_kinds".into(), json!(["account"])),
+                (
+                    "privacy_custom_rules".into(),
+                    json!([{"kind":"account","pattern":"^4242$"}]),
+                ),
+            ]))
+            .unwrap();
+            for (path, mut body) in [
+                ("images/generations", json!({"seed":4242})),
+                ("embeddings", json!({"input":[4242],"dimensions":4242})),
+                ("embeddings", json!({"input":4242})),
+                ("embeddings", json!({"input":[4242,"other"]})),
+                ("embeddings", json!({"input":[{"metadata":[4242]}]})),
+                ("moderations", json!({"input":[4242]})),
+                ("moderations", json!({"input":parts})),
+                ("images/generations", json!({"content":parts})),
+                ("videos", json!({"content":parts})),
+                ("video/generations", json!({"content":parts})),
+            ] {
+                let original = body.clone();
+                let outcome = inspect_auxiliary(&policy, &Default::default(), path, &mut body);
+                assert_eq!(outcome.decision, expected, "{path} {action:?}");
+                assert_eq!(outcome.counts, BTreeMap::from([(Kind::Account, 1)]));
+                assert_eq!(body, original);
+            }
+            for (path, mut body) in [
+                ("embeddings", json!({"input":[4242]})),
+                ("embeddings", json!({"input":[[4242],[1,2]]})),
+                ("embeddings", json!({"input":["42","42"]})),
+                ("rerank", json!({"documents":parts})),
+            ] {
+                let original = body.clone();
+                let outcome = inspect_auxiliary(&policy, &Default::default(), path, &mut body);
+                assert_eq!(outcome.decision, Decision::Allow, "{path} {action:?}");
+                assert!(outcome.counts.is_empty());
+                assert_eq!(body, original);
+            }
         }
     }
 
