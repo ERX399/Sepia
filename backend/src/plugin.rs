@@ -16,6 +16,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use wasmtime::{Caller, Engine, Extern, Linker, Module, Store as WasmStore, StoreLimits};
 
+mod http_headers;
+
 pub const HOST_API: u64 = 1;
 pub const MAX_PACKAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_WASM_BYTES: usize = 16 * 1024 * 1024;
@@ -2390,14 +2392,8 @@ async fn host_http(
         .unwrap_or("GET")
         .to_uppercase();
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
-    let mut builder = http.request(method, url);
-    if let Some(headers) = payload.get("headers").and_then(Value::as_object) {
-        for (name, value) in headers {
-            if let Some(value) = value.as_str() {
-                builder = builder.header(name.as_str(), value);
-            }
-        }
-    }
+    let headers = http_headers::validated_http_headers(payload.get("headers"))?;
+    let mut builder = http.request(method, url).headers(headers);
     if let Some(body) = payload.get("body") {
         let text = match body {
             Value::String(text) => text.clone(),
