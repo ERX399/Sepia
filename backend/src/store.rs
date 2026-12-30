@@ -1773,6 +1773,9 @@ impl Store {
         if endpoints.is_empty() {
             return Err("at least one endpoint required".into());
         }
+        for endpoint in endpoints {
+            Self::validate_endpoint_userinfo(endpoint)?;
+        }
         let addresses: Vec<_> = endpoints
             .iter()
             .map(|endpoint| (None, endpoint.as_str()))
@@ -2086,11 +2089,21 @@ impl Store {
         }
         Ok(())
     }
+    // Direct address writes lack plugin context. Leave scheme and empty
+    // address rules to the full configuration paths.
+    fn validate_endpoint_userinfo(endpoint: &str) -> Result<(), String> {
+        if let Ok(parsed) = url::Url::parse(endpoint.trim()) {
+            crate::updates::validate_http_userinfo(&parsed)?;
+        }
+        Ok(())
+    }
+
     pub async fn append_provider_endpoint(
         &self,
         provider_id: i64,
         endpoint: &str,
     ) -> Result<i64, String> {
+        Self::validate_endpoint_userinfo(endpoint)?;
         let position = sqlx::query(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM provider_endpoints WHERE provider_id = ?",
         )

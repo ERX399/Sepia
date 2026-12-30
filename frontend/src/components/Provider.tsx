@@ -17,7 +17,7 @@ export type { ProviderKeyDraft } from '../api'
 type KeyCheck = { ok: boolean; models: string[]; latency_ms: number; error: string | null }
 type KeyProbe = { ok: boolean; model: string; latency_ms: number; endpoint: string; error: string | null }
 type KeyDraft = ProviderKeyDraftState<KeyCheck, KeyProbe>
-type EndpointDraft = ProviderEndpointDraftState & { endpoint: string }
+type EndpointDraft = ProviderEndpointDraftState & { endpoint: string; endpointRequiresEdit?: boolean }
 let keyDraftId = 0
 let endpointDraftId = 0
 const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, scopeError: null, check: null, probe: null, endpointId, storedId })
@@ -28,8 +28,11 @@ const initialDrafts = (provider?: Provider | null): { endpoints: EndpointDraft[]
   }
   const entries = provider.endpoints.length
     ? provider.endpoints
-    : [{ id: -1, endpoint: provider.endpoint, keys: (provider.keyScopes || []).map((scope) => ({ id: scope.id, models: scope.models })) }]
-  const endpoints: EndpointDraft[] = entries.map((entry) => ({ id: ++endpointDraftId, storedId: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint }))
+    : [{ id: -1, endpoint: provider.endpoint, endpointRequiresEdit: provider.endpointRequiresEdit, keys: (provider.keyScopes || []).map((scope) => ({ id: scope.id, models: scope.models })) }]
+  const endpoints: EndpointDraft[] = entries.map((entry, index) => ({
+    id: ++endpointDraftId, storedId: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint,
+    endpointRequiresEdit: entry.endpointRequiresEdit || (index === 0 && provider.endpointRequiresEdit),
+  }))
   const keys = entries.flatMap((entry, index) => {
     const local = endpoints[index].id
     if (entry.keys.length) return entry.keys.map((scope) => createKeyDraft(local, true, scope.models, scope.id > 0 ? scope.id : null))
@@ -409,7 +412,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setKeyDrafts((current) => [...current, createKeyDraft(id)])
   }
   const updateEndpoint = (id: number, value: string) => {
-    setEndpointDrafts((current) => current.map((entry) => entry.id === id ? { ...entry, endpoint: value } : entry))
+    setEndpointDrafts((current) => current.map((entry) => entry.id === id ? { ...entry, endpoint: value, endpointRequiresEdit: entry.endpointRequiresEdit && !value.trim() } : entry))
   }
   const removeEndpoint = (id: number) => {
     if (endpointDrafts.length <= 1) return
@@ -436,6 +439,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!name.trim()) { notify(t('channelNameRequired')); return }
     if (!provider && !visibleKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
+    if (endpointDrafts.some((entry) => entry.endpointRequiresEdit)) { notify(t('endpointRequiresEdit')); return }
     if (mode === 'unified' && endpointDrafts.some((entry) => !entry.endpoint.trim())) { notify(t('endpointRequired')); return }
     if (!models.length) { notify(t('modelsRequired')); return }
     const rewriteIssues = validateRewrite(rewrite)
@@ -470,6 +474,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const selectPlugin = (nextId: string) => {
     setPluginId(nextId)
     setEndpointDrafts((current) => current.map((entry) => {
+      if (entry.endpointRequiresEdit) return entry
       if (entry.endpoint && entry.endpoint !== `plugin://${pluginId}`) return entry
       return { ...entry, endpoint: nextId ? `plugin://${nextId}` : '' }
     }))
@@ -616,7 +621,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
               <Field label={t('baseUrl')} type={pluginId ? 'text' : 'url'} value={entry.endpoint}
                 onChange={(value) => updateEndpoint(entry.id, value)}
                 placeholder={pluginId ? 'plugin://' + pluginId : 'https://api.example.com'}
-                hint={pluginId ? t('pluginProviderHint') : t('baseUrlHint')} />
+                hint={entry.endpointRequiresEdit ? t('endpointRequiresEdit') : pluginId ? t('pluginProviderHint') : t('baseUrlHint')} />
               <div className="key-manager">
                 <div className="key-manager-heading">
                   {keyLabel}

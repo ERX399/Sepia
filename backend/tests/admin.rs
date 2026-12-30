@@ -309,6 +309,7 @@ async fn provider_creation_discovers_models_before_persisting() {
         ),
         ..AppState::for_testing(store.clone()).await
     };
+    let mut events = state.events.subscribe();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(
@@ -319,6 +320,43 @@ async fn provider_creation_discovers_models_before_persisting() {
         .into_future(),
     );
     let client = reqwest::Client::new();
+    let mut invalid = url::Url::parse(&upstream_url).unwrap();
+    invalid
+        .set_username(&uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    let value = uuid::Uuid::new_v4().to_string();
+    let primary = json!({
+        "name":"invalid", "protocol":"openai", "endpoint":invalid.as_str(),
+        "models":[], "secret":value,
+    });
+    let unified = json!({
+        "name":"invalid", "protocol":"openai", "endpoint":upstream_url,
+        "mode":"unified", "models":[], "secret":value,
+        "endpoints":[
+            {"endpoint":upstream_url, "secrets":[value]},
+            {"endpoint":invalid.as_str(), "secrets":[value]},
+        ],
+    });
+    for (path, input) in [
+        ("providers/test", &primary),
+        ("providers", &primary),
+        ("providers", &unified),
+    ] {
+        let response = client
+            .post(format!("http://{address}/api/v1/{path}"))
+            .header("cookie", format!("sepia_session={session}"))
+            .json(input)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let body: Value = response.json().await.unwrap();
+        assert!(body["error"]["message"] == "provider endpoint must not contain user information");
+    }
+    assert_eq!(request_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(store.providers().await.unwrap().is_empty());
+    assert!(events.try_recv().is_err());
+
     let preview = client
         .post(format!("http://{address}/api/v1/providers/test"))
         .header("cookie", format!("sepia_session={session}"))
@@ -3249,4 +3287,138 @@ async fn shared_theme_round_trips_is_public_and_validates_each_part() {
             "sidebar_width": 216,
         }))
     );
+}
+
+#[tokio::test]
+async fn provider_address_projection_is_read_only_and_requires_correction() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("addresses.db");
+    let store = Store::connect(&path).await.unwrap();
+    let account = uuid::Uuid::new_v4().to_string();
+    let setup = uuid::Uuid::new_v4().to_string();
+    store
+        .bootstrap(&account, &uuid::Uuid::new_v4().to_string(), &setup, &setup)
+        .await
+        .unwrap();
+    let session = store.login_token(&account).await.unwrap();
+    let plugin = "plugin://adapter";
+    let provider = store
+        .create_provider_without_keys(sepia_gateway::NewProvider {
+            name: "original".into(),
+            protocol: sepia_gateway::ProviderProtocol::OpenAI,
+            endpoint: plugin.into(),
+            models: vec!["model".into()],
+            plugin_id: Some("adapter".into()),
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let id = provider.id;
+    let mut invalid = url::Url::parse("https://example.org").unwrap();
+    invalid
+        .set_password(Some(&uuid::Uuid::new_v4().to_string()))
+        .unwrap();
+    let invalid = invalid.as_str();
+    assert!(
+        store
+            .patch_provider(
+                id,
+                sepia_gateway::updates::ProviderPatch {
+                    endpoint: Some(invalid),
+                    ..Default::default()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(store.append_provider_endpoint(id, invalid).await.is_err());
+    assert!(
+        store
+            .sync_provider_endpoints(id, &[plugin.into(), invalid.into()])
+            .await
+            .is_err()
+    );
+    let original = store.provider_endpoints(id).await.unwrap();
+    assert_eq!(original.len(), 1);
+    assert!(original[0].endpoint == plugin);
+
+    // Seed legacy rows without passing through the current write validators.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE providers SET endpoint = ?, mode = 'unified' WHERE id = ?")
+        .bind(invalid)
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let malformed = "https://[";
+    let second = store.append_provider_endpoint(id, malformed).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let snapshots = state.snapshots.clone();
+    let mut events = state.events.subscribe();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(
+        axum::serve(
+            listener,
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .into_future(),
+    );
+    let client = reqwest::Client::new();
+    let url = format!("http://{address}/api/v1/providers");
+    let cookie = format!("sepia_session={session}");
+    let response = client
+        .get(&url)
+        .header("cookie", cookie.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body = response.text().await.unwrap();
+    assert!(!body.contains(invalid) && !body.contains(malformed));
+    let rows: Value = serde_json::from_str(&body).unwrap();
+    let row = &rows[0];
+    assert!(row["endpoint"] == "" && row["endpoint_requires_edit"] == true);
+    let entries = &row["endpoints"];
+    assert!(entries[0]["id"] == original[0].id && entries[0]["endpoint"] == plugin);
+    assert!(entries[1]["id"] == second && entries[1]["endpoint"] == "");
+    assert!(entries[1]["endpoint_requires_edit"] == true);
+    assert!(snapshots.get().providers[0].endpoint == invalid);
+
+    let put = |input: &Value| {
+        client
+            .put(format!("{url}/{id}"))
+            .header("cookie", cookie.as_str())
+            .json(input)
+    };
+    let mut input = json!({
+        "name":"edited", "protocol":"openai", "models":["edited"], "secret":String::new(),
+        "endpoint":row["endpoint"], "mode":"single",
+    });
+    // Neither the legacy plugin fallback nor an explicit blank may replace the hidden address.
+    assert_eq!(put(&input).send().await.unwrap().status(), 400);
+    input["endpoints"] = json!([entries[1]]);
+    assert_eq!(put(&input).send().await.unwrap().status(), 400);
+    input["mode"] = json!("unified");
+    input["endpoints"] = entries.clone();
+    assert_eq!(put(&input).send().await.unwrap().status(), 400);
+    input["endpoints"][1]["endpoint"] = json!(invalid);
+    assert_eq!(put(&input).send().await.unwrap().status(), 400);
+    let stored = store.provider(id).await.unwrap();
+    assert!(stored.name == provider.name && stored.models == provider.models);
+    assert!(stored.endpoint == invalid);
+    assert!(store.provider_endpoints(id).await.unwrap()[1].endpoint == malformed);
+    assert!(events.try_recv().is_err());
+
+    let corrected = "https://example.org/path@part?q=@";
+    input["endpoints"][1]["endpoint"] = json!(corrected);
+    assert_eq!(put(&input).send().await.unwrap().status(), 200);
+    assert!(store.provider(id).await.unwrap().endpoint == plugin);
+    let saved = store.provider_endpoints(id).await.unwrap();
+    assert!(saved[1].id == second && saved[1].endpoint == corrected);
 }

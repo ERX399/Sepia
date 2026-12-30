@@ -257,6 +257,8 @@ pub struct ProviderEndpointInput {
     id: Option<Option<i64>>,
     endpoint: String,
     #[serde(default)]
+    endpoint_requires_edit: bool,
+    #[serde(default)]
     secrets: Vec<String>,
     #[serde(default)]
     key_models: Vec<KeyModelsInput>,
@@ -1612,7 +1614,41 @@ async fn providers(
         } else {
             crate::rewrite::redacted_headers(&provider.rewrite.headers)
         };
-        output.push(json!({"id":provider.id,"name":provider.name,"protocol":provider.protocol,"endpoint":provider.endpoint,"models":provider.models,"key_count":provider.key_count,"group_id":provider.group_id,"enabled":provider.enabled,"plugin_id":provider.plugin_id,"proxy_pool_id":provider.proxy_pool_id,"auto_sync_models":sync.0,"model_sync_last_attempt_at":sync.1,"model_sync_last_error":sync.2,"model_sync_status":crate::model_sync::SyncStatus::parse(&sync.2),"mode":mode,"monitor":monitor,"headers":headers,"param_replace":provider.rewrite.param_replace,"prompt_replace":provider.rewrite.prompt_replace,"param_defaults":provider.rewrite.param_defaults,"keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),"endpoints":endpoints.iter().map(|endpoint| json!({"id":endpoint.id,"endpoint":endpoint.endpoint,"keys":keys.iter().filter(|key| key.endpoint_id == Some(endpoint.id)).map(|key| json!({"id":key.id,"models":key.models})).collect::<Vec<_>>()})).collect::<Vec<_>>()}));
+        let project = |mut row: Value, endpoint: &str| {
+            if crate::updates::validate_provider_endpoint(endpoint, provider.plugin_id.as_deref())
+                .is_ok()
+            {
+                row["endpoint"] = json!(endpoint);
+            } else {
+                row["endpoint"] = json!("");
+                row["endpoint_requires_edit"] = json!(true);
+            }
+            row
+        };
+        let endpoints: Vec<_> = endpoints
+            .iter()
+            .map(|entry| {
+                let keys: Vec<_> = keys
+                    .iter()
+                    .filter(|key| key.endpoint_id == Some(entry.id))
+                    .map(|key| json!({"id":key.id, "models":key.models}))
+                    .collect();
+                project(json!({"id":entry.id, "keys":keys}), &entry.endpoint)
+            })
+            .collect();
+        let row = json!({
+            "id":provider.id, "name":provider.name, "protocol":provider.protocol,
+            "models":provider.models, "key_count":provider.key_count, "group_id":provider.group_id,
+            "enabled":provider.enabled, "plugin_id":provider.plugin_id, "proxy_pool_id":provider.proxy_pool_id,
+            "auto_sync_models":sync.0, "model_sync_last_attempt_at":sync.1,
+            "model_sync_last_error":sync.2, "model_sync_status":crate::model_sync::SyncStatus::parse(&sync.2),
+            "mode":mode, "monitor":monitor, "headers":headers,
+            "param_replace":provider.rewrite.param_replace, "prompt_replace":provider.rewrite.prompt_replace,
+            "param_defaults":provider.rewrite.param_defaults,
+            "keys":keys.iter().map(|key| json!({"id":key.id,"models":key.models,"endpoint_id":key.endpoint_id})).collect::<Vec<_>>(),
+            "endpoints":endpoints,
+        });
+        output.push(project(row, &provider.endpoint));
     }
     Json(output).into_response()
 }
@@ -2021,6 +2057,11 @@ async fn preview_provider_models(
     State(state): State<AppState>,
     Json(input): Json<ProviderPreviewInput>,
 ) -> Response {
+    if let Err(message) =
+        crate::updates::validate_provider_endpoint(&input.endpoint, input.plugin_id.as_deref())
+    {
+        return error(StatusCode::BAD_REQUEST, message);
+    }
     let rewrite = crate::rewrite::RewriteConfig {
         headers: input.headers.unwrap_or_default(),
         ..Default::default()
@@ -2149,44 +2190,51 @@ async fn create_provider(
         return error(StatusCode::BAD_REQUEST, "single mode requires one endpoint");
     }
     let unified = mode == "unified";
-    let (endpoint, secret, secrets, key_models, extra_endpoints) = if unified
-        || !endpoints.is_empty()
-    {
-        let mut entries = endpoints;
-        for entry in &mut entries {
-            entry.secrets = entry
-                .secrets
-                .iter()
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .collect();
-        }
-        let entries: Vec<_> = entries
-            .into_iter()
-            .filter(|entry| !entry.endpoint.trim().is_empty() || (!unified && plugin_id.is_some()))
-            .collect();
-        if entries.is_empty() {
-            return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
-        }
-        for entry in &entries {
-            if entry.secrets.is_empty() {
-                return error(
-                    StatusCode::BAD_REQUEST,
-                    "each unified endpoint needs at least one key",
-                );
+    let (endpoint, secret, secrets, key_models, extra_endpoints) =
+        if unified || !endpoints.is_empty() {
+            let mut entries = endpoints;
+            for entry in &mut entries {
+                entry.secrets = entry
+                    .secrets
+                    .iter()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+                    .collect();
             }
+            if entries.is_empty()
+                || (unified && entries.iter().any(|entry| entry.endpoint.trim().is_empty()))
+            {
+                return error(StatusCode::BAD_REQUEST, "at least one endpoint required");
+            }
+            for entry in &entries {
+                if entry.secrets.is_empty() {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "each unified endpoint needs at least one key",
+                    );
+                }
+            }
+            let first = &entries[0];
+            (
+                first.endpoint.clone(),
+                first.secrets[0].clone(),
+                first.secrets[1..].to_vec(),
+                first.key_models.clone(),
+                entries[1..].to_vec(),
+            )
+        } else {
+            (endpoint, secret, secrets, key_models, Vec::new())
+        };
+    // Discovery must not run if even a later address would fail the save.
+    for address in
+        std::iter::once(&endpoint).chain(extra_endpoints.iter().map(|entry| &entry.endpoint))
+    {
+        if let Err(message) =
+            crate::updates::validate_provider_endpoint(address, plugin_id.as_deref())
+        {
+            return error(StatusCode::BAD_REQUEST, message);
         }
-        let first = &entries[0];
-        (
-            first.endpoint.clone(),
-            first.secrets[0].clone(),
-            first.secrets[1..].to_vec(),
-            first.key_models.clone(),
-            entries[1..].to_vec(),
-        )
-    } else {
-        (endpoint, secret, secrets, key_models, Vec::new())
-    };
+    }
     let key_scopes: Vec<(String, Vec<String>)> = key_models
         .into_iter()
         .map(|entry| (entry.secret, entry.models))
@@ -2541,6 +2589,21 @@ async fn update_provider(
             );
         }
         endpoint = input.endpoints[0].endpoint.trim().to_string();
+        // A blank plugin address is normally valid, but must not overwrite
+        // an address hidden from the editor.
+        if endpoint.is_empty()
+            && (input.endpoints[0].endpoint_requires_edit
+                || crate::updates::validate_provider_endpoint(
+                    &existing.endpoint,
+                    existing.plugin_id.as_deref(),
+                )
+                .is_err())
+        {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "provider endpoint requires editing",
+            );
+        }
         Some(
             input
                 .endpoints
@@ -3217,11 +3280,13 @@ async fn resolve_test_target(
         .endpoint
         .filter(|endpoint| !endpoint.trim().is_empty());
     let explicit_endpoint = endpoint_override.is_some();
-    if let Some(endpoint) = endpoint_override {
-        provider.endpoint = endpoint;
-    }
     if input.plugin_id.is_some() {
         provider.plugin_id = input.plugin_id;
+    }
+    if let Some(endpoint) = endpoint_override {
+        crate::updates::validate_provider_endpoint(&endpoint, provider.plugin_id.as_deref())
+            .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
+        provider.endpoint = endpoint;
     }
     if let Some(binding) = input.proxy_pool_id {
         provider.proxy_pool_id = binding;
