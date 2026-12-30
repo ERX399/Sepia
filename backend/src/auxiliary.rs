@@ -198,33 +198,6 @@ async fn json_body(body: Bytes) -> Result<Value, Box<Response>> {
         .map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "invalid JSON body")))
 }
 
-// Value keeps only the last occurrence of a field. Before forwarding verbatim
-// JSON under a privacy policy, ensure the parsed tree covers every field.
-fn has_duplicate_fields(bytes: &[u8], value: &Value) -> bool {
-    fn field_count(value: &Value) -> usize {
-        match value {
-            Value::Object(fields) => fields.len() + fields.values().map(field_count).sum::<usize>(),
-            Value::Array(items) => items.iter().map(field_count).sum(),
-            _ => 0,
-        }
-    }
-    // The input is already valid JSON. Count only colons outside strings.
-    let mut raw = bytes.iter();
-    let mut quoted = false;
-    let mut fields = 0;
-    while let Some(&byte) = raw.next() {
-        match byte {
-            b'\\' => {
-                let _ = raw.next();
-            }
-            b'"' => quoted = !quoted,
-            b':' if !quoted => fields += 1,
-            _ => {}
-        }
-    }
-    fields != field_count(value)
-}
-
 fn body_model(value: &Value) -> Option<String> {
     value
         .get("model")
@@ -1001,12 +974,15 @@ async fn forward_inner(
     if let Some(policy) = &snapshot.privacy
         && let Payload::Json { bytes, value } = &mut prepared.payload
     {
-        if has_duplicate_fields(bytes, value) {
-            guard.reject("denied").await;
-            return error(StatusCode::BAD_REQUEST, "duplicate JSON fields");
-        }
         let key = privacy::placeholder_key(&state.keys.backup_master_key());
-        let outcome = privacy::inspect_auxiliary(policy, &key, &prepared.path, value);
+        let outcome = match privacy::inspect_auxiliary(policy, &key, &prepared.path, bytes, value) {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                // Ambiguous JSON is invalid input even in warn mode.
+                guard.reject("denied").await;
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+        };
         if outcome.decision != privacy::Decision::Allow
             && state
                 .store

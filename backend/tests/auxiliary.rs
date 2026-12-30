@@ -1635,10 +1635,13 @@ mod privacy {
             .set_settings_batch(&std::collections::HashMap::from([
                 ("privacy_enabled".into(), json!(action.is_some())),
                 ("privacy_action".into(), json!(action.unwrap_or("redact"))),
-                ("privacy_kinds".into(), json!(["email"])),
+                ("privacy_kinds".into(), json!(["email", "account"])),
                 (
                     "privacy_custom_rules".into(),
-                    json!([{"kind":"email","pattern":"marigold"}]),
+                    json!([
+                        {"kind":"email","pattern":"marigold"},
+                        {"kind":"account","pattern":"^(4242[.]00|7{30})$"}
+                    ]),
                 ),
                 ("log_bodies".into(), json!(log)),
                 ("max_attempts".into(), json!(2)),
@@ -1686,10 +1689,50 @@ mod privacy {
     #[tokio::test]
     async fn ambiguous_json_cannot_forward_or_log_uninspected_fields() {
         let body = r#"{"model":"vector","input":[{"text":"marigold","te\u0078t":"other"}]}"#;
-        let result = send(Some("redact"), true, "embeddings", body, &[200]).await;
-        assert_eq!(result.response.status(), 400);
-        assert!(result.sent.is_empty());
-        assert!(result.bodies.is_none());
+        for action in ["warn", "block", "redact"] {
+            let result = send(Some(action), true, "embeddings", body, &[200]).await;
+            assert_eq!(result.response.status(), 400);
+            assert!(result.record.privacy.is_none());
+            assert!(result.sent.is_empty());
+            assert!(result.bodies.is_none());
+        }
+        let result = send(None, true, "embeddings", body, &[200]).await;
+        assert_eq!(result.response.status(), 200);
+        assert!(result.record.privacy.is_none());
+        assert_eq!(result.sent, [body]);
+        assert_eq!(result.bodies.unwrap().0, body);
+    }
+
+    #[tokio::test]
+    async fn original_numbers_are_checked_before_logging_and_forwarding() {
+        for body in [
+            r#"{"model":"vector","input":[1],"metadata":{"input":4242.00}}"#,
+            r#"{"model":"vector","input":["text",777777777777777777777777777777]}"#,
+        ] {
+            let result = send(Some("warn"), true, "embeddings", body, &[200]).await;
+            assert_eq!(result.response.status(), 200);
+            assert_eq!(
+                result.response.headers()["x-sepia-privacy-warning"],
+                "accountx1"
+            );
+            assert_eq!(
+                result.record.privacy,
+                Some(json!({"decision":"warn","findings":{"account":1}}))
+            );
+            assert_eq!(result.sent, [body]);
+            assert!(result.bodies.is_none());
+
+            for action in ["block", "redact"] {
+                let result = send(Some(action), true, "embeddings", body, &[200]).await;
+                assert_eq!(result.response.status(), 400);
+                assert_eq!(
+                    result.record.privacy,
+                    Some(json!({"decision":"block","findings":{"account":1}}))
+                );
+                assert!(result.sent.is_empty());
+                assert!(result.bodies.is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -1775,6 +1818,10 @@ mod privacy {
         for (action, input) in [
             (None, INPUT),
             (Some("redact"), r#"{ "model":"vector", "input":[1,2] }"#),
+            (
+                Some("redact"),
+                r#"{ "model":"vector", "in\u0070ut" : [[4242.00]] }"#,
+            ),
             (Some("redact"), r#"{ "model":"vector", "input":"a\":b" }"#),
         ] {
             let result = send(action, true, "embeddings", input, &[200]).await;

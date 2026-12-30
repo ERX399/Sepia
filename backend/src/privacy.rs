@@ -1270,6 +1270,77 @@ impl<'a> Inspection<'a> {
         }
     }
 
+    // Direct requests retain the literal, while a model rewrite can send the
+    // normalized number. Count each kind at most once per matching occurrence
+    // across the two representations.
+    fn auxiliary_number(&mut self, literal: &str, normalized: &str) {
+        if literal == normalized {
+            self.protected(literal);
+            return;
+        }
+        let mut remaining = detect(self.policy, normalized);
+        for finding in detect(self.policy, literal) {
+            self.cannot_rewrite(finding.kind);
+            if let Some(i) = remaining
+                .iter()
+                .position(|other| other.kind == finding.kind)
+            {
+                remaining.swap_remove(i);
+            }
+        }
+        for finding in remaining {
+            self.cannot_rewrite(finding.kind);
+        }
+    }
+
+    // Walk already validated JSON in wire order. Value may reorder object keys
+    // and lose numeric precision, so read each number alongside its own spelling.
+    // Count fields in the same pass to catch duplicate (including escaped) keys.
+    fn auxiliary_wire(&mut self, mut raw: &[u8], encoded_input: bool) -> Option<usize> {
+        use serde::de::IgnoredAny;
+
+        fn take<'a, T: Deserialize<'a>>(raw: &mut &'a [u8]) -> Option<(&'a [u8], T)> {
+            let source = *raw;
+            let mut stream = serde_json::Deserializer::from_slice(source).into_iter::<T>();
+            let value = stream.next()?.ok()?;
+            let (literal, tail) = source.split_at(stream.byte_offset());
+            *raw = tail;
+            Some((literal, value))
+        }
+
+        let mut depth = 0;
+        let mut fields = 0;
+        while let Some((&byte, tail)) = raw.split_first() {
+            match byte {
+                b'"' => {
+                    let (literal, _) = take::<IgnoredAny>(&mut raw)?;
+                    if let Some(value) = raw.trim_ascii_start().strip_prefix(b":") {
+                        fields += 1;
+                        if encoded_input
+                            && depth == 1
+                            && serde_json::from_slice::<String>(literal).ok()? == "input"
+                        {
+                            // Only the top-level embedding vector or batch is exempt.
+                            raw = value;
+                            take::<IgnoredAny>(&mut raw)?;
+                        }
+                    }
+                    continue;
+                }
+                b'-' | b'0'..=b'9' => {
+                    let (literal, number) = take::<serde_json::Number>(&mut raw)?;
+                    self.auxiliary_number(std::str::from_utf8(literal).ok()?, &number.to_string());
+                    continue;
+                }
+                b'{' | b'[' => depth += 1,
+                b'}' | b']' => depth -= 1,
+                _ => {}
+            }
+            raw = tail;
+        }
+        Some(fields)
+    }
+
     // Only known text inputs and their text parts can safely take placeholders.
     // Inspect other strings without changing resource references or the schema.
     fn auxiliary_value(&mut self, value: &mut Value, text: bool) {
@@ -1286,11 +1357,17 @@ impl<'a> Inspection<'a> {
             Value::Object(fields) => {
                 for (name, field) in fields {
                     self.protected(name);
+                    // Each document owns its parts. Never join separate batch entries.
+                    if name == "content"
+                        && let Value::Array(parts) = field
+                    {
+                        self.check_text_parts(parts);
+                    }
                     let part = matches!(name.as_str(), "text" | "content" | "title");
                     self.auxiliary_value(field, text && part);
                 }
             }
-            Value::Number(number) => self.protected(&number.to_string()),
+            // Numbers were inspected with their original spelling above.
             _ => {}
         }
     }
@@ -1326,9 +1403,27 @@ pub(crate) fn inspect_auxiliary(
     policy: &Policy,
     key: &[u8; 32],
     path: &str,
+    bytes: &[u8],
     body: &mut Value,
-) -> Outcome {
+) -> Result<Outcome, &'static str> {
+    fn field_count(value: &Value) -> usize {
+        match value {
+            Value::Object(fields) => fields.len() + fields.values().map(field_count).sum::<usize>(),
+            Value::Array(items) => items.iter().map(field_count).sum(),
+            _ => 0,
+        }
+    }
+
     let mut inspection = Inspection::new(policy, key);
+    let encoded_input =
+        path == "embeddings" && body.get("input").is_some_and(is_encoded_embedding_input);
+    let fields = inspection
+        .auxiliary_wire(bytes, encoded_input)
+        .ok_or("invalid JSON body")?;
+    // Value keeps only the last occurrence of a field.
+    if fields != field_count(body) {
+        return Err("duplicate JSON fields");
+    }
     if let Value::Object(fields) = body {
         for (name, field) in fields {
             inspection.protected(name);
@@ -1336,7 +1431,7 @@ pub(crate) fn inspect_auxiliary(
                 // These are already authorized gateway task IDs.
                 continue;
             }
-            if path == "embeddings" && name == "input" && is_encoded_embedding_input(field) {
+            if encoded_input && name == "input" {
                 continue;
             }
             let text = match path {
@@ -1373,7 +1468,7 @@ pub(crate) fn inspect_auxiliary(
     } else {
         inspection.auxiliary_value(body, false);
     }
-    inspection.finish()
+    Ok(inspection.finish())
 }
 
 pub(crate) fn apply_persistent(policy: &Policy, key: &[u8; 32], body: &mut Value) -> Outcome {
@@ -1788,7 +1883,8 @@ mod tests {
             ),
         ] {
             let matches = body.to_string().matches("marigold").count();
-            let outcome = inspect_auxiliary(&policy, &key, path, &mut body);
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let outcome = inspect_auxiliary(&policy, &key, path, &bytes, &mut body).unwrap();
             assert_eq!(outcome.decision, Decision::Redact, "{path}");
             assert_eq!(outcome.counts[&Kind::Email], matches);
             assert_eq!(outcome.redactions.len(), 1);
@@ -1818,7 +1914,8 @@ mod tests {
             ),
         ] {
             let original = body.clone();
-            let outcome = inspect_auxiliary(&policy, &key, path, &mut body);
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let outcome = inspect_auxiliary(&policy, &key, path, &bytes, &mut body).unwrap();
             assert_eq!(outcome.decision, decision, "{path}");
             assert_eq!(body, original);
         }
@@ -1849,6 +1946,7 @@ mod tests {
                 ("embeddings", json!({"input":4242})),
                 ("embeddings", json!({"input":[4242,"other"]})),
                 ("embeddings", json!({"input":[{"metadata":[4242]}]})),
+                ("rerank", json!({"documents":[{"content":parts}]})),
                 ("moderations", json!({"input":[4242]})),
                 ("moderations", json!({"input":parts})),
                 ("images/generations", json!({"content":parts})),
@@ -1856,7 +1954,10 @@ mod tests {
                 ("video/generations", json!({"content":parts})),
             ] {
                 let original = body.clone();
-                let outcome = inspect_auxiliary(&policy, &Default::default(), path, &mut body);
+                let bytes = serde_json::to_vec(&body).unwrap();
+                let outcome =
+                    inspect_auxiliary(&policy, &Default::default(), path, &bytes, &mut body)
+                        .unwrap();
                 assert_eq!(outcome.decision, expected, "{path} {action:?}");
                 assert_eq!(outcome.counts, BTreeMap::from([(Kind::Account, 1)]));
                 assert_eq!(body, original);
@@ -1866,13 +1967,52 @@ mod tests {
                 ("embeddings", json!({"input":[[4242],[1,2]]})),
                 ("embeddings", json!({"input":["42","42"]})),
                 ("rerank", json!({"documents":parts})),
+                (
+                    "rerank",
+                    json!({"documents":[
+                        {"content":[{"text":"42"}]},
+                        {"content":[{"text":"42"}]}
+                    ]}),
+                ),
             ] {
                 let original = body.clone();
-                let outcome = inspect_auxiliary(&policy, &Default::default(), path, &mut body);
+                let bytes = serde_json::to_vec(&body).unwrap();
+                let outcome =
+                    inspect_auxiliary(&policy, &Default::default(), path, &bytes, &mut body)
+                        .unwrap();
                 assert_eq!(outcome.decision, Decision::Allow, "{path} {action:?}");
                 assert!(outcome.counts.is_empty());
                 assert_eq!(body, original);
             }
+        }
+    }
+
+    #[test]
+    fn auxiliary_checks_normalized_numbers_without_counting_both_spellings() {
+        use serde_json::json;
+        let policy = policy(&HashMap::from([
+            ("privacy_enabled".into(), json!(true)),
+            ("privacy_action".into(), json!("warn")),
+            ("privacy_kinds".into(), json!(["account"])),
+            (
+                "privacy_custom_rules".into(),
+                json!([{"kind":"account","pattern":"^-4200[.]0+$"}]),
+            ),
+        ]))
+        .unwrap();
+        // The exponent matches only after serialization. The decimal matches both ways.
+        for raw in [r#"{"seed":-42e2}"#, r#"{"seed":-4200.00}"#] {
+            let mut body = serde_json::from_str(raw).unwrap();
+            let outcome = inspect_auxiliary(
+                &policy,
+                &Default::default(),
+                "images/generations",
+                raw.as_bytes(),
+                &mut body,
+            )
+            .unwrap();
+            assert_eq!(outcome.decision, Decision::Warn);
+            assert_eq!(outcome.counts, BTreeMap::from([(Kind::Account, 1)]));
         }
     }
 
