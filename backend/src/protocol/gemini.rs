@@ -549,16 +549,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     value
         .as_object_mut()
         .unwrap()
-        .extend(request.non_openai_extensions().filter(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "generationConfig"
-                    | "generation_config"
-                    | "contents"
-                    | "systemInstruction"
-                    | "system_instruction"
-            )
-        }));
+        .extend(request.extensions_for(Protocol::Gemini));
     Ok(value)
 }
 

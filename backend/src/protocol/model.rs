@@ -267,17 +267,37 @@ impl ChatRequest {
         }
     }
 
-    /// Keep provider extensions (including Anthropic's own metadata) while
-    /// excluding OpenAI controls from Anthropic and Gemini request bodies.
-    pub(super) fn non_openai_extensions(&self) -> impl Iterator<Item = (String, Value)> {
-        let from_openai = matches!(
+    /// Strip source-specific controls only when crossing protocol boundaries.
+    /// Even identically named fields like metadata can have different schemas.
+    pub(super) fn extensions_for(&self, target: Protocol) -> impl Iterator<Item = (String, Value)> {
+        let strip_openai = matches!(
             self.source_protocol,
             Protocol::OpenAI | Protocol::OpenAIResponses
-        );
+        ) && !matches!(target, Protocol::OpenAI | Protocol::OpenAIResponses);
+        let strip_anthropic =
+            self.source_protocol == Protocol::Anthropic && target != Protocol::Anthropic;
         self.passthrough
             .iter()
             .filter(move |(key, _)| {
-                !from_openai
+                !strip_anthropic
+                    || !matches!(
+                        key.as_str(),
+                        "metadata"
+                            | "thinking"
+                            | "output_config"
+                            | "output_format"
+                            | "safeguards"
+                            | "diagnostics"
+                            | "cache_control"
+                            | "top_k"
+                            | "service_tier"
+                            | "container"
+                            | "context_management"
+                            | "mcp_servers"
+                    )
+            })
+            .filter(move |(key, _)| {
+                !strip_openai
                     || !matches!(
                         key.as_str(),
                         "reasoning"

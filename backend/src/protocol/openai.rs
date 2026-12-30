@@ -573,7 +573,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         map.insert("tool_choice".into(), choice);
     }
-    for (key, value) in &request.passthrough {
+    for (key, value) in request.extensions_for(Protocol::OpenAI) {
         if key == "reasoning_effort" && value.is_null() {
             continue;
         }
@@ -582,7 +582,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         {
             continue;
         }
-        map.insert(key.clone(), value.clone());
+        map.insert(key, value);
     }
     Ok(value)
 }

@@ -318,7 +318,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         map.insert("tool_choice".into(), choice);
     }
-    map.extend(request.non_openai_extensions());
+    map.extend(request.extensions_for(Protocol::Anthropic));
     Ok(value)
 }
 

@@ -193,7 +193,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
             .unwrap()
             .insert("summary".into(), summary.clone());
     }
-    for (key, value) in &request.passthrough {
+    for (key, value) in request.extensions_for(Protocol::OpenAIResponses) {
         if matches!(
             key.as_str(),
             "messages"
@@ -206,7 +206,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         ) {
             continue;
         }
-        map.insert(key.clone(), value.clone());
+        map.insert(key, value);
     }
     Ok(value)
 }
