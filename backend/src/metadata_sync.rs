@@ -270,9 +270,13 @@ impl MetadataSyncJobs {
         self.0.lock().unwrap().clone()
     }
 
-    fn insert(&self, job: Arc<MetadataSyncJob>) -> Arc<MetadataSyncJob> {
-        *self.0.lock().unwrap() = Some(job.clone());
-        job
+    fn claim(&self, job: Arc<MetadataSyncJob>) -> (Arc<MetadataSyncJob>, bool) {
+        let mut slot = self.0.lock().unwrap();
+        if let Some(running) = slot.as_ref().filter(|known| known.is_running()) {
+            return (running.clone(), false);
+        }
+        *slot = Some(job.clone());
+        (job, true)
     }
 }
 
@@ -284,9 +288,20 @@ pub fn start_sync(state: &crate::server::AppState) -> Arc<MetadataSyncJob> {
     if let Some(job) = state.metadata_sync_jobs.running() {
         return job;
     }
-    let job = state
-        .metadata_sync_jobs
-        .insert(MetadataSyncJob::new(MetadataSyncJob::configured(state)));
+    start_configured(
+        state,
+        MetadataSyncJob::new(MetadataSyncJob::configured(state)),
+    )
+}
+
+fn start_configured(
+    state: &crate::server::AppState,
+    candidate: Arc<MetadataSyncJob>,
+) -> Arc<MetadataSyncJob> {
+    let (job, created) = state.metadata_sync_jobs.claim(candidate);
+    if !created {
+        return job;
+    }
     let task_state = state.clone();
     let task_job = job.clone();
     tokio::spawn(async move {
@@ -324,6 +339,40 @@ mod tests {
             (Source::Primary, "models.dev".into()),
             (Source::OpenRouter, "OpenRouter".into()),
         ])
+    }
+
+    #[tokio::test]
+    async fn metadata_one_owner() {
+        use crate::job_test::{bounded, finished, race, source};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&dir.path().join("catalog.db"))
+            .await
+            .unwrap();
+        let mut state = crate::server::AppState::for_testing(store).await;
+        let (url, mut requests) = source().await;
+        state.metadata_source = url;
+        let callers = state.clone();
+        let [a, b] = race(move |_, barrier| {
+            let candidate = MetadataSyncJob::new(MetadataSyncJob::configured(&callers));
+            barrier.wait();
+            super::start_configured(&callers, candidate)
+        })
+        .await;
+        assert!(Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &state.metadata_sync_jobs.get().unwrap()));
+        let _pending = bounded(requests.recv()).await.unwrap();
+        assert!(Arc::ptr_eq(&a, &super::start_sync(&state)));
+        state.metadata_sync_jobs.running().unwrap().cancel();
+        finished(&a.finished).await;
+        assert_eq!(a.snapshot().phase, "cancelled");
+        assert!(requests.is_empty());
+        assert!(state.store.model_metadata().await.unwrap().is_empty());
+
+        let next = super::start_sync(&state);
+        assert!(!Arc::ptr_eq(&a, &next));
+        next.cancel();
+        finished(&next.finished).await;
     }
 
     #[test]
@@ -394,7 +443,7 @@ mod tests {
 
         // The newest finished job stays readable but is no longer running.
         let jobs = MetadataSyncJobs::default();
-        jobs.insert(job);
+        assert!(jobs.claim(job).1);
         assert!(jobs.running().is_none());
         assert!(jobs.get().is_some());
     }
