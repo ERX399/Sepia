@@ -51,6 +51,35 @@ function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause)
 }
 
+type RemoteEditor = {
+  generation: number
+  revision: number
+  remote: BackupRemote | null
+  draft: RemoteDraft
+}
+
+type SftpDraft = Extract<RemoteDraft, { kind: 'sftp' }>
+type HostRead = {
+  generation: number
+  revision: number
+  remoteId?: string
+  sequence: number
+  address: { host: string; port?: number }
+  controller: AbortController
+}
+
+function hostAddress(draft: SftpDraft) {
+  const port = draft.port.trim()
+  return { host: draft.host.trim(), ...(port ? { port: Number(port) } : {}) }
+}
+
+function matchesHostRead(editor: RemoteEditor | null, request: HostRead): editor is RemoteEditor & { draft: SftpDraft } {
+  if (!editor || editor.draft.kind !== 'sftp' || editor.remote?.id !== request.remoteId ||
+      editor.generation !== request.generation || editor.revision !== request.revision) return false
+  const address = hostAddress(editor.draft)
+  return address.host === request.address.host && Object.is(address.port, request.address.port)
+}
+
 export function BackupSection() {
   const t = useTranslation()
   const locale = useLocale()
@@ -63,7 +92,12 @@ export function BackupSection() {
   const [recoveryPhrase, setRecoveryPhrase] = useState('')
   const [recoveryConfirm, setRecoveryConfirm] = useState('')
   const [recoveryIssue, setRecoveryIssue] = useState<BackupIssue | null>(null)
-  const [editor, setEditor] = useState<{ remote: BackupRemote | null; draft: RemoteDraft } | null>(null)
+  const [editor, setEditor] = useState<RemoteEditor | null>(null)
+  const editorGeneration = useRef(0)
+  const inputRevision = useRef(0)
+  const readSequence = useRef(0)
+  const activeHostRead = useRef<HostRead | null>(null)
+  const [readingHost, setReadingHost] = useState(false)
   const [remoteIssue, setRemoteIssue] = useState<BackupIssue | null>(null)
   const [pendingDeleteRemote, setPendingDeleteRemote] = useState<BackupRemote | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
@@ -128,17 +162,65 @@ export function BackupSection() {
 
   // Destination changes report the gateway's reason in the operator's language.
   const remoteFailure = (cause: unknown) => errorNotice(cause, remoteSaveErrorKey, t)
-  // One field edit of the open destination; a corrected field clears its issue.
-  const patchDraft = (patch: Partial<RemoteDraft>) => {
-    if (!editor) return
-    setEditor({ remote: editor.remote, draft: { ...editor.draft, ...patch } as RemoteDraft })
+  function invalidateHostRead(unmounting = false) {
+    const previous = activeHostRead.current
+    activeHostRead.current = null
+    if (!previous) return
+    if (!unmounting) setReadingHost(false)
+    previous.controller.abort()
+  }
+
+  const openEditor = (remote: BackupRemote | null) => {
+    const generation = ++editorGeneration.current
+    invalidateHostRead()
+    setEditor({ generation, revision: inputRevision.current, remote, draft: remoteDraft(remote, remote?.target.kind ?? 's3') })
     setRemoteIssue(null)
   }
+
+  const closeEditor = () => {
+    if (!editor || editor.generation !== editorGeneration.current) return
+    editorGeneration.current++
+    invalidateHostRead()
+    setEditor(null)
+    setRemoteIssue(null)
+  }
+  const dismissEditor = () => {
+    if (busy === null) closeEditor()
+  }
+
+  const switchKind = (kind: BackupRemoteKind) => {
+    if (!editor || editor.remote || editor.generation !== editorGeneration.current) return
+    const generation = ++editorGeneration.current
+    invalidateHostRead()
+    setEditor(current => current?.generation === editor.generation
+      ? { ...current, generation, draft: remoteDraft(null, kind) }
+      : current)
+    setRemoteIssue(null)
+  }
+
+  const updateDraft = (update: (draft: RemoteDraft) => RemoteDraft, affectsHost = false) => {
+    if (!editor || editor.generation !== editorGeneration.current) return
+    // Invalidate in the input event, even for A -> B -> A in one React batch.
+    if (affectsHost) {
+      inputRevision.current++
+      invalidateHostRead()
+    }
+    const revision = inputRevision.current
+    setEditor(current => current?.generation === editor.generation
+      ? { ...current, revision, draft: update(current.draft) }
+      : current)
+    setRemoteIssue(null)
+  }
+  const patchDraft = (patch: Partial<RemoteDraft>) => updateDraft(
+    draft => ({ ...draft, ...patch } as RemoteDraft),
+    'host' in patch || 'port' in patch || 'hostKey' in patch,
+  )
+
   const saveRemote = () =>
     run(
       'remote',
       async (owner) => {
-        if (!editor) return
+        if (!editor || activeHostRead.current || editorGeneration.current !== editor.generation) return
         const issue = validateRemoteDraft(editor.draft, editor.remote)
         setRemoteIssue(issue)
         if (issue) return
@@ -147,7 +229,7 @@ export function BackupSection() {
           body: JSON.stringify(remoteRequest(editor.draft)),
         })
         if (reader.current !== owner) return
-        setEditor(null)
+        closeEditor()
         notify(t('backupRemoteSaved'))
         await owner.refresh('mutation')
       },
@@ -180,22 +262,47 @@ export function BackupSection() {
       remoteFailure,
     )
 
-  const readHostKey = () =>
-    run(
-      'hostKey',
-      async () => {
-        if (!editor || editor.draft.kind !== 'sftp') return
-        const port = editor.draft.port.trim()
-        const { fingerprint } = await api<{ fingerprint: string }>(`${backupRemotePath()}/sftp-host-key`, {
-          method: 'POST',
-          body: JSON.stringify({ host: editor.draft.host.trim(), ...(port ? { port: Number(port) } : {}) }),
-        })
-        setEditor({ remote: editor.remote, draft: { ...editor.draft, hostKey: fingerprint } })
-        setRemoteIssue(null)
-        notify(t('backupRemoteHostKeyRead', { fingerprint }))
-      },
-      remoteFailure,
-    )
+  const readHostKey = async () => {
+    const owner = reader.current
+    if (!owner || busy !== null || activeHostRead.current || !editor || editor.draft.kind !== 'sftp' ||
+        editor.generation !== editorGeneration.current || editor.revision !== inputRevision.current) return
+    const request: HostRead = {
+      generation: editor.generation,
+      revision: editor.revision,
+      remoteId: editor.remote?.id,
+      sequence: ++readSequence.current,
+      address: hostAddress(editor.draft),
+      controller: new AbortController(),
+    }
+    activeHostRead.current = request
+    setReadingHost(true)
+    const isCurrent = () => reader.current === owner && activeHostRead.current === request &&
+      request.sequence === readSequence.current && request.generation === editorGeneration.current &&
+      request.revision === inputRevision.current && matchesHostRead(committed.current.editor, request)
+    try {
+      const { fingerprint } = await api<{ fingerprint: string }>(`${backupRemotePath()}/sftp-host-key`, {
+        method: 'POST',
+        body: JSON.stringify(request.address),
+        signal: request.controller.signal,
+      })
+      if (!isCurrent()) return
+      setEditor(current => matchesHostRead(current, request)
+        ? { ...current, draft: { ...current.draft, hostKey: fingerprint } }
+        : current)
+      setRemoteIssue(null)
+      const { notify, t } = committed.current
+      notify(t('backupRemoteHostKeyRead', { fingerprint }))
+    } catch (cause) {
+      if (!isCurrent() || request.controller.signal.aborted || (cause instanceof Error && cause.name === 'AbortError')) return
+      const { notify, remoteFailure } = committed.current
+      notify(remoteFailure(cause))
+    } finally {
+      if (activeHostRead.current === request) {
+        activeHostRead.current = null
+        setReadingHost(false)
+      }
+    }
+  }
 
   // A failed copy is named by its destination and its translated reason; the
   // gateway's English sentence only shows for a reason the console does not know.
@@ -333,12 +440,13 @@ export function BackupSection() {
   }
   // Use the latest committed translation and notification callbacks without
   // restarting the reader when the workspace or the listing changes.
-  const acceptRef = useRef(acceptStatus)
-  useLayoutEffect(() => { acceptRef.current = acceptStatus })
+  const callbacks = { acceptStatus, editor, t, notify, remoteFailure }
+  const committed = useRef(callbacks)
+  useLayoutEffect(() => { committed.current = callbacks })
   useLayoutEffect(() => {
     const owner = createBackupStatusReader({
       read: async signal => parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store', signal })),
-      accept: next => acceptRef.current(next),
+      accept: next => committed.current.acceptStatus(next),
       isActive: next => pendingBackups(next.backups).length > 0 || activeChecks(next.backups).length > 0 || !!activeCreation(next.creations),
       hasWatch: () => !!watchedCreate.current || watchedChecks.current.length > 0 || watchedUploads.current.length > 0,
       setLoading,
@@ -348,11 +456,13 @@ export function BackupSection() {
     void owner.refresh('initial')
     return () => {
       reader.current = null
+      editorGeneration.current++
+      invalidateHostRead(true)
       owner.dispose()
     }
   }, [])
 
-  const locked = busy !== null
+  const locked = busy !== null || readingHost
   // The backup this gateway process is writing right now, if any: at most
   // one runs at a time.
   const creating = activeCreation(status?.creations ?? [])
@@ -476,10 +586,7 @@ export function BackupSection() {
               <button
                 type="button"
                 className="button secondary"
-                onClick={() => {
-                  setEditor({ remote: null, draft: remoteDraft(null, 's3') })
-                  setRemoteIssue(null)
-                }}
+                onClick={() => openEditor(null)}
               >
                 <Plus size={14} />
                 {t('backupRemoteAdd')}
@@ -506,10 +613,7 @@ export function BackupSection() {
                     type="button"
                     className="icon-button"
                     aria-label={t('editNamed', { name: remote.name })}
-                    onClick={() => {
-                      setEditor({ remote, draft: remoteDraft(remote, remote.target.kind) })
-                      setRemoteIssue(null)
-                    }}
+                    onClick={() => openEditor(remote)}
                   >
                     <Pencil size={15} />
                   </button>
@@ -690,22 +794,19 @@ export function BackupSection() {
         />
       )}
       {editor && (
-        <Modal open onClose={() => setEditor(null)} title={t(editor.remote ? 'backupRemoteEdit' : 'backupRemoteAdd')} description={t('backupRemoteDialogHint')}>
+        <Modal open onClose={dismissEditor} title={t(editor.remote ? 'backupRemoteEdit' : 'backupRemoteAdd')} description={t('backupRemoteDialogHint')}>
           <div className="backup-remote-form">
             <Dropdown
               label={t('backupRemoteKind')}
               value={editor.draft.kind}
-              disabled={editor.remote !== null}
+              disabled={editor.remote !== null || busy !== null}
               options={[
                 { value: 's3', label: t('backupRemoteKindS3') },
                 { value: 'webdav', label: t('backupRemoteKindWebdav') },
                 { value: 'sftp', label: t('backupRemoteKindSftp') },
                 { value: 'local', label: t('backupRemoteKindLocal') },
               ]}
-              onChange={(kind) => {
-                setEditor({ remote: editor.remote, draft: remoteDraft(editor.remote, kind as BackupRemoteKind) })
-                setRemoteIssue(null)
-              }}
+              onChange={(kind) => switchKind(kind as BackupRemoteKind)}
             />
             <Field
               label={t('backupRemoteName')}
@@ -715,7 +816,7 @@ export function BackupSection() {
             />
             <div className="setting-row">
               <span>{t('enabled')}</span>
-              <Toggle label={t('enabled')} checked={editor.draft.enabled} onChange={() => setEditor({ remote: editor.remote, draft: { ...editor.draft, enabled: !editor.draft.enabled } })} />
+              <Toggle label={t('enabled')} checked={editor.draft.enabled} onChange={() => updateDraft(draft => ({ ...draft, enabled: !draft.enabled }))} />
             </div>
             {editor.draft.kind === 's3' && (
               <div className="settings-fields">
@@ -780,11 +881,7 @@ export function BackupSection() {
                       { value: 'password', label: t('backupRemoteAuthPassword') },
                       { value: 'key', label: t('backupRemoteAuthKey') },
                     ]}
-                    onChange={(method) => {
-                      if (editor.draft.kind !== 'sftp') return
-                      setEditor({ remote: editor.remote, draft: { ...editor.draft, auth: method as 'password' | 'key' } })
-                      setRemoteIssue(null)
-                    }}
+                    onChange={(method) => patchDraft({ auth: method as 'password' | 'key' })}
                   />
                   <Field
                     label={t('backupRemoteUsername')}
@@ -832,10 +929,10 @@ export function BackupSection() {
                   <button
                     type="button"
                     className="button secondary"
-                    disabled={locked || busy === 'hostKey' || !editor.draft.host.trim()}
+                    disabled={locked || !editor.draft.host.trim()}
                     onClick={() => void readHostKey()}
                   >
-                    {busy === 'hostKey' && <LoaderCircle className="spin" size={14} />}
+                    {readingHost && <LoaderCircle className="spin" size={14} />}
                     {t('backupRemoteReadHostKey')}
                   </button>
                 </div>
@@ -853,10 +950,10 @@ export function BackupSection() {
             )}
             {remoteIssue && <p className="setting-note database-error" role="alert">{t(remoteIssue)}</p>}
             <div className="dialog-actions">
-              <button type="button" className="button secondary" onClick={() => setEditor(null)} disabled={locked}>
+              <button type="button" className="button secondary" onClick={dismissEditor} disabled={busy !== null}>
                 {t('cancel')}
               </button>
-              <button type="button" className="button primary" onClick={() => void saveRemote()} disabled={locked || busy === 'hostKey'}>
+              <button type="button" className="button primary" onClick={() => void saveRemote()} disabled={locked}>
                 {busy === 'remote' && <LoaderCircle className="spin" size={14} />}
                 {t('backupRemoteSave')}
               </button>

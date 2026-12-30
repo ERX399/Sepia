@@ -21,6 +21,12 @@ const done = { ...idle, creations: [{ started_at: 'T', phase: 'done', record_id:
 const upload = remote => ({ ...done, backups: [{ id: 'archive', remote }] })
 const check = (phase, started_at = 'C') => ({ ...idle, backups: [{ id: 'archive', check: { started_at, phase } }] })
 
+const dialogFields = new Set([
+  'backupRemoteKind', 'backupRemoteName', 'backupRemoteHost', 'backupRemotePort',
+  'backupRemotePath', 'backupRemoteDirectory', 'backupRemoteHostKey', 'enabled',
+])
+const dialogControls = new Set([...dialogFields, 'cancel', 'backupRemoteSave', 'backupRemoteReadHostKey'])
+
 // Keep the real component, React commit/cleanup and parser. Only the view leaves
 // are replaced. Register controls after commit, never retain arbitrary props.
 function views(controls) {
@@ -44,10 +50,11 @@ function views(controls) {
       item = { name: props['aria-label'] ?? props.title ?? text, click: props.onClick, disabled: !!props.disabled }
     } else if (type === 'Modal' || type === 'BackupRestoreDialog') {
       item = { name: 'dialog', onClose: props.onClose }
-    } else if (props.label === 'backupScheduleTime') {
-      item = { name: props.label, value: props.value, change: props.onChange }
-    } else if (props.role || type === 'span' && text) {
-      item = { name: props.role ?? text, text }
+    } else if (props.label === 'backupScheduleTime' || dialogFields.has(props.label)) {
+      const value = props.label === 'backupRemoteHostKey' && typeof props.value !== 'symbol' ? null : props.value
+      item = { name: props.label, value, checked: props.checked, change: props.onChange }
+    } else if (props.role) {
+      item = { name: props.role, text }
     }
     return jsx(View, { item, children: parts.filter(React.isValidElement) }, key)
   }
@@ -92,7 +99,7 @@ async function mount(t, { strict = false } = {}) {
     '../backup': backup,
     '../backup-status': status,
     '../workspace': {
-      useTranslation: () => key => key,
+      useTranslation: () => (key, params) => key === 'editNamed' ? 'edit ' + params.name : key,
       useLocale: () => 'en',
       useWorkspace: () => ({ notify: message => notices.push(message) }),
     },
@@ -119,7 +126,8 @@ async function mount(t, { strict = false } = {}) {
   })
   const component = React.createElement(exports.BackupSection)
   await React.act(async () => root.render(strict ? React.createElement(React.StrictMode, null, component) : component))
-  const find = name => [...controls].findLast(control => control.name === name)
+  const find = name => [...controls].findLast(control => control.name === name &&
+    (!dialogControls.has(name) || control.dialog))
   const get = name => {
     const item = find(name)
     assert.ok(item, 'Missing control ' + name)
@@ -299,4 +307,186 @@ test('B07 manual refresh before the tick times out at 15s, then recovers without
   await reads[2].ok(done)
   assert.equal(find('status'), undefined)
   assert.equal(find('alert'), undefined)
+})
+
+const destinations = {
+  ...idle,
+  remotes: ['A', 'B'].map(name => ({
+    id: name, name, enabled: true, target: { kind: 'sftp', host: name + '.invalid', path: '/original' },
+  })),
+}
+const readButton = 'backupRemoteReadHostKey'
+const saveButton = 'backupRemoteSave'
+const hostField = 'backupRemoteHostKey'
+
+async function editDestination(t, snapshot = destinations) {
+  const page = await mount(t)
+  await page.reads[0].ok(snapshot)
+  await page.click('edit A')
+  return page
+}
+
+// Use identity only. No actual fingerprint or credential is needed.
+test('B09 a valid probe patches only the fingerprint, preserving batched edits without saving', async t => {
+  const { click, get, writes, notices } = await editDestination(t)
+  await click(readButton)
+  await React.act(async () => {
+    get('backupRemoteName').change('updated')
+    get('backupRemotePath').change('/changed')
+    get('enabled').change()
+  })
+  const marker = Symbol()
+  await writes[0].ok({ fingerprint: marker })
+  assert.equal(get('backupRemoteName').value, 'updated')
+  assert.equal(get('backupRemotePath').value, '/changed')
+  assert.equal(get('enabled').checked, false)
+  assert.equal(get(hostField).value, marker)
+  assert.equal(get(saveButton).disabled, false)
+  assert.deepEqual(notices, ['backupRemoteHostKeyRead'])
+  assert.equal(writes.length, 1)
+  assert.equal(writes[0].method, 'POST')
+  assert.equal(writes[0].path, backup.backupRemotePath() + '/sftp-host-key')
+})
+
+for (const edit of ['host', 'port', 'host round trip', 'manual', 'kind']) {
+  for (const late of ['success', 'failure']) {
+    test('B10 changing ' + edit + ' invalidates late ' + late + ' and preserves new validation', async t => {
+      const { get, find, change, click, writes, notices } = await editDestination(t)
+      if (edit === 'kind') {
+        await click('cancel')
+        await click('backupRemoteAdd')
+        await change('backupRemoteKind', 'sftp')
+        await change('backupRemoteHost', 'A.invalid')
+      }
+      await click(readButton)
+      const manual = Symbol()
+      if (edit === 'host') await change('backupRemoteHost', 'other.invalid')
+      if (edit === 'port') await change('backupRemotePort', '')
+      if (edit === 'host round trip') {
+        await React.act(async () => {
+          get('backupRemoteHost').change('other.invalid')
+          get('backupRemoteHost').change('A.invalid')
+        })
+      }
+      if (edit === 'manual') await change(hostField, manual)
+      if (edit === 'kind') await change('backupRemoteKind', 'local')
+      await change('backupRemoteName', '')
+      await click(saveButton)
+      assert.equal(get('alert').text, 'backupRemoteNameInvalid')
+      if (late === 'success') await writes[0].ok({ fingerprint: Symbol() })
+      else await writes[0].fail(new Error('obsolete'))
+      assert.deepEqual(notices, [])
+      assert.equal(writes[0].signal.aborted, true)
+      assert.equal(get('alert').text, 'backupRemoteNameInvalid')
+      if (edit === 'kind') {
+        assert.equal(get('backupRemoteKind').value, 'local')
+        assert.equal(find(hostField), undefined)
+      } else {
+        assert.equal(get(hostField).value, edit === 'manual' ? manual : null)
+        assert.equal(get('backupRemoteHost').value, edit === 'host' ? 'other.invalid' : 'A.invalid')
+        assert.equal(get('backupRemotePort').value, edit === 'port' ? '' : '22')
+      }
+      assert.equal(writes.length, 1)
+    })
+  }
+}
+
+// The top button and outside dismissal both dispatch the shared Modal onClose.
+for (const [exit, target] of [['onClose', 'A'], ['cancel', 'B']]) {
+  for (const order of ['old first', 'old last']) {
+    test('B11 ' + exit + ' then edit ' + target + ' isolates probes with ' + order, async t => {
+      const { click, get, writes, notices } = await editDestination(t)
+      await click(readButton)
+      if (exit === 'cancel') await click('cancel')
+      else await React.act(async () => { get('dialog').onClose() })
+      await click('edit ' + target)
+      await click(readButton)
+      assert.equal(writes.length, 2)
+      assert.equal(writes[0].signal.aborted, true)
+      if (order === 'old first') await writes[0].fail(new Error('obsolete'))
+      assert.equal(get(saveButton).disabled, true)
+      assert.equal(get(readButton).disabled, true)
+      assert.deepEqual(notices, [])
+      const marker = Symbol()
+      await writes[1].ok({ fingerprint: marker })
+      if (order === 'old last') await writes[0].ok({ fingerprint: Symbol() })
+      assert.equal(get(hostField).value, marker)
+      assert.equal(get('backupRemoteName').value, target)
+      assert.equal(get(saveButton).disabled, false)
+      assert.deepEqual(notices, ['backupRemoteHostKeyRead'])
+    })
+  }
+}
+
+test('B11 closing then receiving a late success cannot reopen a new destination', async t => {
+  const { reads, click, get, find, change, writes, notices } = await mount(t)
+  await reads[0].ok(idle)
+  await click('backupRemoteAdd')
+  await change('backupRemoteKind', 'sftp')
+  await change('backupRemoteHost', 'destination.invalid')
+  await click(readButton)
+  await React.act(async () => { get('dialog').onClose() })
+  await writes[0].ok({ fingerprint: Symbol() })
+  assert.equal(find('dialog'), undefined)
+  assert.deepEqual(notices, [])
+})
+
+test('B11 unmount cancels a probe and ignores its late failure', async t => {
+  const { click, notices, writes, unmount } = await editDestination(t)
+  await click(readButton)
+  await unmount()
+  await writes[0].fail(new Error('late failure'))
+  assert.equal(writes[0].signal.aborted, true)
+  assert.deepEqual(notices, [])
+})
+
+test('B11 a retired probe cannot unlock or dismiss a pending save after switching kind', async t => {
+  const { reads, writes, click, change, get, find, notices } = await mount(t)
+  await reads[0].ok(idle)
+  await click('backupRemoteAdd')
+  await change('backupRemoteKind', 'sftp')
+  await change('backupRemoteHost', 'destination.invalid')
+  await click(readButton)
+  await change('backupRemoteKind', 'local')
+  await change('backupRemoteName', 'local')
+  await change('backupRemoteDirectory', '/archive')
+  await click(saveButton)
+  assert.equal(writes.length, 2)
+  await writes[0].fail(new Error('obsolete'))
+  assert.equal(get('cancel').disabled, true)
+  assert.equal(get(saveButton).disabled, true)
+  await React.act(async () => { get('dialog').onClose() })
+  assert.equal(get('backupRemoteKind').value, 'local')
+  assert.deepEqual(notices, [])
+  await writes[1].ok({})
+  assert.equal(find('dialog'), undefined)
+  assert.deepEqual(notices, ['backupRemoteSaved'])
+  await reads[1].ok(idle)
+  assert.equal(get('refresh').disabled, false)
+})
+
+test('B12 double click starts one probe, current failure releases it and polling stays independent', async t => {
+  const { click, change, get, writes, notices, advance, reads } = await editDestination(t, { ...destinations, ...running })
+  await React.act(async () => {
+    get(readButton).click()
+    get(readButton).click()
+  })
+  assert.equal(writes.length, 1)
+  await writes[0].fail(new Error('probe failed'))
+  assert.deepEqual(notices, ['probe failed'])
+  assert.equal(get(saveButton).disabled, false)
+  await click(readButton)
+  await change('backupRemotePath', '/new')
+  await advance(2000)
+  await reads[1].ok(running)
+  assert.equal(get(saveButton).disabled, true)
+  assert.equal(writes[1].signal.aborted, false)
+  const marker = Symbol()
+  await writes[1].ok({ fingerprint: marker })
+  assert.equal(get(hostField).value, marker)
+  assert.equal(get('backupRemotePath').value, '/new')
+  assert.deepEqual(notices, ['probe failed', 'backupRemoteHostKeyRead'])
+  await advance(2000)
+  assert.equal(reads.length, 3)
+  assert.equal(writes.length, 2)
 })
