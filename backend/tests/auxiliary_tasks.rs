@@ -357,6 +357,140 @@ async fn reserved_upstream_task_ids_remain_one_encoded_path_segment() {
     );
 }
 
+// A gateway 502 normally makes OpenAI clients submit the POST again, even
+// when the gateway itself correctly stopped at the first successful upstream.
+#[tokio::test]
+async fn unreadable_success_discourages_sdk_replay_only_for_submissions() {
+    let gateway = Gateway::new().await;
+    let address = serve(
+        Router::new().fallback(any(|body: axum::body::Bytes| async move {
+            assert!(!body.is_empty());
+            // Flush a successful header and partial JSON before disconnecting.
+            let chunks = async_stream::stream! {
+                yield Ok("{");
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                yield Err(std::io::Error::other("body interrupted"));
+            };
+            (
+                [("content-type", "application/json")],
+                axum::body::Body::from_stream(chunks),
+            )
+        })),
+    )
+    .await;
+    gateway.provider(address, "media").await;
+    for path in [
+        "embeddings",
+        "images/generations",
+        "images/edits",
+        "audio/speech",
+        "audio/transcriptions",
+        "audio/translations",
+        "videos",
+    ] {
+        let post = gateway
+            .client
+            .post(format!("{}/v1/{path}", gateway.url))
+            .bearer_auth(&gateway.key);
+        let post = match path {
+            "images/edits" | "audio/transcriptions" | "audio/translations" => {
+                let field = if path == "images/edits" {
+                    "image"
+                } else {
+                    "file"
+                };
+                post.multipart(reqwest::multipart::Form::new().text("model", "media").part(
+                    field,
+                    reqwest::multipart::Part::bytes(vec![1]).file_name("sample.bin"),
+                ))
+            }
+            _ => post.json(&json!({"model":"media", "input":"text", "prompt":"example"})),
+        };
+        let response = post.send().await.unwrap();
+        assert_eq!(response.status(), 502, "{path}");
+        let retry = response.headers().get("x-should-retry").cloned();
+        let body = response.json::<Value>().await.unwrap();
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("body was interrupted")
+        );
+        if path == "embeddings" {
+            assert!(retry.is_none());
+            assert!(body["error"].get("code").is_none());
+        } else {
+            assert_eq!(
+                retry.as_ref().map(|v| v.as_bytes()),
+                Some(b"false".as_slice()),
+                "{path}"
+            );
+            assert_eq!(body["error"]["code"], "upstream_outcome_unknown", "{path}");
+        }
+    }
+    let rows = gateway.store.requests().await.unwrap();
+    assert_eq!(rows.len(), 7);
+    for row in rows {
+        assert_eq!(row.status, "failed");
+        assert_eq!(gateway.store.attempts(&row.id).await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn oversized_media_success_is_not_safe_to_replay() {
+    let gateway = Gateway::new().await;
+    let address = serve(Router::new().fallback(any(|| async {
+        (
+            axum::http::StatusCode::CREATED,
+            [("content-type", "application/json")],
+            vec![b' '; 16 * 1024 * 1024 + 1],
+        )
+    })))
+    .await;
+    gateway.provider(address, "image").await;
+    let response = gateway
+        .client
+        .post(format!("{}/v1/images/generations", gateway.url))
+        .bearer_auth(&gateway.key)
+        .json(&json!({"model":"image","prompt":"example"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(body["error"]["code"], "upstream_outcome_unknown");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("size limit")
+    );
+}
+
+#[tokio::test]
+async fn local_settlement_failure_after_media_success_disables_sdk_replay() {
+    let gateway = Gateway::new().await;
+    let (address, hits) = upstream("image", "unused").await;
+    gateway.provider(address, "image").await;
+    sqlx::query("CREATE TRIGGER reject_success BEFORE UPDATE OF status ON requests WHEN NEW.status='success' BEGIN SELECT RAISE(FAIL,'injected'); END").execute(&gateway.pool).await.unwrap();
+    let response = gateway
+        .client
+        .post(format!("{}/v1/images/generations", gateway.url))
+        .bearer_auth(&gateway.key)
+        .json(&json!({"model":"image","prompt":"example"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    assert_eq!(hits.lock().unwrap().len(), 1);
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "upstream_outcome_unknown"
+    );
+}
+
 #[tokio::test]
 async fn task_binding_write_failure_is_not_a_successful_submit() {
     let gateway = Gateway::new().await;
@@ -372,6 +506,7 @@ async fn task_binding_write_failure_is_not_a_successful_submit() {
         .await
         .unwrap();
     assert_eq!(response.status(), 500);
+    assert_eq!(response.headers()["x-should-retry"], "false");
     assert!(
         response
             .text()
