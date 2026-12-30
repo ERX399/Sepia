@@ -1,33 +1,122 @@
 use super::model::*;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+fn generation_config(root: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    let mut generation = Map::new();
+    for field in ["generationConfig", "generation_config"] {
+        let Some(config) = root.get(field).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        // Only normalize controls at the top level. Schemas and extensions are opaque.
+        for (key, value) in object(config)? {
+            let key = match key.as_str() {
+                "candidate_count" => "candidateCount",
+                "max_output_tokens" => "maxOutputTokens",
+                "top_p" => "topP",
+                "stop_sequences" => "stopSequences",
+                other => other,
+            };
+            if let Some(previous) = generation.insert(key.into(), value.clone())
+                && previous != *value
+            {
+                return Err("conflicting generationConfig fields".into());
+            }
+        }
+    }
+    Ok(generation)
+}
+
+fn remove_shared_generation_fields(config: &mut Map<String, Value>) {
+    for key in ["maxOutputTokens", "temperature", "topP", "stopSequences"] {
+        config.remove(key);
+    }
+}
+
+fn system_text(value: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(value) = value.filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let parts = object(value)?
+        .get("parts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|part| {
+            let part = object(part)?;
+            check_part_metadata(part)?;
+            text(part.get("text"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(parts.join("\n")))
+}
+
+const INVALID_AUTO: &str = "invalid AUTO allowedFunctionNames";
+
+fn auto_alias<'a>(
+    parent: Option<&'a Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<&'a Value>, String> {
+    let first = parent.and_then(|value| value.get(camel));
+    let second = parent.and_then(|value| value.get(snake));
+    if let (Some(a), Some(b)) = (first, second)
+        && a != b
+    {
+        return Err(INVALID_AUTO.into());
+    }
+    Ok(first.or(second))
+}
+
+fn auto_allowed_names(config: Option<&Value>, tools: &[Tool]) -> Result<Vec<String>, String> {
+    let names = auto_alias(config, "allowedFunctionNames", "allowed_function_names")?;
+    let Some(names) = names.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let names = names.as_array().ok_or(INVALID_AUTO)?;
+    let mut seen = HashSet::new();
+    let mut allowed = Vec::new();
+    for item in names {
+        let name = item.as_str().ok_or(INVALID_AUTO)?;
+        if !seen.insert(name) {
+            continue;
+        }
+        if name.trim().is_empty() || tools.iter().filter(|tool| tool.name == name).count() != 1 {
+            return Err(INVALID_AUTO.into());
+        }
+        allowed.push(name.to_owned());
+    }
+    Ok(allowed)
+}
 
 pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequest, String> {
     let root = object(&value)?;
-    let generation = root
-        .get("generationConfig")
-        .filter(|value| !value.is_null())
-        .map(object)
-        .transpose()?
-        .cloned()
-        .unwrap_or_default();
-    if optional_u64(&generation, "candidateCount")?.is_some_and(|count| count != 1) {
-        return Err("unsupported_feature: multiple candidates".into());
+    let mut generation = generation_config(root)?;
+    let max_tokens = max_tokens(generation.get("maxOutputTokens"))?;
+    let temperature = optional_number(&generation, "temperature")?;
+    let top_p = optional_number(&generation, "topP")?;
+    let stop = stops(generation.get("stopSequences"))?;
+    match optional_u64(&generation, "candidateCount")? {
+        None => {
+            generation.remove("candidateCount");
+        }
+        Some(1) => {}
+        Some(_) => return Err("unsupported_feature: multiple candidates".into()),
     }
-    let system = root
-        .get("systemInstruction")
-        .filter(|value| !value.is_null())
-        .map(|value| -> Result<String, String> {
-            Ok(object(value)?
-                .get("parts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .map(|part| text(part.get("text")))
-                .collect::<Result<Vec<_>, _>>()?
-                .join("\n"))
-        })
-        .transpose()?;
+    remove_shared_generation_fields(&mut generation);
+    for key in ["thinkingConfig", "thinking_config"] {
+        if generation.get(key).is_some_and(Value::is_null) {
+            generation.remove(key);
+        }
+    }
+    let instruction = root.get("systemInstruction");
+    let alias = root.get("system_instruction");
+    // Check both sets of parts before comparing aliases so a signature cannot hide
+    // behind an unsigned instruction with the same text.
+    let system = system_text(instruction)?.or(system_text(alias)?);
+    if instruction.is_some() && alias.is_some() && instruction != alias {
+        return Err("conflicting systemInstruction and system_instruction".into());
+    }
     let messages = root
         .get("contents")
         .and_then(Value::as_array)
@@ -112,7 +201,11 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
         .and_then(|config| config.get("mode"))
         .and_then(Value::as_str)
     {
-        None | Some("AUTO" | "MODE_UNSPECIFIED") => (ToolChoice::Auto, Vec::new()),
+        None | Some("AUTO" | "MODE_UNSPECIFIED") => {
+            let outer = auto_alias(Some(&value), "toolConfig", "tool_config")?;
+            let config = auto_alias(outer, "functionCallingConfig", "function_calling_config")?;
+            (ToolChoice::Auto, auto_allowed_names(config, &tools)?)
+        }
         Some("NONE") => (ToolChoice::None, Vec::new()),
         Some("ANY") => (ToolChoice::Required, allowed_names()),
         Some("VALIDATED") => (ToolChoice::Validated, allowed_names()),
@@ -125,10 +218,10 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .ok_or("model path is required")?,
         system,
         messages,
-        max_tokens: max_tokens(generation.get("maxOutputTokens"))?,
-        temperature: optional_number(&generation, "temperature")?,
-        top_p: optional_number(&generation, "topP")?,
-        stop: stops(generation.get("stopSequences"))?,
+        max_tokens,
+        temperature,
+        top_p,
+        stop,
         stream: false,
         tools,
         tool_choice,
@@ -140,7 +233,9 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
                     key.as_str(),
                     "contents"
                         | "systemInstruction"
+                        | "system_instruction"
                         | "generationConfig"
+                        | "generation_config"
                         | "tools"
                         | "toolConfig"
                         | "tool_config"
@@ -149,13 +244,26 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
         source_protocol: Protocol::Gemini,
+        gemini_generation_extra: generation,
     })
 }
-pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
-    let part = object(value)?;
+
+fn check_part_metadata(part: &Map<String, Value>) -> Result<(), String> {
     if part.get("thought").and_then(Value::as_bool) == Some(true) {
         return Err("unsupported_feature: thinking".into());
     }
+    if ["thoughtSignature", "thought_signature"]
+        .iter()
+        .any(|key| part.get(*key).is_some_and(|value| !value.is_null()))
+    {
+        return Err(UNSUPPORTED_GEMINI_SIGNATURE.into());
+    }
+    Ok(())
+}
+
+pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
+    let part = object(value)?;
+    check_part_metadata(part)?;
     if let Some(text) = part.get("text") {
         return Ok(ContentBlock::Text(
             text.as_str().ok_or("text must be a string")?.into(),
@@ -270,6 +378,72 @@ pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
     }
     Err("unsupported_feature: non-text content".into())
 }
+
+fn function_response_body(content: &str) -> Value {
+    match serde_json::from_str::<Value>(content) {
+        Ok(value) if value.get("result").is_some() => value,
+        Ok(value) => json!({"result":value}),
+        Err(_) => json!({"result":content}),
+    }
+}
+
+fn function_response_value(call_id: &str, name: &str, content: &str) -> Value {
+    json!({"functionResponse":{
+        "id":call_id, "name":name, "response":function_response_body(content)
+    }})
+}
+
+fn request_contents(request: &ChatRequest) -> Result<Vec<Value>, String> {
+    // Keep invalid, ambiguous and completed IDs as None so reuse stays ambiguous.
+    let mut calls: HashMap<&str, Option<&str>> = HashMap::new();
+    let mut contents = Vec::with_capacity(request.messages.len());
+    for message in &request.messages {
+        if message.responses_reasoning.is_some() {
+            continue;
+        }
+        let mut parts = Vec::with_capacity(message.content.len());
+        for block in &message.content {
+            match block {
+                ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => continue,
+                ContentBlock::ToolCall { id, name, .. }
+                    if message.role == Role::Assistant && !id.trim().is_empty() =>
+                {
+                    calls
+                        .entry(id.as_str())
+                        .and_modify(|known| *known = None)
+                        .or_insert_with(|| (!name.trim().is_empty()).then_some(name.as_str()));
+                }
+                ContentBlock::ToolResult {
+                    call_id,
+                    name,
+                    content,
+                    ..
+                } => {
+                    let explicit = name.as_deref().filter(|name| !name.trim().is_empty());
+                    let known = if request.source_protocol == Protocol::OpenAI {
+                        // A Chat tool message completes its call, even when it supplies a name.
+                        calls.get_mut(call_id.as_str()).map(Option::take)
+                    } else {
+                        calls.get(call_id.as_str()).copied()
+                    };
+                    let resolved = match (known, explicit) {
+                        (Some(Some(known)), None) => known,
+                        (Some(Some(known)), Some(name)) if known == name => known,
+                        (None, Some(name)) => name,
+                        _ => return Err(UNRESOLVED_GEMINI_NAME.into()),
+                    };
+                    parts.push(function_response_value(call_id, resolved, content));
+                    continue;
+                }
+                _ => {}
+            }
+            parts.push(content_block_value(block));
+        }
+        contents.push(json!({"role":gemini_role(message.role), "parts":parts}));
+    }
+    Ok(contents)
+}
+
 pub fn content_block_value(block: &ContentBlock) -> Value {
     match block {
         ContentBlock::Text(text) => json!({"text":text}),
@@ -317,9 +491,12 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             name,
             content,
             ..
-        } => {
-            json!({"functionResponse":{"id":call_id,"name":name,"response":if let Ok(value) = serde_json::from_str::<Value>(content) { if value.get("result").is_some() { value } else { json!({"result":value}) } } else { json!({"result":content}) }}})
-        }
+        } => match name {
+            Some(name) => function_response_value(call_id, name, content),
+            None => {
+                json!({"functionResponse":{"id":call_id,"response":function_response_body(content)}})
+            }
+        },
         ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }
@@ -327,7 +504,13 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if model.is_empty() {
         return Err("upstream model is required".into());
     }
-    let mut config = Map::new();
+    let contents = request_contents(request)?;
+    let mut config = if request.source_protocol == Protocol::Gemini {
+        request.gemini_generation_extra.clone()
+    } else {
+        Map::new()
+    };
+    remove_shared_generation_fields(&mut config);
     if let Some(n) = request.max_tokens {
         config.insert("maxOutputTokens".into(), n.into());
     }
@@ -340,12 +523,19 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if !request.stop.is_empty() {
         config.insert("stopSequences".into(), json!(request.stop));
     }
-    let mut value = json!({"contents":request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":gemini_role(message.role),"parts":message.content.iter().filter(|block| !matches!(block, ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>(),"generationConfig":config});
+    let mut value = json!({"contents":contents,"generationConfig":config});
     if let Some(text) = &request.system {
         value["systemInstruction"] = json!({"parts":[{"text":text}]});
     }
     if !request.tools.is_empty() {
-        value["tools"] = json!([{"functionDeclarations":request.tools.iter().map(|tool| json!({"name":tool.name,"description":tool.description,"parameters":tool.parameters})).collect::<Vec<_>>()}]);
+        let restricted = request.restricted_gemini_auto();
+        let declarations = request
+            .tools
+            .iter()
+            .filter(|tool| !restricted || request.allowed_tools.contains(&tool.name))
+            .map(|tool| json!({"name":tool.name,"description":tool.description,"parameters":tool.parameters}))
+            .collect::<Vec<_>>();
+        value["tools"] = json!([{"functionDeclarations":declarations}]);
     }
     if request.tool_choice != ToolChoice::Auto || !request.allowed_tools.is_empty() {
         let mode = match request.tool_choice {
@@ -359,7 +549,16 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     value
         .as_object_mut()
         .unwrap()
-        .extend(request.non_openai_extensions());
+        .extend(request.non_openai_extensions().filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "generationConfig"
+                    | "generation_config"
+                    | "contents"
+                    | "systemInstruction"
+                    | "system_instruction"
+            )
+        }));
     Ok(value)
 }
 

@@ -759,6 +759,15 @@ pub(crate) async fn anthropic_replay(
     Ok(Box::pin(futures_util::stream::iter([Ok(events)])))
 }
 
+const STREAM_DECODE_PREFIX: &str = "upstream stream decode error: ";
+
+pub(crate) fn retryable_decode_error(protocol: Protocol, message: &str) -> bool {
+    let reason = message
+        .strip_prefix(STREAM_DECODE_PREFIX)
+        .unwrap_or(message);
+    protocol != Protocol::Gemini || reason != crate::protocol::UNSUPPORTED_GEMINI_SIGNATURE
+}
+
 pub(crate) fn upstream_events(
     response: reqwest::Response,
     protocol: Protocol,
@@ -775,7 +784,7 @@ pub(crate) fn upstream_events(
             let chunk = chunk.map_err(|error| format!("upstream stream error: {error}"))?;
             let mut remaining = chunk.as_ref();
             while let Some(frame) = buffer.next(&mut remaining).map_err(str::to_owned)? {
-                let events = decoder.decode(&frame).map_err(|error| format!("upstream stream decode error: {error}"))?;
+                let events = decoder.decode(&frame).map_err(|error| format!("{STREAM_DECODE_PREFIX}{error}"))?;
                 if !events.is_empty() { yield events; }
             }
         }
@@ -1069,6 +1078,24 @@ pub(crate) fn stream_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_gemini_signature_rejections_stop_decode_retries() {
+        let reason = crate::protocol::UNSUPPORTED_GEMINI_SIGNATURE;
+        let stream = format!("{STREAM_DECODE_PREFIX}{reason}");
+        for message in [reason, stream.as_str()] {
+            assert!(!retryable_decode_error(Protocol::Gemini, message));
+            assert!(retryable_decode_error(Protocol::OpenAI, message));
+        }
+        assert!(retryable_decode_error(
+            Protocol::Gemini,
+            "missing completion candidate"
+        ));
+        assert!(retryable_decode_error(
+            Protocol::Gemini,
+            &format!("{STREAM_DECODE_PREFIX}{stream}")
+        ));
+    }
 
     fn provider(endpoint: &str, protocol: crate::ProviderProtocol) -> Provider {
         Provider {

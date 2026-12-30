@@ -356,7 +356,11 @@ pub fn effective_model_for(original: &str, config: &RewriteConfig) -> String {
             .replace_all(&model, rule.replacement.as_str())
             .into_owned();
     }
-    model
+    if model.is_empty() {
+        original.to_owned()
+    } else {
+        model
+    }
 }
 
 /// Rewrite a verbatim (non-shared-model) JSON body, used by auxiliary
