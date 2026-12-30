@@ -290,6 +290,7 @@ enum Validator {
 }
 
 enum Boundary {
+    Number,
     DottedNumber,
     Email,
     Ipv6,
@@ -378,6 +379,7 @@ impl Spec {
                 continue;
             };
             let boundary_ok = match self.boundary {
+                Some(Boundary::Number) => number_boundary(text, start, end),
                 Some(Boundary::DottedNumber) => dotted_number_boundary(text, start, end),
                 Some(Boundary::Email) => email_boundary(text, end),
                 Some(Boundary::Ipv6) => ipv6_boundary(text, start, end),
@@ -471,35 +473,35 @@ fn builtin_specs() -> Vec<Spec> {
             Kind::Account,
             r"(?-u:\b)[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}(?-u:\b)",
             Some(Validator::Iban),
-            Some(Boundary::DottedNumber),
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Account,
             r"(?i)(?-u:\b)(?:account|acct)\s*(?:number|no\.?|#)?\s*[:=-]\s*[0-9][0-9 -]{6,22}[0-9](?-u:\b)",
             Some(Validator::Account),
-            Some(Boundary::DottedNumber),
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Phone,
             r"\+[1-9][0-9 ()-]{8,20}[0-9](?:[xX][0-9]+)?(?-u:\b)",
             Some(Validator::Phone),
-            Some(Boundary::DottedNumber),
+            Some(Boundary::Number),
         ),
         Spec::new(
             Kind::Phone,
             r"(?:\([0-9]{2,4}\)[- .]?|(?-u:\b)[0-9]{2,4}[-.])[0-9]{3,4}[-.][0-9]{3,4}(?-u:\b)",
             Some(Validator::Phone),
-            Some(Boundary::DottedNumber),
+            Some(Boundary::Number),
         ),
         // Mainland China mobile numbers.
-        Spec::new(Kind::CnMobile, r"(?-u:\b)1[3-9][0-9]{9}(?-u:\b)", None, Some(Boundary::DottedNumber)),
+        Spec::new(Kind::CnMobile, r"(?-u:\b)1[3-9][0-9]{9}(?-u:\b)", None, Some(Boundary::Number)),
         // Mainland China resident identity number (18 characters, GB 11643
         // checksum); the final character may be X.
         Spec::new(
             Kind::IdCard,
             r"(?-u:\b)[1-9][0-9]{5}(?:19|20)[0-9]{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])[0-9]{3}[0-9Xx](?-u:\b)",
             Some(Validator::IdCard),
-            Some(Boundary::DottedNumber),
+            Some(Boundary::Number),
         ),
         Spec::new(Kind::Url, r#"https?://[^\s<>"'\p{Han}]+"#, None, None).map(|mut spec| {
             spec.adjust = Some(Adjust::UrlPunctuation);
@@ -2197,6 +2199,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn numeric_identifiers_next_to_a_dotted_number_are_still_detected() {
+        let policy = policy_with(Action::Redact);
+        // Account, phone and identity rules stop at digits only: a number glued
+        // to a dotted figure is still personal data, not part of a decimal.
+        for text in [
+            "v3.13800138000",
+            "x1.DE44500105175407324931",
+            "n.11010519491231002X",
+        ] {
+            let spans = detect(&policy, text);
+            assert_eq!(spans.len(), 1, "{text}");
+        }
+        // A payment card is not a slice of a longer dotted number.
+        assert!(detect(&policy, "1.4111111111111111").is_empty());
+    }
     #[test]
     fn fullwidth_digits_do_not_split_numeric_identifiers() {
         let policy = policy_with(Action::Redact);

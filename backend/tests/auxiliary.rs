@@ -853,12 +853,102 @@ async fn speech_returns_binary_verbatim() {
         response.bytes().await.unwrap().as_ref(),
         &[0x49, 0x44, 0x33, 0x04]
     );
-    let requests = store.requests().await.unwrap();
-    assert_eq!(requests.len(), 1);
+    // The reply is settled when its body ends, which can land just after the
+    // client has read the last byte.
+    let requests = settle(&store).await;
     assert_eq!(requests[0].status, "success");
-    assert!(requests[0].input_tokens > 0);
-    assert!(requests[0].output_tokens > 0);
-    assert!(requests[0].cost_micros > 0);
+    // A binary body carries no usage: the request settles for zero tokens.
+    assert_eq!(requests[0].input_tokens, 0);
+    assert_eq!(requests[0].output_tokens, 0);
+    assert_eq!(requests[0].cost_micros, 0);
+}
+
+/// Waits until the single request of a test has left its in-flight status.
+async fn settle(store: &Store) -> Vec<sepia_gateway::observability::RequestRecord> {
+    for _ in 0..100 {
+        let requests = store.requests().await.unwrap();
+        if requests[0].status != "pending" && requests[0].status != "routing" {
+            return requests;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the request never settled");
+}
+
+#[tokio::test]
+async fn interrupted_binary_body_is_a_failed_attempt() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    // The upstream declares a longer body than it sends: the client keeps the
+    // bytes it got, and the record names the interrupted transfer.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+            }
+            let length = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            stream.read_exact(&mut vec![0; length]).await.unwrap();
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 8\r\nConnection: close\r\n\r\nID3";
+            stream.get_mut().write_all(reply).await.unwrap();
+            stream.get_mut().shutdown().await.unwrap();
+        }
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("truncated-binary.db"))
+        .await
+        .unwrap();
+    let keys = KeyStore::testing();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "clipped".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec!["tts-1".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "good-key",
+            &[],
+            &keys,
+        )
+        .await
+        .unwrap();
+    store
+        .set_model_price(provider.id, "tts-1", 1_000_000, 2_000_000, 0, 0)
+        .await
+        .unwrap();
+    default_route(&store, vec![(provider.id, "tts-1".into())]).await;
+    let plaintext = client_key(&store, vec!["*".into()]).await;
+    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/audio/speech"))
+        .bearer_auth(&plaintext)
+        .json(&json!({"model":"tts-1","input":"hello","voice":"alloy"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"ID3");
+    let requests = settle(&store).await;
+    assert_eq!(requests[0].status, "failed");
+    let attempts = store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0].error.as_deref(),
+        Some("upstream response body was interrupted")
+    );
 }
 
 #[tokio::test]

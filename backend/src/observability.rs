@@ -646,9 +646,11 @@ impl Store {
         let mut hours = std::collections::BTreeSet::new();
         for (id, created_at) in &rows {
             query = query.bind(id);
-            hours.insert(hour_key(
-                hour_of(created_at).ok_or("invalid request creation time")?,
-            ));
+            // A row whose timestamp cannot be parsed still gets deleted; it
+            // only has no hour to mark dirty (the same rule as detach_rows).
+            if let Some(hour) = hour_of(created_at) {
+                hours.insert(hour_key(hour));
+            }
         }
         let affected = query
             .execute(&mut tx)

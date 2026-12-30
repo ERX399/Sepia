@@ -209,10 +209,14 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     for (const { kind } of runs) if (typeof kind === 'number') probes.cancel(kind)
     setExpandedScopes(null)
   }
+  // The click itself limits the key, so a detection that never starts or fails
+  // leaves a deliberately empty scope instead of silently saving "all models".
   const limitKeyModels = (key: KeyDraft) => {
     setExpandedScopes((current) => current && [...current, key.id])
+    const limited = { ...key, models: [], scopeError: null }
+    setKeyDrafts((current) => current.map((item) => item.id === key.id ? limited : item))
     const address = endpointDrafts.find((entry) => entry.id === key.endpointId)?.endpoint || ''
-    if (canDiscover && (pluginId || address.trim())) detectKeyScope(key)
+    if (canDiscover && (pluginId || address.trim())) detectKeyScope(limited)
   }
   const closeFetch = () => {
     probes.cancel('fetch')

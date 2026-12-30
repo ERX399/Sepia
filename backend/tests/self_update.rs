@@ -973,6 +973,48 @@ async fn stage_release_keeps_a_reached_checksum_over_a_neutral_archive_verdict()
     assert!(read_marker(directory.path()).is_none());
 }
 
+#[tokio::test]
+async fn a_stalled_checksum_download_fails_within_the_idle_budget() {
+    let version = newer_version();
+    let release = MockRelease::new(&version, b"binary", b"<html>", None);
+    let prefix = package_prefix(&version);
+    // The checksum sidecar never answers; the update must not hang on it.
+    let handler = get(
+        move |State(release): State<MockRelease>, request: axum::extract::Request| {
+            let release = release.clone();
+            async move {
+                let path = request.uri().path().to_string();
+                if path == format!("/download/{prefix}.tar.gz.sha256") {
+                    std::future::pending::<axum::response::Response>().await
+                } else if path == format!("/download/{prefix}.tar.gz") {
+                    release.checksum.into_response()
+                } else {
+                    axum::http::StatusCode::NOT_FOUND.into_response()
+                }
+            }
+        },
+    );
+    let address = serve(Router::new().fallback(handler).with_state(release.clone())).await;
+    let base = format!("http://{address}");
+    let parsed = self_update::parse_release(&release.body(&base)).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let started = std::time::Instant::now();
+    let (result, _) = self_update::stage_release(
+        &reqwest::Client::new(),
+        directory.path(),
+        &parsed,
+        &Default::default(),
+    )
+    .await;
+    let message = result.expect_err("a stalled checksum must fail staging");
+    assert!(message.contains("checksum download stalled"), "{message}");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "the checksum wait must be bounded"
+    );
+    assert!(read_marker(directory.path()).is_none());
+}
+
 /// Minimal SOCKS5 exit used by the real sing-box handoff recovery test. It
 /// completes the handshake, counts the CONNECT and answers the tunnelled HTTP
 /// request with the exit label as the body.

@@ -8,7 +8,7 @@ export function keyActions<Key extends Pick<ApiClientKey, 'id' | 'copyable'>>(
   keys: readonly Key[],
 ) {
   const canCopy = session?.role === 'admin' && session.can_edit === true
-  const canManage = canCopy && session.site_role === 'primary'
+  const canManage = canCopy && session.site_role !== 'replica'
   return {
     canCopy,
     canManage,

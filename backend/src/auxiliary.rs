@@ -724,18 +724,97 @@ fn passthrough(status: StatusCode, content_type: Option<&str>, bytes: Vec<u8>) -
         .body(axum::body::Body::from(bytes))
         .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "response unavailable"))
 }
-async fn binary_passthrough(
+/// Streams a binary upstream body through to the client and hands the
+/// request's lifecycle to the stream: the attempt record and the in-flight
+/// slot stay open until the last byte, so an interrupted body settles as a
+/// failed attempt and a client that disconnects drops the guard, which
+/// records the cancellation.
+fn stream_binary_response(
     status: StatusCode,
     content_type: Option<&str>,
-    response: reqwest::Response,
+    upstream: reqwest::Response,
+    inflight: crate::strategy::InflightGuard,
+    reply: BinaryReply,
 ) -> Response {
     let mut builder = Response::builder().status(status);
     if let Some(content_type) = content_type {
         builder = builder.header(header::CONTENT_TYPE, content_type);
     }
-    match builder.body(axum::body::Body::from_stream(response.bytes_stream())) {
+    let body = futures_util::stream::unfold(
+        (upstream, inflight, Some(reply)),
+        |(mut upstream, inflight, reply)| async move {
+            let (reply, delivered) = match upstream.chunk().await {
+                Ok(Some(chunk)) => {
+                    return Some((Ok::<_, std::io::Error>(chunk), (upstream, inflight, reply)));
+                }
+                Ok(None) => (reply, true),
+                Err(_) => (reply, false),
+            };
+            drop(inflight);
+            if let Some(reply) = reply {
+                reply.settle(delivered).await;
+            }
+            None
+        },
+    );
+    match builder.body(axum::body::Body::from_stream(body)) {
         Ok(response) => response,
         Err(_) => error(StatusCode::BAD_GATEWAY, "upstream response unavailable"),
+    }
+}
+
+/// The bookkeeping a streamed binary reply still owes once its body ends.
+/// Binary bodies carry no usage, so the request settles for zero tokens, and
+/// only a body delivered in full is a success.
+struct BinaryReply {
+    state: AppState,
+    request_id: String,
+    guard: crate::lifecycle::RequestGuard,
+    route_id: Option<i64>,
+    provider_id: i64,
+    provider_key_id: i64,
+    model: String,
+    first_byte_ms: i64,
+    attempt_started: Instant,
+}
+
+impl BinaryReply {
+    async fn settle(&self, delivered: bool) {
+        if let Some(route_id) = self.route_id {
+            self.state.routing_stats.record(
+                route_id,
+                self.provider_id,
+                &self.model,
+                delivered,
+                self.first_byte_ms,
+            );
+        }
+        let (status, error) = if delivered {
+            ("success", None)
+        } else {
+            ("failed", Some("upstream response body was interrupted"))
+        };
+        record_attempt(
+            &self.state,
+            crate::observability::NewAttempt {
+                request_id: &self.request_id,
+                provider_id: Some(self.provider_id),
+                provider_key_id: Some(self.provider_key_id),
+                model: &self.model,
+                status,
+                error,
+                input_tokens: 0,
+                output_tokens: 0,
+                latency_ms: self.attempt_started.elapsed().as_millis() as i64,
+            },
+        )
+        .await;
+        if let Err(cause) = self.guard.complete(status, 0, 0, None).await {
+            eprintln!(
+                "settlement failed after a binary reply for {}: {cause}",
+                self.request_id
+            );
+        }
     }
 }
 fn build_request(
@@ -1319,10 +1398,15 @@ async fn forward(
                         ) || (selection.entry_id.is_some() && status.as_u16() == 407);
                         let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
                         if !retry && !endpoint_unsupported {
+                            // The provider's own status and (bounded) error
+                            // body pass through verbatim.
+                            let bytes = crate::relay::read_http_error_body(response)
+                                .await
+                                .unwrap_or_default();
                             let error = crate::relay::http_attempt_error(
                                 status,
                                 &prepared.path,
-                                None,
+                                snapshot.log_bodies.then_some(bytes.as_slice()),
                                 [&secret, &token],
                             );
                             record_attempt(
@@ -1341,8 +1425,7 @@ async fn forward(
                             )
                             .await;
                             let _ = guard.complete("failed", 0, 0, None).await;
-                            return binary_passthrough(status, content_type.as_deref(), response)
-                                .await;
+                            return passthrough(status, content_type.as_deref(), bytes);
                         }
                         let bytes = crate::relay::read_http_error_body(response)
                             .await
@@ -1399,63 +1482,36 @@ async fn forward(
                             }
                             continue 'addresses;
                         }
-                        if endpoint_unsupported {
-                            continue 'addresses;
-                        }
-                        let _ = guard.complete("failed", 0, 0, None).await;
-                        return error(
-                            StatusCode::BAD_GATEWAY,
-                            "upstream error response unavailable",
-                        );
+                        // Unsupported endpoints move on to the next address;
+                        // every other status returned above as a terminal error.
+                        continue 'addresses;
                     }
                     if prepared.task_kind.is_none()
                         && !content_type
                             .as_deref()
                             .is_some_and(|kind| kind.contains("json") || kind.starts_with("text/"))
                     {
-                        let input_tokens = input_estimate as u64;
-                        let output_tokens = 1024;
-                        let cost = pricing.charge(input_tokens, output_tokens, 0, 0);
-                        if let Some(route) = route {
-                            state.routing_stats.record(
-                                route.id,
-                                provider.id,
-                                model,
-                                true,
-                                first_byte_ms,
-                            );
-                        }
-                        record_attempt(
-                            &state,
-                            crate::observability::NewAttempt {
-                                request_id: &request_id,
-                                provider_id: Some(provider.id),
-                                provider_key_id: Some(key_id),
-                                model,
-                                status: "success",
-                                error: None,
-                                input_tokens,
-                                output_tokens,
-                                latency_ms: attempt_started.elapsed().as_millis() as i64,
-                            },
-                        )
-                        .await;
-                        if guard
-                            .complete("success", input_tokens, output_tokens, cost)
-                            .await
-                            .is_err()
-                        {
-                            return error(
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "request settlement unavailable",
-                            );
-                        }
-                        return binary_passthrough(
+                        let _ = state
+                            .store
+                            .set_request_details(&request_id, request_first_byte_ms, 0, 0, 0)
+                            .await;
+                        return stream_binary_response(
                             StatusCode::OK,
                             content_type.as_deref(),
                             response,
-                        )
-                        .await;
+                            _inflight,
+                            BinaryReply {
+                                state: state.clone(),
+                                request_id: request_id.clone(),
+                                guard,
+                                route_id: route.map(|route| route.id),
+                                provider_id: provider.id,
+                                provider_key_id: key_id,
+                                model: model.to_string(),
+                                first_byte_ms,
+                                attempt_started,
+                            },
+                        );
                     }
                     let bytes = match read_bounded_body(
                         response,

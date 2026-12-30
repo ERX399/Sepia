@@ -9,12 +9,12 @@ import { parseKeyPolicy } from './key-policy.ts'
 const primary = { role: 'admin', can_edit: true, site_role: 'primary' }
 const keys = [{ id: 1, copyable: true }, { id: 2, copyable: false }, { id: 3 }]
 
-test('only editable administrators can copy, and only on primary can they manage keys', () => {
+test('only editable administrators can copy, and only off a replica can they manage keys', () => {
   for (const [session, copy, manage] of [
     [primary, true, true],
     [{ ...primary, site_role: 'replica' }, true, false],
-    [{ ...primary, site_role: undefined }, true, false],
-    [{ ...primary, site_role: 'unknown' }, true, false],
+    [{ ...primary, site_role: undefined }, true, true],
+    [{ ...primary, site_role: 'unknown' }, true, true],
     [{ ...primary, can_edit: false }, false, false],
     [{ ...primary, role: 'editor' }, false, false],
     [{ ...primary, role: 'viewer', can_edit: false }, false, false],
