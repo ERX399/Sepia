@@ -1340,12 +1340,13 @@ impl BatchScheduler {
             false
         });
         drop(snapshot);
-        // Use the scan time even if a deadline passed during dispatch.
-        // In that case the timer fires immediately and we rescan that batch.
+        // New batches are seeded once, and retries are always appended.
+        // Scan only that suffix, using the same time as the eligibility check.
         let deadline = self
             .queue
             .iter()
-            .filter_map(|batch| batch.avoid.map(|(_, until)| until))
+            .rev()
+            .map_while(|batch| batch.avoid.map(|(_, until)| until))
             .filter(|&until| until > now)
             .min();
         (changes, deadline)
