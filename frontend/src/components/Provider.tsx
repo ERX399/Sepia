@@ -43,6 +43,67 @@ export function ProviderMark({ name, short, color, small = false }: Pick<Provide
   return <span className={`provider-mark ${small ? 'small' : ''}`} style={{ background: `${color}14`, color }} aria-label={name}>{short}</span>
 }
 
+type PoolOption = Pick<ApiProxyPool, 'id' | 'name' | 'entry_count'>
+type PoolRead = { target: number | null; epoch: number }
+type PoolLoad =
+  | { status: 'idle' }
+  | (PoolRead & { status: 'loading' })
+  | (PoolRead & { status: 'ready'; pools: PoolOption[] })
+  | (PoolRead & { status: 'error'; message: 'plazaUnavailable' })
+
+function validPools(value: unknown): value is PoolOption[] {
+  if (!Array.isArray(value)) return false
+  const ids = new Set<number>()
+  for (const pool of value) {
+    if (!pool || !Number.isSafeInteger(pool.id) || pool.id <= 0 || ids.has(pool.id) ||
+        typeof pool.name !== 'string' || !pool.name.trim() ||
+        !Number.isSafeInteger(pool.entry_count) || pool.entry_count < 0) return false
+    ids.add(pool.id)
+  }
+  return true
+}
+
+function useProxyPools(open: boolean, target: number | null) {
+  const [load, setLoad] = useState<PoolLoad>({ status: 'idle' })
+  const [retryRevision, setRetryRevision] = useState(0)
+  const currentEpoch = useRef(0)
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setLoad({ status: 'idle' })
+      return
+    }
+    const epoch = ++currentEpoch.current
+    const controller = new AbortController()
+    setLoad({ status: 'loading', target, epoch })
+    // Each target, open and retry owns a read. Retire it before aborting,
+    // including when the transport ignores cancellation on timeout.
+    const retire = () => {
+      if (currentEpoch.current === epoch) currentEpoch.current++
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+    const fail = () => {
+      if (currentEpoch.current !== epoch) return
+      retire()
+      setLoad({ status: 'error', target, epoch, message: 'plazaUnavailable' })
+    }
+    const timer = window.setTimeout(fail, 15_000)
+    void api<unknown>('/api/v1/proxy-pools', { signal: controller.signal }).then((pools) => {
+      if (currentEpoch.current !== epoch) return
+      if (!validPools(pools)) return fail()
+      window.clearTimeout(timer)
+      setLoad({ status: 'ready', target, epoch, pools })
+    }, fail)
+    return retire
+  }, [open, target, retryRevision])
+
+  // Check again inside event handlers: an open menu can outlive its render.
+  const isCurrent = () => open && load.status === 'ready' && load.target === target && load.epoch === currentEpoch.current
+  const pools = load.status === 'ready' && isCurrent() ? load.pools : null
+  return { load, pools, isCurrent, retry: () => setRetryRevision((revision) => revision + 1) }
+}
+
 export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyId?: number, secret?: string, signal?: AbortSignal) => Promise<string[]>; provider?: Provider | null }) {
   const [name, setName] = useState('')
   const { channelGroups, plugins, notify, run } = useWorkspace()
@@ -85,7 +146,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const [selectedModels, setSelectedModels] = useState<string[]>([])
   const [rewrite, setRewrite] = useState<RewriteConfig>(() => rewriteOf(provider))
   const [proxyPoolId, setProxyPoolId] = useState<number | null>(provider?.proxyPoolId ?? null)
-  const [proxyPools, setProxyPools] = useState<ApiProxyPool[]>([])
+  const { load: poolLoad, pools, isCurrent: poolsCurrent, retry: retryPools } = useProxyPools(open, provider?.id ?? null)
   const [monitorEnabled, setMonitorEnabled] = useState(provider?.monitor?.enabled ?? false)
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const [autoSyncOpen, setAutoSyncOpen] = useState(true)
@@ -142,14 +203,6 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     probes.revise('target')
     setKeyDrafts((current) => clearKeyResults(current, 'probe'))
   }, [probes, models[0]])
-  useEffect(() => {
-    if (!open) return
-    let active = true
-    void api<ApiProxyPool[]>('/api/v1/proxy-pools')
-      .then((pools) => { if (active) setProxyPools(pools) })
-      .catch(() => { if (active) setProxyPools([]) })
-    return () => { active = false }
-  }, [open])
   const firstEndpoint = endpointDrafts[0]
   const endpoint = firstEndpoint?.endpoint || ''
   const firstKeys = keyDrafts.filter((key) => key.endpointId === firstEndpoint?.id)
@@ -431,8 +484,21 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     setExpandedScopes((current) => current && current.filter((item) => item !== id))
     setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, models: null, scopeError: null } : key))
   }
+  const busy = runs.length > 0
+  const missingPool = pools !== null && proxyPoolId !== null && !pools.some((pool) => pool.id === proxyPoolId)
+  const canSubmit = () => !busy && poolsCurrent() && !missingPool
+  const changePool = (value: string) => {
+    if (busy || !poolsCurrent() || !pools) return
+    if (value === 'direct') {
+      setProxyPoolId(null)
+      return
+    }
+    const pool = pools.find((item) => String(item.id) === value)
+    if (pool) setProxyPoolId(pool.id)
+  }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
+    if (!canSubmit()) return
     if (!name.trim()) { notify(t('channelNameRequired')); return }
     if (!provider && !visibleKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
@@ -474,7 +540,6 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       return { ...entry, endpoint: nextId ? `plugin://${nextId}` : '' }
     }))
   }
-  const busy = runs.length > 0
   const syncStatus = modelSyncRun ? modelSyncRun.status : (provider?.modelSyncStatus ?? null)
   // The gateway's own status is translated. Text it stored without a status
   // this console knows shows as-is until a sync runs here.
@@ -582,7 +647,33 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         </div>
         <Dropdown label={t('channelGroup')} value={group} options={channelGroups.map((item) => ({ value: item.id, label: groupLabel(item.id), description: item.id === 'official' ? t('officialGroupHint') : item.id === 'free' ? t('freeGroupHint') : item.id === 'team' ? t('teamGroupHint') : item.description }))} onChange={setGroup} onCreate={openGroupManager} />
         <Dropdown label={t('channelMode')} value={mode} options={[{ value: 'single', label: t('singleChannel'), description: t('singleChannelHint') }, { value: 'unified', label: t('unifiedChannel'), description: t('unifiedChannelHint') }]} onChange={(value) => setMode(value as 'single' | 'unified')} />
-        <Dropdown label={t('proxyPoolBinding')} value={proxyPoolId === null ? 'direct' : String(proxyPoolId)} options={[{ value: 'direct', label: t('proxyPoolDirect'), description: t('proxyPoolDirectHint') }, ...proxyPools.map((pool) => ({ value: String(pool.id), label: pool.name, description: t('proxyPoolEntryCount', { count: pool.entry_count }) }))]} onChange={(value) => setProxyPoolId(value === 'direct' ? null : Number(value))} />
+        <div>
+          <Dropdown
+            key={poolLoad.status === 'idle' ? 'idle' : poolLoad.epoch}
+            label={t('proxyPoolBinding')}
+            value={proxyPoolId === null ? 'direct' : String(proxyPoolId)}
+            placeholder={proxyPoolId === null ? t('proxyPoolDirect') : String(proxyPoolId)}
+            disabled={busy || pools === null}
+            options={pools === null ? [] : [
+              { value: 'direct', label: t('proxyPoolDirect'), description: t('proxyPoolDirectHint') },
+              ...pools.map((pool) => ({
+                value: String(pool.id), label: pool.name,
+                description: t('proxyPoolEntryCount', { count: pool.entry_count }),
+              })),
+            ]}
+            onChange={changePool}
+          />
+          {poolLoad.status === 'loading' && <p className="setting-note" role="status">{t('loading')}</p>}
+          {pools?.length === 0 && <p className="setting-note">{t('proxyPoolEmpty')}</p>}
+          {(poolLoad.status === 'error' || missingPool) && (
+            <div className="setting-note" role="alert">
+              {poolLoad.status === 'error'
+                ? <span>{t('proxyPoolServices')} · {t(poolLoad.message)}</span>
+                : <span>{t('proxyPoolBinding')} #{proxyPoolId} · {t('plazaUnavailable')}</span>}
+              {' '}<button type="button" className="button text-button" onClick={retryPools}>{t('retry')}</button>
+            </div>
+          )}
+        </div>
       </div>
       <section className="channel-connections">
         {mode === 'unified' && (
@@ -754,7 +845,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       <DialogActions
         onClose={closeDialog}
         label={provider ? t('saveProvider') : t('connectProvider')}
-        disabled={busy}
+        disabled={!canSubmit()}
         leading={provider && onDelete && (
           <button type="button" className="icon-button danger-icon" onClick={onDelete} aria-label={t('removeProvider')} title={t('removeProvider')}>
             <Trash2 size={16} />
