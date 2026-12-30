@@ -10,6 +10,7 @@ import {
   Users,
 } from 'lucide-react'
 import { api } from '../api'
+import { useSettingsList } from '../use-settings-list'
 import { useWorkspace, useTranslation, useLocale } from '../workspace'
 import type { UserRole } from '../gateway-workspace'
 import { passkeySupported, registrationRequest, registrationResponse } from '../passkey'
@@ -29,22 +30,13 @@ export function PasskeySection() {
   const { notify } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
-  const [passkeys, setPasskeys] = useState<Passkey[]>([])
+  const { items: passkeys, load, isMounted } = useSettingsList(
+    async signal => (await api<{ passkeys: Passkey[] }>('/api/v1/passkeys', { signal })).passkeys,
+    notify,
+  )
   const [busy, setBusy] = useState(false)
   const [name, setName] = useState('')
   const supported = passkeySupported()
-
-  const load = async () => {
-    try {
-      setPasskeys((await api<{ passkeys: Passkey[] }>('/api/v1/passkeys')).passkeys)
-    } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
-    }
-  }
-
-  useEffect(() => {
-    void load()
-  }, [])
 
   const addPasskey = async () => {
     setBusy(true)
@@ -53,6 +45,7 @@ export function PasskeySection() {
         challenge: string
         options: { publicKey: Parameters<typeof registrationRequest>[0] }
       }>('/api/v1/auth/passkey/register/options', { method: 'POST', body: '{}' })
+      if (!isMounted()) return
       const credential = await navigator.credentials.create({
         publicKey: registrationRequest(start.options.publicKey),
       })
@@ -65,27 +58,27 @@ export function PasskeySection() {
           credential: registrationResponse(credential as PublicKeyCredential),
         }),
       })
+      if (!isMounted()) return
       setName('')
-      await load()
-      notify(t('passkeyAdded'))
+      await load(() => notify(t('passkeyAdded')))
     } catch (cause) {
+      if (!isMounted()) return
       if (cause instanceof DOMException && cause.name === 'NotAllowedError') {
         notify(t('passkeyCancelled'))
       } else {
         notify(cause instanceof Error ? cause.message : String(cause))
       }
     } finally {
-      setBusy(false)
+      if (isMounted()) setBusy(false)
     }
   }
 
   const removePasskey = async (id: number) => {
     try {
       await api(`/api/v1/passkeys/${id}`, { method: 'DELETE' })
-      await load()
-      notify(t('passkeyRemoved'))
+      await load(() => notify(t('passkeyRemoved')))
     } catch (cause) {
-      notify(cause instanceof Error ? cause.message : String(cause))
+      if (isMounted()) notify(cause instanceof Error ? cause.message : String(cause))
     }
   }
 
