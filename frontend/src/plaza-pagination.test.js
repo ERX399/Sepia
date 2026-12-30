@@ -32,6 +32,7 @@ function mountPlaza() {
         return [state[slot], (next) => { state[slot] = typeof next === 'function' ? next(state[slot]) : next }]
       },
       useEffect: (effect) => effect(),
+      useLayoutEffect: (effect) => effect(),
       useMemo: (compute) => compute(),
       useCallback: (callback) => callback,
       useRef: (current) => ({ current }),

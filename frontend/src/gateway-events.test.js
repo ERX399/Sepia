@@ -23,6 +23,8 @@ async function mount(t) {
 test('only CLOSED retries, with one bounded backoff that resets on open', async t => {
   const { sources, tick, reads } = await mount(t)
   const first = sources[0]
+  // Retiring a stream clears its handlers; keep them to fire the old ones late.
+  const { onopen: staleOpen, onmessage: staleMessage } = first
   first.fail(0) // CONNECTING is already retrying natively.
   await tick(60000)
   assert.equal(sources.length, 1)
@@ -37,8 +39,8 @@ test('only CLOSED retries, with one bounded backoff that resets on open', async 
     assert.equal(sources.length, count + 1)
     assert.ok(source.closed)
   }
-  first.onopen()
-  first.onmessage({ data: '{"domains":["settings"]}' })
+  staleOpen()
+  staleMessage({ data: '{"domains":["settings"]}' })
   first.fail()
   await tick(60000)
   assert.equal(sources.length, 8)
@@ -148,7 +150,7 @@ test('unmount discards queued events, delayed reconnects and the visibility list
   const { sources, tick, reads, unmount, listeners } = await mount(t)
   sources[0].fail()
   await unmount()
-  sources[0].onopen()
+  sources[0].onerror?.()
   await tick(60000)
   assert.deepEqual(reads, [])
   assert.equal(sources.length, 1)

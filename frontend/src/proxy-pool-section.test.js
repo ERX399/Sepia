@@ -34,6 +34,8 @@ async function mount(t, subscriptions = []) {
   }
   const { ProxyPoolSection } = loadModule('./components/ProxyPoolSection.tsx', {
     'react/jsx-runtime': jsxRuntime, '../api': { api }, '../proxy-pool': pools, '../proxy-refresh': refresh,
+    // A deletion confirms first; the dialog is stubbed to accept at once.
+    './DeleteConfirmation': { useDeleteConfirmation: () => ({ busy: false, dialog: null, request: (_n, _w, remove) => { void remove().catch(() => {}) } }) },
     '../workspace': {
       useWorkspace: () => workspace,
       useTranslation: () => (key, args) => {
@@ -54,7 +56,7 @@ async function mount(t, subscriptions = []) {
   const toggle = id => click(id, node => node.props['aria-label'] === 'proxyPoolEntries')
   const reload = id => click(id, node => label(node) === 'proxyHealthRefresh')
   const retry = id => click(id, node => label(node) === 'retry')
-  const remove = () => click(1, node => node.props['aria-label'] === 'delete http://first.example:80')
+  const remove = () => click(1, node => node.props['aria-label'] === 'delete first.example:80 #11')
   const removeSubscription = () => click(1, node => node.props['aria-label'] === 'delete feed.example')
   const revise = () => {
     workspace.providersRevision++
@@ -245,7 +247,8 @@ test('failed subscription DELETE keeps the feed and its imported entries', async
   assert.match(g.text(1), /feed.example/)
   assert.match(g.text(1), /first.example/)
   assert.match(g.text(1), /first health/)
-  assert.deepEqual(g.messages, ['delete failed'])
+  // The confirmation dialog reports a failed deletion; no notice is raised.
+  assert.deepEqual(g.messages, [])
 })
 
 test('old entry and summary failures stay silent after a successful delete', async t => {
@@ -303,5 +306,6 @@ test('failed DELETE preserves the row and its health', async t => {
   await act(async () => deletion.reject(new Error('delete failed')))
   assert.match(g.text(1), /first.example/)
   assert.match(g.text(1), /first health/)
-  assert.deepEqual(g.messages, ['delete failed'])
+  // The confirmation dialog reports a failed deletion; no notice is raised.
+  assert.deepEqual(g.messages, [])
 })

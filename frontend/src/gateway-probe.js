@@ -33,11 +33,25 @@ export function createGateway() {
     }
     return gateway.status ?? { initialized: true }
   }
+  // The gateway check reads the session and public status through `fetch`;
+  // only workspace parts count as list reads.
+  const reply = async value => {
+    const awaited = await value
+    return awaited instanceof Response ? awaited : Response.json(awaited)
+  }
   const fetch = async url => {
+    if (url.endsWith('/auth/session')) {
+      if (gateway.expired) return Response.json({}, { status: 401 })
+      return reply(gateway.session ?? { username: 'operator', role: 'admin', can_edit: true })
+    }
+    if (url.endsWith('/auth/status')) return reply(gateway.status ?? { initialized: true, theme: null })
     const part = url.split('/').pop().split('?')[0]
     reads.push(part)
     if (gateway.responses[part]) return gateway.responses[part]
-    return Response.json(({ version: { version: '1' }, 'model-groups': { groups: [] }, settings: {}, analytics: {} })[part] ?? [])
+    return Response.json(({
+      version: { version: '1' }, 'model-groups': { groups: [] }, settings: {}, analytics: { requests: 0, by_provider: [] },
+      providers: [{ id: 1, name: 'Alpha', models: [] }],
+    })[part] ?? [])
   }
   const { useGatewayWorkspace } = loadModule('./gateway-workspace.ts', {
     './api': { api, ApiError }, './settings': settings, './live-refresh': live, './workspace-data': workspace,

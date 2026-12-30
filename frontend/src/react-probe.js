@@ -16,7 +16,7 @@ export function loadModule(file, modules, globals = {}) {
   const exports = {}
   scripts.get(file).runInNewContext({
     exports, require: id => id === 'react' ? React : modules[id] ?? {},
-    AbortController, Error, setTimeout, clearTimeout, ...globals,
+    AbortController, DOMException, URL, Error, setTimeout, clearTimeout, ...globals,
   })
   return exports
 }
