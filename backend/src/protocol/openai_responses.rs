@@ -491,15 +491,16 @@ impl TextState {
     }
 }
 
+fn event_index(root: &Map<String, Value>, key: &str) -> Result<usize, String> {
+    usize::try_from(optional_u64(root, key)?.unwrap_or(0))
+        .map_err(|_| format!("invalid Responses {key}"))
+}
+
 pub fn decode_sse(
     root: &Map<String, Value>,
     state: &mut super::ResponsesState,
 ) -> Result<Vec<StreamEvent>, String> {
     let mut output = Vec::new();
-    let output_index = root
-        .get("output_index")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
     match root.get("type").and_then(Value::as_str) {
         Some("response.created") | Some("response.in_progress") => {
             let response = root.get("response").ok_or("missing response")?;
@@ -517,6 +518,7 @@ pub fn decode_sse(
             });
         }
         Some("response.output_item.added") | Some("response.output_item.done") => {
+            let output_index = event_index(root, "output_index")?;
             let value = root.get("item").ok_or("missing output item")?;
             let item = object(value)?;
             let done = root["type"] == "response.output_item.done";
@@ -583,9 +585,10 @@ pub fn decode_sse(
             }
         }
         Some("response.output_text.delta" | "response.output_text.done") if !state.finished => {
-            let content_index = usize::try_from(optional_u64(root, "content_index")?.unwrap_or(0))
-                .map_err(|_| "invalid Responses content_index")?;
-            let index = (output_index, content_index);
+            let index = (
+                event_index(root, "output_index")?,
+                event_index(root, "content_index")?,
+            );
             if root["type"] == "response.output_text.delta" {
                 state
                     .text
@@ -595,6 +598,7 @@ pub fn decode_sse(
             }
         }
         Some("response.reasoning_text.delta") => {
+            let output_index = event_index(root, "output_index")?;
             let delta = text(root.get("delta"))?;
             if !delta.is_empty() {
                 state.reasoning_seen.insert(output_index);
@@ -602,6 +606,7 @@ pub fn decode_sse(
             }
         }
         Some("response.reasoning_text.done") => {
+            let output_index = event_index(root, "output_index")?;
             if !state.reasoning_seen.contains(&output_index)
                 && let Some(full) = root.get("text").and_then(Value::as_str)
                 && !full.is_empty()
@@ -613,6 +618,7 @@ pub fn decode_sse(
             }
         }
         Some("response.function_call_arguments.delta") => {
+            let output_index = event_index(root, "output_index")?;
             let arguments = text(root.get("delta"))?;
             if !arguments.is_empty() {
                 let call = state.calls.entry(output_index).or_default();
@@ -625,6 +631,7 @@ pub fn decode_sse(
             }
         }
         Some("response.function_call_arguments.done") => {
+            let output_index = event_index(root, "output_index")?;
             state
                 .calls
                 .entry(output_index)

@@ -1017,6 +1017,48 @@ fn responses_text_snapshots_keep_output_and_original_part_indices() {
 }
 
 #[test]
+fn responses_text_output_index_is_checked_before_deduplication() {
+    let first = message_done(0, json!([{"type":"output_text","text":"甲"}]));
+    for mut event in [
+        json!({"type":"response.output_text.delta","delta":"乙"}),
+        json!({"type":"response.output_text.done","text":"乙"}),
+        json!({"type":"response.output_item.done","item":{"type":"message",
+            "content":[{"type":"output_text","text":"乙"}]}}),
+    ] {
+        let decode = |event: &Value| {
+            let wire = format!("{first}{}", response_frame(event.clone()));
+            decode_sse(Protocol::OpenAIResponses, &wire)
+        };
+        let first_only = [StreamEvent::Delta("甲".into())];
+        assert_eq!(decode(&event).unwrap(), first_only);
+        event["output_index"] = Value::Null;
+        assert_eq!(decode(&event).unwrap(), first_only);
+        event["output_index"] = json!(1);
+        assert_eq!(
+            decode(&event).unwrap(),
+            [
+                StreamEvent::Delta("甲".into()),
+                StreamEvent::Delta("乙".into())
+            ]
+        );
+        for invalid in [
+            json!("1"),
+            json!(-1),
+            json!(1.5),
+            json!(18446744073709551616.0),
+            #[cfg(target_pointer_width = "32")]
+            json!(u64::from(u32::MAX) + 1),
+        ] {
+            event["output_index"] = invalid;
+            assert!(
+                decode(&event).unwrap_err().contains("output_index"),
+                "{event}"
+            );
+        }
+    }
+}
+
+#[test]
 fn responses_text_snapshots_reject_bad_parts_and_conflicting_prefixes() {
     let prefix = response_frame(json!({"type":"response.output_text.delta","delta":"abc"}));
     for bad in [
