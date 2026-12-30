@@ -537,6 +537,17 @@ impl Store {
         input: RouteUpdate<'_>,
         max_attempts: Option<Option<i64>>,
     ) -> Result<(), String> {
+        self.update_route_checked(id, input, max_attempts)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn update_route_checked(
+        &self,
+        id: i64,
+        input: RouteUpdate<'_>,
+        max_attempts: Option<Option<i64>>,
+    ) -> Result<(), crate::store::RouteWriteError> {
         let RouteUpdate {
             slug,
             name,
@@ -553,7 +564,7 @@ impl Store {
         if let Some(strategy) = strategy
             && crate::strategy::Strategy::parse(strategy).is_none()
         {
-            return Err(format!("unknown route strategy: {strategy}"));
+            return Err(format!("unknown route strategy: {strategy}").into());
         }
         if max_attempts
             .is_some_and(|value| value.is_some_and(|attempts| !(0..=64).contains(&attempts)))
@@ -576,6 +587,7 @@ impl Store {
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("unknown route")?;
+        Self::check_default_route(&mut tx, Some(id), is_default).await?;
         let stored_weights: Vec<(i64, String, i64)> = if weights.is_none() {
             sqlx::query_as(
                 "SELECT provider_id, model, weight FROM route_candidates WHERE route_id = ?",
@@ -692,12 +704,16 @@ impl Store {
                 }
             }
         }
+        let is_default = patch.is_default.unwrap_or(row.get("is_default"));
+        Self::check_default_route(&mut tx, Some(id), is_default)
+            .await
+            .map_err(|e| e.to_string())?;
         sqlx::query("UPDATE routes SET slug = ?, name = ?, description = ?, patterns = ?, is_default = ?, list_members = ?, strategy = ?, max_attempts = ?, headers = ?, param_replace = ?, prompt_replace = ?, param_defaults = ? WHERE id = ?")
             .bind(patch.slug.unwrap_or(row.get("slug")))
             .bind(patch.name.unwrap_or(row.get("name")))
             .bind(patch.description.unwrap_or(row.get("description")))
             .bind(serde_json::to_string(patterns).map_err(|e| e.to_string())?)
-            .bind(patch.is_default.unwrap_or(row.get("is_default")))
+            .bind(is_default)
             .bind(patch.list_members.unwrap_or(row.get("list_members")))
             .bind(strategy)
             .bind(max_attempts)

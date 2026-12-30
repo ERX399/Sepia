@@ -302,9 +302,9 @@ pub async fn realtime_upgrade(
         Ok(token) => token,
         Err(status) => return error(status, "invalid or missing API credentials"),
     };
-    let client = match state.store.authenticate_client(&token).await {
-        Ok(Some(client)) => client,
-        _ => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
+    let client = match crate::server::lookup_client(&state.store, &token).await {
+        Ok(client) => client,
+        Err((status, message)) => return error(status, message),
     };
     let policy = match state.store.client_policy(client.id).await {
         Ok(policy) => policy,

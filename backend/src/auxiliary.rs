@@ -926,9 +926,9 @@ async fn forward_inner(
         Ok(token) => token,
         Err(status) => return error(status, "invalid or missing API credentials"),
     };
-    let client = match state.store.authenticate_client(&token).await {
-        Ok(Some(client)) => client,
-        _ => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
+    let client = match crate::server::lookup_client(&state.store, &token).await {
+        Ok(client) => client,
+        Err((status, message)) => return error(status, message),
     };
     let policy = match state.store.client_policy(client.id).await {
         Ok(policy) => policy,
@@ -1163,6 +1163,9 @@ async fn forward_inner(
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
     let mut quota_error = None;
+    // A transient failure elsewhere can start another round. Remember only
+    // this request's rejected keys for the same provider, address, model and path.
+    let mut rejected_keys = std::collections::HashMap::<_, Vec<i64>>::new();
     // 0 = unlimited: walk every candidate in rounds until one succeeds. Pinned
     // async polls always stay on one bounded pass over the submitting provider
     // (gateway 0 falls back to 3); the per-route override wins otherwise.
@@ -1250,7 +1253,13 @@ async fn forward_inner(
                     endpoint: address.endpoint.clone(),
                     ..provider.clone()
                 };
-                let mut attempted_keys = Vec::new();
+                let scope = (
+                    provider.id,
+                    address.id,
+                    model.as_str(),
+                    prepared.path.as_str(),
+                );
+                let mut attempted_keys = rejected_keys.get(&scope).cloned().unwrap_or_default();
                 loop {
                     if max_attempts != 0 && attempts_used >= max_attempts {
                         break 'candidates;
@@ -1435,12 +1444,11 @@ async fn forward_inner(
                             .and_then(|value| value.parse::<u64>().ok())
                             .unwrap_or(0)
                             .min(snapshot.retry_after_cap_seconds);
-                        let retry = matches!(
-                            status.as_u16(),
-                            429 | 408 | 500 | 502 | 503 | 504 | 401 | 403
-                        ) || (selection.entry_id.is_some() && status.as_u16() == 407);
+                        let rejected = crate::relay::is_key_rejection(status);
+                        let retry = matches!(status.as_u16(), 429 | 408 | 500 | 502 | 503 | 504)
+                            || (selection.entry_id.is_some() && status.as_u16() == 407);
                         let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
-                        if !retry && !endpoint_unsupported {
+                        if !retry && !rejected && !endpoint_unsupported {
                             // The provider's own status and (bounded) error
                             // body pass through verbatim.
                             let bytes = crate::relay::read_http_error_body(response)
@@ -1489,7 +1497,11 @@ async fn forward_inner(
                                 provider_id: Some(provider.id),
                                 provider_key_id: Some(key_id),
                                 model,
-                                status: if retry || endpoint_unsupported || !last_address {
+                                status: if retry
+                                    || rejected
+                                    || endpoint_unsupported
+                                    || !last_address
+                                {
                                     "retry"
                                 } else {
                                     "failed"
@@ -1501,6 +1513,13 @@ async fn forward_inner(
                             },
                         )
                         .await;
+                        if rejected {
+                            if pinned_key.is_some() {
+                                continue 'addresses;
+                            }
+                            rejected_keys.entry(scope).or_default().push(key_id);
+                            continue;
+                        }
                         if retry {
                             retryable_failure = true;
                             if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1513,14 +1532,7 @@ async fn forward_inner(
                                         .await;
                                 }
                             }
-                            if pinned_key.is_none()
-                                && matches!(
-                                    status,
-                                    StatusCode::UNAUTHORIZED
-                                        | StatusCode::FORBIDDEN
-                                        | StatusCode::TOO_MANY_REQUESTS
-                                )
-                            {
+                            if pinned_key.is_none() && status == StatusCode::TOO_MANY_REQUESTS {
                                 continue;
                             }
                             continue 'addresses;

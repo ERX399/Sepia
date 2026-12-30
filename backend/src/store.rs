@@ -30,6 +30,26 @@ pub struct ProviderCreateOptions<'a> {
     pub endpoints: &'a [ProviderEndpointSave],
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RouteWriteError {
+    #[error("another route is already the default")]
+    DefaultConflict,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for RouteWriteError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<&str> for RouteWriteError {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
 pub struct RouteCreateOptions<'a> {
     pub enabled: bool,
     pub strategy: &'a str,
@@ -3203,26 +3223,53 @@ impl Store {
             .to_string())
     }
     pub async fn create_route(&self, input: NewRoute) -> Result<Route, String> {
-        self.insert_route(input, None).await.map(|(route, _)| route)
+        self.insert_route(input, None)
+            .await
+            .map(|(route, _)| route)
+            .map_err(|e| e.to_string())
     }
     pub async fn create_route_with_options(
         &self,
         input: NewRoute,
         options: RouteCreateOptions<'_>,
     ) -> Result<(Route, u64), String> {
-        self.insert_route(input, Some(options)).await
+        self.insert_route(input, Some(options))
+            .await
+            .map_err(|e| e.to_string())
     }
-    async fn insert_route(
+
+    // Call under the same write reservation as the INSERT/UPDATE (BEGIN
+    // IMMEDIATE or sepia_write_lock). Disabled defaults count too. Look past
+    // our own row even in databases containing multiple legacy defaults.
+    pub(crate) async fn check_default_route(
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        id: Option<i64>,
+        is_default: bool,
+    ) -> Result<(), RouteWriteError> {
+        if is_default {
+            let defaults =
+                sqlx::query_scalar::<_, i64>("SELECT id FROM routes WHERE is_default = 1 LIMIT 2")
+                    .fetch_all(tx)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            if defaults.into_iter().any(|other| Some(other) != id) {
+                return Err(RouteWriteError::DefaultConflict);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn insert_route(
         &self,
         input: NewRoute,
         options: Option<RouteCreateOptions<'_>>,
-    ) -> Result<(Route, u64), String> {
+    ) -> Result<(Route, u64), RouteWriteError> {
         if input.slug.is_empty() {
             return Err("route slug required".into());
         }
         if let Some(options) = &options {
             if crate::strategy::Strategy::parse(options.strategy).is_none() {
-                return Err(format!("unknown route strategy: {}", options.strategy));
+                return Err(format!("unknown route strategy: {}", options.strategy).into());
             }
             if options
                 .max_attempts
@@ -3243,6 +3290,7 @@ impl Store {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
+        Self::check_default_route(&mut transaction, None, input.is_default).await?;
         let position = sqlx::query("SELECT COALESCE(MAX(position), -1) + 1 FROM routes")
             .fetch_one(&mut transaction)
             .await

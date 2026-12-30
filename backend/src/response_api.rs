@@ -671,13 +671,7 @@ async fn authenticate(
 ) -> Result<crate::ClientKey, (StatusCode, &'static str)> {
     let token = extract_credential(headers, ProtocolCredential::OpenAI, None)
         .map_err(|status| (status, "invalid or missing API credentials"))?;
-    let client = state
-        .store
-        .authenticate_client(&token)
-        .await
-        .ok()
-        .flatten()
-        .ok_or((StatusCode::UNAUTHORIZED, "invalid API key"))?;
+    let client = crate::server::lookup_client(&state.store, &token).await?;
     let policy = state.store.client_policy(client.id).await.map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,

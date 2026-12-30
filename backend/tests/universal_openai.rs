@@ -1500,3 +1500,149 @@ async fn invalid_protocol_shapes_record_each_attempt_and_retain_failover() {
         }
     }
 }
+
+#[tokio::test]
+async fn auth_rejections_exhaust_one_round_on_chat_and_embeddings() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let upstream = serve(
+            Router::new()
+                .fallback(post(
+                    move |State(hits): State<Arc<AtomicUsize>>| async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        status
+                    },
+                ))
+                .with_state(hits.clone()),
+        )
+        .await;
+        let (store, key, _directory) =
+            store_with_route("rejection.db", ProviderProtocol::OpenAIChatOnly, upstream).await;
+        store.set_setting("max_attempts", &json!(0)).await.unwrap();
+        let address = gateway(&store).await;
+        for (path, body) in [
+            (
+                "chat/completions",
+                json!({"model":"chat","messages":[{"role":"user","content":"ping"}]}),
+            ),
+            ("embeddings", json!({"model":"chat","input":"ping"})),
+        ] {
+            let response = reqwest::Client::new()
+                .post(format!("http://{address}/v1/{path}"))
+                .bearer_auth(&key)
+                .json(&body)
+                .timeout(std::time::Duration::from_secs(4))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 503);
+            assert_eq!(hits.swap(0, Ordering::SeqCst), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn mixed_round_retries_only_the_transient_protocol() {
+    use axum::http::StatusCode;
+    let hits = Hits::default();
+    let upstream = serve(
+        Router::new()
+            .fallback(post(
+                |State(hits): State<Hits>, uri: axum::http::Uri| async move {
+                    let mut calls = hits.0.lock().unwrap();
+                    let path = uri.path().to_owned();
+                    let status = if path.ends_with("/chat/completions") {
+                        StatusCode::UNAUTHORIZED
+                    } else if calls.iter().any(|(seen, _)| *seen == path) {
+                        StatusCode::FORBIDDEN
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    };
+                    calls.push((path, String::new()));
+                    status
+                },
+            ))
+            .with_state(hits.clone()),
+    )
+    .await;
+    let (store, key, _directory) =
+        store_with_route("mixed.db", ProviderProtocol::OpenAIChatFirst, upstream).await;
+    store.set_setting("max_attempts", &json!(0)).await.unwrap();
+    let address = gateway(&store).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/chat/completions"))
+        .bearer_auth(key)
+        .json(&json!({"model":"chat","messages":[{"role":"user","content":"ping"}]}))
+        .timeout(std::time::Duration::from_secs(9))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 503);
+    let calls = hits.0.lock().unwrap();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].0.ends_with("/chat/completions"));
+    assert!(calls[1].0.ends_with("/responses"));
+    assert_eq!(calls[1].0, calls[2].0);
+}
+
+#[tokio::test]
+async fn client_lookup_failures_are_distinct_from_unknown_clients() {
+    let upstream = serve(Router::new()).await;
+    let (store, key, directory) =
+        store_with_route("lookup.db", ProviderProtocol::OpenAIChatOnly, upstream).await;
+    let address = gateway(&store).await;
+    let db = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(directory.path().join("lookup.db")),
+    )
+    .await
+    .unwrap();
+    let client = reqwest::Client::new();
+    let base = format!("http://{address}");
+    // The same client is initially disabled, then fails decoding its stored model list.
+    sqlx::query("UPDATE client_keys SET enabled = 0, models = '['")
+        .execute(&db)
+        .await
+        .unwrap();
+    for expected in [401, 500] {
+        if expected == 500 {
+            sqlx::query("UPDATE client_keys SET enabled = 1")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        for request in [
+            client.get(format!("{base}/v1/models")),
+            client
+                .get(format!("{base}/v1beta/models"))
+                .header("x-goog-api-key", key.as_str()),
+            client
+                .post(format!("{base}/v1/chat/completions"))
+                .json(&json!({})),
+            client
+                .post(format!("{base}/v1/embeddings"))
+                .json(&json!({})),
+            client.post(format!("{base}/v1/responses")).json(&json!({})),
+            client.get(format!("{base}/v1/responses/absent")),
+            client
+                .get(format!("{base}/v1/realtime?model=chat"))
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header(
+                    "sec-websocket-key",
+                    tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+                ),
+        ] {
+            let response = request.bearer_auth(&key).send().await.unwrap();
+            assert_eq!(response.status().as_u16(), expected);
+            if expected == 500 {
+                assert_eq!(
+                    response.json::<Value>().await.unwrap(),
+                    json!({"error":{"message":"client authentication unavailable"}})
+                );
+            }
+        }
+    }
+}
