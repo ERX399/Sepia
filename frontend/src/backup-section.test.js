@@ -50,6 +50,8 @@ function views(controls) {
       item = { name: props['aria-label'] ?? props.title ?? text, click: props.onClick, disabled: !!props.disabled }
     } else if (type === 'Modal' || type === 'BackupRestoreDialog') {
       item = { name: 'dialog', onClose: props.onClose }
+    } else if (props.label === 'backupVerifyPhrase') {
+      item = { name: props.label, change: props.onChange }
     } else if (props.label === 'backupScheduleTime' || dialogFields.has(props.label)) {
       const value = props.label === 'backupRemoteHostKey' && typeof props.value !== 'symbol' ? null : props.value
       item = { name: props.label, value, checked: props.checked, change: props.onChange }
@@ -187,7 +189,7 @@ for (const late of ['success', 'error']) {
 }
 
 test('B03 creation hands off to upload once, a fresh missing creation still interrupts', async t => {
-  const { reads, writes, click, notices, advance } = await mount(t)
+  const { reads, writes, click, notices, advance, get } = await mount(t)
   await reads[0].ok(idle)
   await click('backupNow')
   await writes[0].ok(started)
@@ -201,6 +203,122 @@ test('B03 creation hands off to upload once, a fresh missing creation still inte
   await writes[1].ok(started)
   await reads[4].ok(idle)
   assert.equal(notices.at(-1), 'backupCreateInterrupted')
+  assert.equal(get('backupNow').disabled, false)
+  assert.equal(get('backupNowWithoutBodies').disabled, false)
+})
+
+async function assertCreationHeld({ get, writes }) {
+  const buttons = [get('backupNow'), get('backupNowWithoutBodies')]
+  assert.deepEqual(buttons.map(button => button.disabled), [true, true])
+  // Bypass the view's disabled check to exercise the handler guard as well.
+  await React.act(async () => buttons[1].click())
+  assert.equal(writes.filter(write => write.path === backup.backupPath() && write.method === 'POST').length, 1)
+}
+
+async function assertFailureThenNextCreation({ reads, writes, get, click, notices, find }) {
+  const failed = { started_at: 'T', phase: 'failed' }
+  assert.deepEqual(notices, [])
+  await reads.at(-1).ok({ ...idle, creations: [failed] })
+  assert.equal(find('alert'), undefined)
+  assert.deepEqual(notices, ['backupCreateFailed'])
+  assert.equal(get('backupNow').disabled, false)
+  await click('backupNowWithoutBodies')
+  assert.equal(writes.length, 2)
+  await writes[1].ok({ create: { started_at: 'B' } })
+  const both = { ...idle, creations: [failed, { started_at: 'B', phase: 'done', record_id: 'second' }] }
+  await reads.at(-1).ok(both)
+  await click('refresh')
+  await reads.at(-1).ok(both)
+  assert.deepEqual(notices, ['backupCreateFailed', 'backupCreated'])
+}
+
+test('B02 a check refresh replacing the creation GET preserves the upload handoff', async t => {
+  const page = await mount(t)
+  const { reads, writes, change, click, get, notices, advance } = page
+  await reads[0].ok({ ...idle, backups: [{ id: 'existing' }] })
+  await change('backupVerifyPhrase', { trim: () => true, toJSON: () => undefined })
+  await click('backupVerify')
+  await click('backupNow')
+  await writes[1].ok(started)
+  await writes[0].ok({ check: { started_at: 'C' } })
+  assert.equal(reads[1].signal.aborted, true)
+  assert.equal(get('refresh').disabled, false)
+  await assertCreationHeld(page)
+  await reads[1].ok(idle)
+  assert.deepEqual(notices, [])
+
+  const existing = { id: 'existing', check: { started_at: 'C', phase: 'done' } }
+  const snapshot = remote => ({ ...done, backups: [existing, { id: 'archive', remote }] })
+  await reads[2].ok(snapshot('pending'))
+  assert.deepEqual(notices, ['backupCreatedRemotePending'])
+  assert.equal(get('backupNowWithoutBodies').disabled, false)
+  await click('backupNow')
+  await writes[2].ok({ create: { started_at: 'B' } })
+  const creations = [...done.creations, { started_at: 'B', phase: 'done', record_id: 'second' }]
+  await reads[3].ok({ ...snapshot('pending'), creations })
+  await advance(2000)
+  await reads[4].ok({ ...snapshot('failed'), creations })
+  await click('refresh')
+  await reads[5].ok({ ...snapshot('failed'), creations })
+  assert.deepEqual(notices, ['backupCreatedRemotePending', 'backupCreated', 'backupCreatedRemoteFailed'])
+})
+
+test('B02 Retry replacing the creation GET cannot free the buttons before settlement', async t => {
+  const page = await mount(t)
+  const { reads, writes, click } = page
+  await reads[0].ok(idle)
+  await click('refresh')
+  await reads[1].fail(new ApiError('unavailable', 503))
+  await click('backupNow')
+  await writes[0].ok(started)
+  await click('retry')
+  assert.equal(reads[2].signal.aborted, true)
+  await assertCreationHeld(page)
+  await reads[2].ok(idle)
+  await assertFailureThenNextCreation(page)
+})
+
+test('B07 a 15s deadline releases the write but protects the creation until retry settles it', async t => {
+  const page = await mount(t)
+  const { reads, writes, click, advance, get } = page
+  await reads[0].ok(idle)
+  await click('backupNow')
+  await writes[0].ok(started)
+  await advance(14999)
+  assert.equal(reads[1].signal.aborted, false)
+  await advance(1)
+  assert.equal(reads[1].signal.aborted, true)
+  assert.equal(get('refresh').disabled, false)
+  assert.equal(get('retry').disabled, false)
+  await assertCreationHeld(page)
+  await reads[1].ok(idle)
+  await advance(2000)
+  assert.equal(reads.length, 3)
+  await reads[2].ok(running)
+  await assertCreationHeld(page)
+  await advance(2000)
+  await assertFailureThenNextCreation(page)
+})
+
+test('B06 a first 503 and exhausted retries keep creation protected until manual recovery', async t => {
+  const page = await mount(t)
+  const { reads, writes, click, advance, get } = page
+  await reads[0].ok(idle)
+  await click('backupNow')
+  await writes[0].ok(started)
+  await reads[1].fail(new ApiError('unavailable', 503))
+  await assertCreationHeld(page)
+  for (const delay of [2000, 4000, 8000]) {
+    await advance(delay)
+    await reads.at(-1).fail(new ApiError('unavailable', 503))
+    await assertCreationHeld(page)
+  }
+  await advance(60000)
+  assert.equal(reads.length, 5)
+  assert.equal(get('retry').disabled, false)
+  await assertCreationHeld(page)
+  await click('refresh')
+  await assertFailureThenNextCreation(page)
 })
 
 test('B03 check cancellation reconciles a 409 with the latest listing', async t => {

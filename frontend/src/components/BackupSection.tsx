@@ -115,6 +115,12 @@ export function BackupSection() {
   // ended when the create request answered; the listing reports its phases
   // and how it ends.
   const watchedCreate = useRef<string | null>(null)
+  // A replaced or timed-out GET releases busy before the creation settles.
+  const [creationPending, setCreationPending] = useState(false)
+  const setCreationWatch = (startedAt: string | null) => {
+    watchedCreate.current = startedAt
+    setCreationPending(startedAt !== null)
+  }
 
   const reader = useRef<BackupReader | null>(null)
   const loadStatus = (reason: 'manual' | 'mutation' = 'manual') => reader.current?.refresh(reason)
@@ -358,13 +364,15 @@ export function BackupSection() {
 
   // The request only starts the backup; the gateway writes the archive in
   // the background and the list shows the job's phase, then its record.
-  const createNow = (includeBodies: boolean) =>
-    run('create', async (owner) => {
+  const createNow = (includeBodies: boolean) => {
+    if (watchedCreate.current) return
+    return run('create', async (owner) => {
       const answer = await api<{ create?: { started_at?: string } }>(backupPath(), { method: 'POST', body: JSON.stringify({ include_bodies: includeBodies }) })
       if (reader.current !== owner) return
-      if (answer.create?.started_at) watchedCreate.current = answer.create.started_at
+      if (answer.create?.started_at) setCreationWatch(answer.create.started_at)
       await owner.refresh('mutation')
     })
+  }
 
   // Reports the watched checks that have ended, each with its outcome, and
   // keeps only the ones the listing has not shown ending yet; polling
@@ -435,7 +443,7 @@ export function BackupSection() {
     setStatus(next)
     watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
     watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
-    watchedCreate.current = settleCreate(watchedCreate.current, next)
+    if (watchedCreate.current) setCreationWatch(settleCreate(watchedCreate.current, next))
     setDraft(current => scheduleDraft(next.config, current))
   }
   // Use the latest committed translation and notification callbacks without
@@ -467,6 +475,7 @@ export function BackupSection() {
   // one runs at a time.
   const creating = activeCreation(status?.creations ?? [])
   const creationRunning = creating !== null
+  const createDisabled = locked || creationPending || creationRunning || !status?.configured
   return (
     <>
       <section className="settings-card glass-panel">
@@ -636,11 +645,11 @@ export function BackupSection() {
             <div className="backup-list-head">
               <h4>{t('backupListTitle')}</h4>
               <div className="database-actions">
-                <button type="button" className="button primary" onClick={() => void createNow(true)} disabled={locked || creationRunning || !status.configured}>
+                <button type="button" className="button primary" onClick={() => void createNow(true)} disabled={createDisabled}>
                   {(busy === 'create' || creationRunning) && <LoaderCircle className="spin" size={14} />}
                   {t('backupNow')}
                 </button>
-                <button type="button" className="button secondary" onClick={() => void createNow(false)} disabled={locked || creationRunning || !status.configured}>
+                <button type="button" className="button secondary" onClick={() => void createNow(false)} disabled={createDisabled}>
                   {t('backupNowWithoutBodies')}
                 </button>
                 <button type="button" className="button secondary" onClick={() => setRestoring({ mode: 'import' })} disabled={locked}>
