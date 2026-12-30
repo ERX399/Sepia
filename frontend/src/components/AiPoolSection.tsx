@@ -7,7 +7,12 @@ import { Dropdown } from './Dropdown'
 import type { TranslationKey } from '../i18n'
 import { aiServiceInput, createAiServiceDetection, emptyAiServiceDraft, mapAiPoolService, serviceDraftFrom, validateAiServiceDraft, type AiPoolService, type AiPoolServiceDraft, type ApiAiPoolService } from '../ai-pool'
 
-function ServiceForm({ service, onClose, onSave }: { service: AiPoolService | null; onClose: () => void; onSave: (draft: AiPoolServiceDraft) => Promise<boolean> }) {
+function ServiceForm({ service, onClose, onSave, onRefresh }: {
+  service: AiPoolService | null
+  onClose: () => void
+  onSave: (draft: AiPoolServiceDraft) => Promise<boolean>
+  onRefresh?: () => void
+}) {
   const { notify, providers } = useWorkspace()
   const t = useTranslation()
   const [draft, setDraft] = useState<AiPoolServiceDraft>(() => service ? serviceDraftFrom(service) : { ...emptyAiServiceDraft })
@@ -72,7 +77,12 @@ function ServiceForm({ service, onClose, onSave }: { service: AiPoolService | nu
       <Field label={t('aiServiceConcurrency')} value={draft.concurrency} onChange={(v) => update('concurrency', v)} type="number" hint={t('aiServiceConcurrencyHint')} />
     </div>
     <div className="setting-row"><div><h4>{t('enabled')}</h4><p>{t('aiServiceEnabledHint')}</p></div><div className="setting-control"><Toggle checked={draft.enabled} onChange={() => update('enabled', !draft.enabled)} label={t('enabled')} /></div></div>
-    <DialogActions onClose={onClose} label={t(service ? 'saveChanges' : 'aiServiceAdd')} disabled={busy} />
+    <DialogActions
+      onClose={onClose}
+      label={t(service ? 'saveChanges' : 'aiServiceAdd')}
+      disabled={busy || !!onRefresh}
+      leading={onRefresh && <button type="button" className="button secondary" disabled={busy} onClick={onRefresh}>{t('refresh')}</button>}
+    />
   </form>
 }
 
@@ -82,19 +92,24 @@ export function AiPoolSection() {
   const { notify, providers } = useWorkspace()
   const t = useTranslation()
   const [services, setServices] = useState<ServiceRow[]>([])
-  const [editing, setEditing] = useState<AiPoolService | null>(null)
-  const [formOpen, setFormOpen] = useState(false)
+  const currentServices = useRef(services)
+  const [form, setForm] = useState<number | 'new' | null>(null)
+  const editing = services.find(row => row.id === form) ?? null
   const lifetime = useRef<AbortController | null>(null)
   const latestRead = useRef(0)
   const pending = useRef(new Set<number>())
   const [saving, setSaving] = useState(new Set<number>())
+  const publish = (rows: ServiceRow[]) => {
+    currentServices.current = rows
+    setServices(rows)
+  }
   const load = async () => {
     const signal = lifetime.current?.signal
     if (!signal || signal.aborted) return
     const read = ++latestRead.current
     try {
       const result = await api<{ services: ApiAiPoolService[] }>('/api/v1/ai/pool', { signal, cache: 'no-store' })
-      if (!signal.aborted && read === latestRead.current) setServices(result.services.map(mapAiPoolService))
+      if (!signal.aborted && read === latestRead.current) publish(result.services.map(mapAiPoolService))
     } catch (cause) {
       if (!signal.aborted && read === latestRead.current) notify(cause instanceof Error ? cause.message : String(cause))
     }
@@ -105,35 +120,52 @@ export function AiPoolSection() {
     void load()
     return () => current.abort()
   }, [])
+  // SQLite can reuse a deleted ID. Reject callbacks from older snapshots
+  // even before React commits the new rows.
+  const canWrite = (service: ServiceRow) =>
+    !service.needsRefresh && !pending.current.has(service.id) && currentServices.current.includes(service)
+  const disabled = (service: ServiceRow) => saving.has(service.id) || !!service.needsRefresh
   const edit = (service: ServiceRow) => {
-    if (pending.current.has(service.id) || service.needsRefresh) return
-    setEditing(service)
-    setFormOpen(true)
+    if (canWrite(service)) setForm(service.id)
   }
-  const update = async (service: ServiceRow, draft: AiPoolServiceDraft) => {
+  const write = async (service: ServiceRow, change: AiPoolServiceDraft | 'delete') => {
     const signal = lifetime.current?.signal
     const { id } = service
-    if (!signal || signal.aborted || service.needsRefresh || pending.current.has(id)) return false
-    // Edits and toggles both PUT the whole row. Claim it before React commits
-    // disabled and keep it through readback, even if the form closes.
+    if (!signal || signal.aborted || !canWrite(service)) return false
+    const path = `/api/v1/ai/pool/${id}`
+    const replaceRow = (saved?: ServiceRow) => {
+      publish(currentServices.current.map(row => row.id === id ? saved ?? { ...row, needsRefresh: true } : row))
+    }
+    // Hold the same lock for PUT and DELETE through readback, even if the form closes.
     pending.current.add(id)
     setSaving(new Set(pending.current))
     try {
-      const updated = await api<ApiAiPoolService>(`/api/v1/ai/pool/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify(aiServiceInput(draft)),
-      })
+      let saved: ServiceRow | undefined
+      if (change === 'delete') {
+        await api(path, { method: 'DELETE' })
+      } else {
+        const updated = await api<ApiAiPoolService>(path, {
+          method: 'PUT',
+          body: JSON.stringify(aiServiceInput(change)),
+        })
+        if (updated?.id === id) saved = mapAiPoolService(updated)
+      }
       if (signal.aborted) return false
-      const saved = updated?.id === id ? mapAiPoolService(updated) : { ...service, needsRefresh: true }
-      setServices(current => current.map(row => row.id === id ? saved : row))
+      // A concurrent list read may already show a replacement with the same ID.
+      if (change === 'delete' && currentServices.current.includes(service)) {
+        publish(currentServices.current.filter(row => row !== service))
+      } else {
+        replaceRow(saved)
+      }
       await load()
+      if (change === 'delete' && !signal.aborted) notify(t('aiServiceRemoved'))
       return true
     } catch (cause) {
       if (signal.aborted) return false
       notify(cause instanceof Error ? cause.message : String(cause))
       if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408) return false
       // A lost reply can hide a committed change. Require a fresh snapshot.
-      setServices(current => current.map(row => row.id === id ? { ...row, needsRefresh: true } : row))
+      replaceRow()
       await load()
       return false
     } finally {
@@ -142,35 +174,33 @@ export function AiPoolSection() {
     }
   }
   const save = async (draft: AiPoolServiceDraft) => {
-    if (editing) return update(editing, draft)
+    if (editing) return write(editing, draft)
+    if (form !== 'new') return false
     await api('/api/v1/ai/pool', { method: 'POST', body: JSON.stringify(aiServiceInput(draft)) })
     await load()
     return true
   }
-  const remove = async (service: AiPoolService) => {
-    try { await api(`/api/v1/ai/pool/${service.id}`, { method: 'DELETE' }); await load(); notify(t('aiServiceRemoved')) }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
+  const close = () => setForm(null)
   return <section className="settings-card glass-panel">
-    <div className="settings-card-title"><div><h3>{t('aiPoolServices')}</h3><p>{t('aiPoolServicesDescription')}</p></div><button type="button" className="button secondary" onClick={() => { setEditing(null); setFormOpen(true) }}><Plus size={14} />{t('aiServiceAdd')}</button></div>
+    <div className="settings-card-title"><div><h3>{t('aiPoolServices')}</h3><p>{t('aiPoolServicesDescription')}</p></div><button type="button" className="button secondary" onClick={() => setForm('new')}><Plus size={14} />{t('aiServiceAdd')}</button></div>
     {services.map((service) => <div className="api-key-row" key={service.id}>
       <span className="key-icon"><Bot size={17} /></span>
       <div><strong>{service.name}</strong><span>{service.model} · {service.providerId !== null ? t('aiServiceFromProvider', { name: providers.find((provider) => provider.id === service.providerId)?.name || String(service.providerId) }) : service.endpoint} · {t('aiServiceLimits', { timeout: service.timeoutSeconds, concurrency: service.concurrency })}</span></div>
       <Toggle
         checked={service.enabled}
-        disabled={saving.has(service.id) || !!service.needsRefresh}
-        onChange={() => void update(service, { ...serviceDraftFrom(service), enabled: !service.enabled })}
+        disabled={disabled(service)}
+        onChange={() => void write(service, { ...serviceDraftFrom(service), enabled: !service.enabled })}
         label={t('toggleNamed', { name: service.name })}
       />
       {service.needsRefresh && !saving.has(service.id) && (
         <button type="button" className="icon-button" onClick={() => void load()} aria-label={t('refresh')}><RefreshCw size={15} /></button>
       )}
-      <button type="button" className="icon-button" disabled={saving.has(service.id) || !!service.needsRefresh} onClick={() => edit(service)} aria-label={t('editNamed', { name: service.name })}><Pencil size={15} /></button>
-      <button type="button" className="icon-button danger-icon" onClick={() => void remove(service)} aria-label={t('deleteNamed', { name: service.name })}><Trash2 size={15} /></button>
+      <button type="button" className="icon-button" disabled={disabled(service)} onClick={() => edit(service)} aria-label={t('editNamed', { name: service.name })}><Pencil size={15} /></button>
+      <button type="button" className="icon-button danger-icon" disabled={disabled(service)} onClick={() => void write(service, 'delete')} aria-label={t('deleteNamed', { name: service.name })}><Trash2 size={15} /></button>
     </div>)}
     {services.length === 0 && <div className="empty-state">{t('aiPoolEmpty')}</div>}
-    <Modal open={formOpen} onClose={() => setFormOpen(false)} title={t(editing ? 'aiServiceEdit' : 'aiServiceAdd')} description={t('aiServiceDialogSubtitle')}>
-      <ServiceForm key={editing?.id || 'new'} service={editing} onClose={() => setFormOpen(false)} onSave={save} />
+    <Modal open={form === 'new' || !!editing} onClose={close} title={t(editing ? 'aiServiceEdit' : 'aiServiceAdd')} description={t('aiServiceDialogSubtitle')}>
+      <ServiceForm key={editing?.id ?? 'new'} service={editing} onClose={close} onSave={save} onRefresh={editing?.needsRefresh ? load : undefined} />
     </Modal>
   </section>
 }
