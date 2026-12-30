@@ -17,6 +17,8 @@ pub mod deletion;
 pub mod discovery;
 pub mod events;
 pub mod fingerprint;
+#[cfg(test)]
+mod job_test;
 pub mod key_login;
 pub mod lifecycle;
 pub mod live;

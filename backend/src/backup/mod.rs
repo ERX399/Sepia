@@ -212,6 +212,21 @@ pub struct CheckJob {
     state: Mutex<CheckState>,
     /// Set by the operator; the decrypt reads it between chunks.
     cancel: Arc<AtomicBool>,
+    #[cfg(test)]
+    before_decrypt: crate::job_test::Pause,
+    #[cfg(test)]
+    decrypting: crate::job_test::Pause,
+}
+
+struct CheckWorker(Arc<CheckJob>);
+
+impl Drop for CheckWorker {
+    fn drop(&mut self) {
+        if self.0.is_running() {
+            self.0
+                .end(CheckPhase::Failed, Err("backup check interrupted".into()));
+        }
+    }
 }
 
 /// Which of the two archive checks a job runs.
@@ -334,11 +349,28 @@ impl BackupJobs {
             .cloned()
     }
 
-    /// Tracks `job` as `record`'s newest check, replacing the one before.
-    fn track_check(&self, job: Arc<CheckJob>) -> Arc<CheckJob> {
+    /// Verify and restore preflight share a single slot per record.
+    fn claim_check(&self, job: Arc<CheckJob>) -> (Arc<CheckJob>, bool) {
         let mut jobs = self.0.lock().unwrap();
-        jobs.checks.retain(|known| known.record != job.record);
-        jobs.checks.push(job.clone());
+        if let Some(slot) = jobs
+            .checks
+            .iter_mut()
+            .find(|known| known.record == job.record)
+        {
+            if slot.is_running() {
+                return (slot.clone(), false);
+            }
+            *slot = job.clone();
+        } else {
+            jobs.checks.push(job.clone());
+        }
+        (job, true)
+    }
+
+    #[cfg(test)]
+    fn track_check(&self, job: Arc<CheckJob>) -> Arc<CheckJob> {
+        let (job, created) = self.claim_check(job);
+        assert!(created);
         job
     }
 
@@ -500,6 +532,10 @@ impl CheckJob {
                 ..CheckState::default()
             }),
             cancel: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            before_decrypt: Default::default(),
+            #[cfg(test)]
+            decrypting: Default::default(),
         })
     }
 
@@ -516,13 +552,17 @@ impl CheckJob {
     }
 
     fn end(&self, phase: CheckPhase, outcome: Result<serde_json::Value, String>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.phase = phase;
         state.outcome = Some(outcome);
     }
 
     fn is_running(&self) -> bool {
-        self.state.lock().unwrap().outcome.is_none()
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .outcome
+            .is_none()
     }
 
     /// Stops the check at the next boundary: before an archive is fetched,
@@ -543,7 +583,7 @@ impl CheckJob {
 
     /// The job as the status listing and the check endpoints carry it.
     pub fn snapshot(&self) -> serde_json::Value {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let (result, error) = match &state.outcome {
             Some(Ok(value)) => (value.clone(), serde_json::Value::Null),
             Some(Err(message)) => (
@@ -751,9 +791,46 @@ impl DecryptWatch for CheckJob {
     }
 }
 
-/// A check's decrypt watcher: its check job when the check has one.
-fn watch(job: Option<&Arc<CheckJob>>) -> Option<Arc<dyn DecryptWatch>> {
-    job.map(|job| Arc::clone(job) as Arc<dyn DecryptWatch>)
+/// The blocking writer can outlive the async check. Both hold this watcher,
+/// whose fields drop in order: remove the output before releasing the slot.
+struct CheckOutput {
+    _cleanup: Cleanup,
+    worker: Option<Arc<CheckWorker>>,
+}
+
+impl DecryptWatch for CheckOutput {
+    fn decrypt_progress(&self, bytes_done: u64, bytes_total: u64) {
+        if let Some(worker) = &self.worker {
+            worker.0.decrypt_progress(bytes_done, bytes_total);
+            #[cfg(test)]
+            tokio::runtime::Handle::current()
+                .block_on(crate::job_test::bounded(worker.0.decrypting.wait()));
+        }
+    }
+
+    fn decrypt_cancelled(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| worker.0.is_cancelled())
+    }
+}
+
+async fn decrypt_check(
+    archive: &Path,
+    temp: &Path,
+    phrase: &str,
+    worker: Option<&Arc<CheckWorker>>,
+) -> Result<(ArchiveMetadata, Arc<CheckOutput>), String> {
+    let output = Arc::new(CheckOutput {
+        _cleanup: Cleanup(Some(temp.to_owned())),
+        worker: worker.cloned(),
+    });
+    #[cfg(test)]
+    if let Some(worker) = worker {
+        worker.0.before_decrypt.wait().await;
+    }
+    let metadata = decrypt_on_worker(archive, temp, phrase, Some(output.clone())).await?;
+    Ok((metadata, output))
 }
 
 /// Decrypts an archive on a blocking thread; see [`blocking`]. A watcher
@@ -1993,26 +2070,51 @@ pub fn start_check(
     if let Some(job) = state.backup_jobs.running_check(id) {
         return Ok(job);
     }
-    let directory = &state.data_directory;
+    let job = prepare_check(&state.data_directory, id, kind)?;
+    Ok(start_prepared_check(state, job, recovery_password))
+}
+
+fn prepare_check(directory: &Path, id: &str, kind: CheckKind) -> Result<Arc<CheckJob>, String> {
     list(directory)
         .into_iter()
         .find(|record| record.id == id)
         .ok_or("backup not found")?;
     let archive = directory.join("backups").join(format!("{id}.sepia"));
     let archive_bytes = fs::metadata(&archive).ok().map(|meta| meta.len());
-    let job = CheckJob::new(id, kind, archive_bytes);
-    state.backup_jobs.track_check(job.clone());
-    let (task_state, task_job) = (state.clone(), job.clone());
-    let (id, phrase) = (id.to_string(), recovery_password.to_string());
+    Ok(CheckJob::new(id, kind, archive_bytes))
+}
+
+fn start_prepared_check(
+    state: &crate::server::AppState,
+    job: Arc<CheckJob>,
+    recovery_password: &str,
+) -> Arc<CheckJob> {
+    let (job, created) = state.backup_jobs.claim_check(job);
+    if created {
+        spawn_check(state, &job, recovery_password);
+    }
+    job
+}
+
+fn spawn_check(
+    state: &crate::server::AppState,
+    job: &Arc<CheckJob>,
+    recovery_password: &str,
+) -> JoinHandle<()> {
+    let worker = Arc::new(CheckWorker(job.clone()));
+    let task_state = state.clone();
+    let phrase = recovery_password.to_string();
     tokio::spawn(async move {
+        let task_job = &worker.0;
+        let id = &task_job.record;
         let outcome = match task_job.kind {
             CheckKind::Verify => {
-                verify_archive_checked(&task_state.data_directory, &id, &phrase, Some(&task_job))
+                verify_archive_checked(&task_state.data_directory, id, &phrase, Some(&worker))
                     .await
                     .map(|record| serde_json::to_value(record).expect("a backup record serializes"))
             }
             CheckKind::RestoreCheck => {
-                restore_preflight_checked(&task_state, &id, &phrase, Some(&task_job)).await
+                restore_preflight_checked(&task_state, id, &phrase, Some(&worker)).await
             }
         };
         match outcome {
@@ -2020,8 +2122,7 @@ pub fn start_check(
             Err(message) if message == CANCELLED => task_job.end_cancelled(),
             Err(message) => task_job.end(CheckPhase::Failed, Err(message)),
         }
-    });
-    Ok(job)
+    })
 }
 
 pub async fn restore_preflight(
@@ -2039,8 +2140,9 @@ async fn restore_preflight_checked(
     state: &crate::server::AppState,
     id: &str,
     recovery_password: &str,
-    job: Option<&Arc<CheckJob>>,
+    worker: Option<&Arc<CheckWorker>>,
 ) -> Result<serde_json::Value, String> {
+    let job = worker.map(|worker| &worker.0);
     let directory = &state.data_directory;
     validate_id(id)?;
     let record = list(directory)
@@ -2059,8 +2161,7 @@ async fn restore_preflight_checked(
     let temp = directory
         .join("backups")
         .join(format!(".{id}.restore-check.db"));
-    let guard = Cleanup(Some(temp.clone()));
-    let metadata = decrypt_on_worker(&archive, &temp, recovery_password, watch(job)).await?;
+    let (metadata, guard) = decrypt_check(&archive, &temp, recovery_password, worker).await?;
     if let Some(job) = job {
         job.set_phase(CheckPhase::Checking);
     }
@@ -2250,13 +2351,13 @@ async fn verify_archive_checked(
     directory: &Path,
     id: &str,
     password: &str,
-    job: Option<&Arc<CheckJob>>,
+    worker: Option<&Arc<CheckWorker>>,
 ) -> Result<BackupRecord, String> {
+    let job = worker.map(|worker| &worker.0);
     read_record(directory, id)?;
     let archive = directory.join("backups").join(format!("{id}.sepia"));
     let temp = directory.join("backups").join(format!(".{id}.verify.db"));
-    let guard = Cleanup(Some(temp.clone()));
-    let metadata = decrypt_on_worker(&archive, &temp, password, watch(job)).await?;
+    let (metadata, guard) = decrypt_check(&archive, &temp, password, worker).await?;
     if let Some(job) = job {
         job.set_phase(CheckPhase::Checking);
     }
@@ -2698,6 +2799,135 @@ mod tests {
         assert!(decrypt_archive(&trunc, &d.path().join("trunc-out"), "recovery phrase").is_err());
     }
 
+    async fn wait_for_check(job: &CheckJob) {
+        crate::job_test::bounded(async {
+            while job.is_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn aborted_check_holds_slot_until_decrypt_cleanup() {
+        use crate::job_test::bounded;
+        use CheckKind::{RestoreCheck, Verify};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::job_test::state(dir.path()).await;
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        let id = "20260101T000000Z-0123456789ab";
+        let record = BackupRecord {
+            id: id.into(),
+            ..Default::default()
+        };
+        write_record(dir.path(), &record).unwrap();
+        let source = dir.path().join("source");
+        fs::write(&source, [42; 16]).unwrap();
+        let archive = backups.join(format!("{id}.sepia"));
+        let phrase = hex::encode(rand::random::<[u8; 16]>());
+        encrypt_archive(&source, &archive, &phrase, &[9; KEY_LEN]).unwrap();
+
+        let first = state
+            .backup_jobs
+            .track_check(prepare_check(dir.path(), id, Verify).unwrap());
+        let (writing, resume) = first.decrypting.arm();
+        let task = spawn_check(&state, &first, &phrase);
+        bounded(writing).await.unwrap();
+        task.abort();
+        assert!(bounded(task).await.unwrap_err().is_cancelled());
+        let joined = start_check(&state, id, RestoreCheck, &phrase).unwrap();
+        assert!(Arc::ptr_eq(&joined, &first));
+        resume.send(()).unwrap();
+        wait_for_check(&first).await;
+        assert_eq!(first.snapshot()["phase"], "failed");
+        assert_eq!(first.snapshot()["error"], "backup check interrupted");
+        assert!(!backups.join(format!(".{id}.verify.db")).exists());
+
+        let next = prepare_check(dir.path(), id, RestoreCheck).unwrap();
+        let (writing, resume) = next.decrypting.arm();
+        let next = start_prepared_check(&state, next, &phrase);
+        assert!(!Arc::ptr_eq(&next, &first));
+        bounded(writing).await.unwrap();
+        next.cancel();
+        resume.send(()).unwrap();
+        wait_for_check(&next).await;
+        assert_eq!(next.snapshot()["phase"], "cancelled");
+        assert!(!backups.join(format!(".{id}.restore-check.db")).exists());
+        assert_eq!(fs::read_dir(&backups).unwrap().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn check_claim_shared_by_kind() {
+        use crate::job_test::{bounded, race};
+        use CheckKind::{RestoreCheck, Verify};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::job_test::state(dir.path()).await;
+        let backups = dir.path().join("backups");
+        fs::create_dir(&backups).unwrap();
+        let first = "20260101T000000Z-0123456789ab";
+        let second = "20260102T000000Z-0123456789ab";
+        for id in [first, second] {
+            let record = BackupRecord {
+                id: id.into(),
+                ..Default::default()
+            };
+            write_record(dir.path(), &record).unwrap();
+            // An empty archive fails at the header, before any key derivation.
+            File::create(backups.join(format!("{id}.sepia"))).unwrap();
+        }
+
+        for requests in [
+            [(first, Verify), (first, Verify)],
+            [(first, RestoreCheck), (first, RestoreCheck)],
+            [(first, Verify), (first, RestoreCheck)],
+            [(first, Verify), (second, RestoreCheck)],
+        ] {
+            let callers = state.clone();
+            let results = race(move |i, barrier| {
+                let (id, kind) = requests[i];
+                let candidate = prepare_check(&callers.data_directory, id, kind);
+                barrier.wait();
+                let candidate = candidate.unwrap();
+                let (entered, release) = candidate.before_decrypt.arm();
+                let answer = start_prepared_check(&callers, candidate.clone(), Default::default());
+                (answer, candidate, entered, release)
+            })
+            .await;
+            let same_record = requests[0].0 == requests[1].0;
+            assert_eq!(Arc::ptr_eq(&results[0].0, &results[1].0), same_record);
+            let mut workers = Vec::new();
+            for (answer, candidate, entered, release) in results {
+                let id = &answer.record;
+                let visible = state.backup_jobs.running_check(id).unwrap();
+                assert!(Arc::ptr_eq(&answer, &visible));
+                assert_eq!(answer.snapshot()["kind"], visible.kind.as_str());
+                if Arc::ptr_eq(&candidate, &answer) {
+                    bounded(entered).await.unwrap();
+                    // Stand in for a partial output. The real cleanup guard must remove it.
+                    let path = backups.join(format!(".{id}.{}.db", answer.kind.as_str()));
+                    File::create_new(&path).unwrap();
+                    workers.push((answer, path, release));
+                } else {
+                    drop(candidate);
+                    assert!(bounded(entered).await.is_err());
+                }
+            }
+            assert_eq!(workers.len(), if same_record { 1 } else { 2 });
+            state.backup_jobs.running_check(first).unwrap().cancel();
+            for (job, path, release) in workers {
+                assert_eq!(job.is_cancelled(), job.record == first);
+                release.send(()).unwrap();
+                wait_for_check(&job).await;
+                assert_eq!(job.snapshot()["phase"], "failed");
+                assert_eq!(job.snapshot()["error"], "backup header truncated");
+                assert!(!path.exists());
+            }
+        }
+    }
+
     #[test]
     fn the_status_listing_carries_the_newest_check_of_a_record_only() {
         let jobs = BackupJobs::default();
@@ -2818,6 +3048,7 @@ mod tests {
             .filter(|name| name.starts_with(".out"))
             .collect();
         assert!(left.is_empty(), "no staging file may be left: {left:?}");
+        job.end_cancelled();
 
         // A check nobody cancelled follows the decrypt to the archive's end;
         // the decrypt reports the size it was not told.
