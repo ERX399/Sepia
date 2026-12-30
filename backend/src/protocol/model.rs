@@ -63,6 +63,8 @@ pub enum ContentBlock {
         name: Option<String>,
         /// Ordered text and media, kept together under the originating call.
         content: Vec<ContentBlock>,
+        /// Native Anthropic cache breakpoints indexed by nested content block.
+        anthropic_cache_control: std::collections::BTreeMap<usize, Value>,
         is_error: bool,
     },
     /// Opaque Anthropic thinking blocks are forwarded only to Anthropic peers.

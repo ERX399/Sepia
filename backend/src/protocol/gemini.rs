@@ -375,6 +375,7 @@ pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             content: vec![ContentBlock::Text(content)],
+            anthropic_cache_control: Default::default(),
             is_error: false,
         });
     }

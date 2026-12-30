@@ -1551,7 +1551,7 @@ pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outc
                 ContentBlock::ToolResult { content, .. } => {
                     for part in content {
                         if let ContentBlock::Text(text) = part {
-                            inspection.text(text);
+                            changed |= inspection.text(text);
                         }
                     }
                 }
@@ -2105,6 +2105,7 @@ mod tests {
                     call_id: "call_1".into(),
                     name: None,
                     content: vec![ContentBlock::Text("token=9f8e7d6c5b4a3210".into())],
+                    anthropic_cache_control: Default::default(),
                     is_error: false,
                 }],
             ));
@@ -2156,12 +2157,16 @@ mod tests {
             None,
         )
         .unwrap();
+        // The aggregate may come from an earlier representation of the same
+        // message. Nested-only redaction must still rebuild it.
+        request.messages[0].text = "left@example.comright@example.com".into();
         let outcome = apply(
             &policy_with(Action::Redact),
             &placeholder_key(&[7; 32]),
             &mut request,
         );
         assert_eq!(outcome.decision, Decision::Redact);
+        assert!(request.messages[0].text.is_empty());
         let native = encode_request(Protocol::Anthropic, &request, "m").unwrap();
         let parts = &native["messages"][0]["content"][0]["content"];
         assert!(parts[0]["text"].as_str().unwrap().starts_with("<email_"));

@@ -92,6 +92,7 @@ fn function_tools_and_media_survive_every_provider_mapping() {
                                     call_id: call_id.clone(),
                                     name: None,
                                     content: content.clone(),
+                                    anthropic_cache_control: Default::default(),
                                     is_error: *is_error,
                                 },
                                 block => block.clone(),
@@ -778,6 +779,26 @@ fn anthropic_cache_control_stays_on_the_original_system_message_and_tool_blocks(
     assert_eq!(updated["system"], "Rewritten as a single line");
     assert_eq!(updated["messages"], input["messages"]);
     assert_eq!(updated["tools"], input["tools"]);
+}
+
+#[test]
+fn anthropic_nested_tool_result_cache_control_round_trips() {
+    let marker = json!({"type":"ephemeral"});
+    let input = json!({
+        "model":"alias",
+        "max_tokens":64,
+        "messages":[{"role":"user","content":[{
+            "type":"tool_result",
+            "tool_use_id":"call_1",
+            "content":[{"type":"text","text":"...","cache_control":marker}]
+        }]}]
+    });
+    let request = decode_request(Protocol::Anthropic, input, None).unwrap();
+    let native = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+    assert_eq!(
+        native["messages"][0]["content"][0]["content"],
+        json!([{"type":"text","text":"...","cache_control":marker}])
+    );
 }
 
 #[test]

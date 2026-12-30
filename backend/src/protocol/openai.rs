@@ -301,6 +301,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 content: vec![ContentBlock::Text(tool_result_text(&content))],
+                anthropic_cache_control: Default::default(),
                 is_error: false,
             }];
         }

@@ -100,7 +100,7 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
         }),
         "thinking" | "redacted_thinking" => Ok(ContentBlock::AnthropicThinking(value.clone())),
         "tool_result" => {
-            let content = match part.get("content") {
+            let (content, anthropic_cache_control) = match part.get("content") {
                 Some(Value::Array(parts)) => {
                     let blocks = parts
                         .iter()
@@ -111,22 +111,39 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
                             _ => Err("unsupported_feature: tool_result content block".into()),
                         })
                         .collect::<Result<Vec<_>, String>>()?;
+                    let has_cache_control =
+                        parts.iter().any(|part| part.get("cache_control").is_some());
                     // Keep the existing text-only representation, including for
                     // privacy checks that span multiple adjacent text parts.
-                    if blocks.iter().all(|block| block.as_text().is_some()) {
+                    let content = if blocks.iter().all(|block| block.as_text().is_some())
+                        && !has_cache_control
+                    {
                         vec![ContentBlock::Text(tool_result_text(&blocks))]
                     } else {
                         blocks
-                    }
+                    };
+                    let cache_control = parts
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, part)| {
+                            part.get("cache_control")
+                                .map(|control| (index, control.clone()))
+                        })
+                        .collect();
+                    (content, cache_control)
                 }
-                Some(Value::String(value)) => vec![ContentBlock::text(value)],
-                Some(value) => vec![ContentBlock::text(value.to_string())],
-                None => vec![ContentBlock::text("")],
+                Some(Value::String(value)) => (vec![ContentBlock::text(value)], Default::default()),
+                Some(value) => (
+                    vec![ContentBlock::text(value.to_string())],
+                    Default::default(),
+                ),
+                None => (vec![ContentBlock::text("")], Default::default()),
             };
             Ok(ContentBlock::ToolResult {
                 call_id: text(part.get("tool_use_id"))?,
                 name: None,
                 content,
+                anthropic_cache_control,
                 is_error: part
                     .get("is_error")
                     .and_then(Value::as_bool)
@@ -302,12 +319,26 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
         ContentBlock::ToolResult {
             call_id,
             content,
+            anthropic_cache_control,
             is_error,
             ..
         } => {
             let content = match content.as_slice() {
-                [ContentBlock::Text(text)] => Value::String(text.clone()),
-                _ => Value::Array(content.iter().map(content_block_value).collect()),
+                [ContentBlock::Text(text)] if anthropic_cache_control.is_empty() => {
+                    Value::String(text.clone())
+                }
+                _ => Value::Array(
+                    content
+                        .iter()
+                        .enumerate()
+                        .map(|(index, block)| {
+                            with_cache_control(
+                                content_block_value(block),
+                                anthropic_cache_control.get(&index),
+                            )
+                        })
+                        .collect(),
+                ),
             };
             json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error})
         }
