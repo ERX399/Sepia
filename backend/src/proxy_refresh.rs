@@ -48,6 +48,19 @@ pub struct ProxyRefreshJob {
     finished: watch::Sender<Option<Result<crate::proxy::ProxySubscription, String>>>,
 }
 
+struct RefreshWorker(Arc<ProxyRefreshJob>);
+
+impl Drop for RefreshWorker {
+    fn drop(&mut self) {
+        if self.0.is_running() {
+            self.0.end(
+                "failed",
+                Err("proxy subscription refresh interrupted".into()),
+            );
+        }
+    }
+}
+
 impl ProxyRefreshJob {
     fn new(subscription_id: i64, pool_id: i64) -> Arc<Self> {
         Arc::new(Self {
@@ -65,7 +78,7 @@ impl ProxyRefreshJob {
     }
 
     pub fn snapshot(&self) -> ProxyRefreshSnapshot {
-        let progress = self.progress.lock().unwrap();
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         let (result, error) = match self.finished.borrow().as_ref() {
             Some(Ok(result)) => (Some(result.clone()), None),
             Some(Err(message)) => (None, Some(message.clone())),
@@ -130,7 +143,8 @@ impl ProxyRefreshJob {
     }
 
     fn end(&self, phase: &'static str, outcome: Result<crate::proxy::ProxySubscription, String>) {
-        self.progress.lock().unwrap().phase = phase;
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.phase = phase;
         // `send_replace` keeps the outcome even when nobody is waiting for it.
         self.finished.send_replace(Some(outcome));
     }
@@ -203,14 +217,14 @@ fn start_prepared(
     if !created {
         return job;
     }
+    let worker = RefreshWorker(job.clone());
     let task_state = state.clone();
-    let task_job = job.clone();
     let activity = state.maintenance().track();
     tokio::spawn(async move {
         let _activity = activity;
         let outcome = task_state
             .store
-            .refresh_proxy_subscription(subscription_id, &client, &task_state.keys, Some(&task_job))
+            .refresh_proxy_subscription(subscription_id, &client, &task_state.keys, Some(&worker.0))
             .await;
         // The sentinel is the shared function's word for a cancel before the
         // merge; such a job stored nothing and announces nothing.
@@ -219,7 +233,7 @@ fn start_prepared(
             Err(message) if message == CANCELLED => "cancelled",
             Err(_) => "failed",
         };
-        task_job.end(phase, outcome);
+        worker.0.end(phase, outcome);
         if phase == "done" {
             task_state.events.publish(&["providers", "routes"]);
         }
@@ -376,12 +390,15 @@ mod tests {
         assert!(jobs.get(7).is_none() && jobs.running(7).is_none());
         let (running, created) = jobs.claim(fresh_job());
         assert!(created);
+        let worker = super::RefreshWorker(running.clone());
         jobs.remove(7);
         assert!(jobs.get(7).is_none());
         assert!(running.is_running());
         let (replacement, created) = jobs.claim(fresh_job());
         assert!(created && !Arc::ptr_eq(&running, &replacement));
-        running.end("failed", Err("subscription removed".into()));
+        drop(worker);
+        assert_eq!(running.snapshot().phase, "failed");
+        assert!(running.snapshot().error.is_some());
         assert!(Arc::ptr_eq(&replacement, &jobs.running(7).unwrap()));
     }
 }

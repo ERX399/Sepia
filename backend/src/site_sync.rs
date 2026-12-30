@@ -43,6 +43,16 @@ pub struct SiteSyncJob {
     progress: Mutex<Progress>,
 }
 
+struct SyncWorker(Arc<SiteSyncJob>);
+
+impl Drop for SyncWorker {
+    fn drop(&mut self) {
+        if self.0.is_running() {
+            self.0.end("failed", None, Some("sync_interrupted".into()));
+        }
+    }
+}
+
 impl SiteSyncJob {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -58,7 +68,7 @@ impl SiteSyncJob {
     }
 
     pub fn snapshot(&self) -> SiteSyncSnapshot {
-        let progress = self.progress.lock().unwrap();
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         SiteSyncSnapshot {
             started_at: self.started_at.clone(),
             phase: progress.phase,
@@ -80,7 +90,7 @@ impl SiteSyncJob {
         result: Option<serde_json::Value>,
         error: Option<String>,
     ) {
-        let mut progress = self.progress.lock().unwrap();
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         progress.phase = phase;
         progress.ended = true;
         progress.result = result;
@@ -88,7 +98,11 @@ impl SiteSyncJob {
     }
 
     pub fn is_running(&self) -> bool {
-        !self.progress.lock().unwrap().ended
+        !self
+            .progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ended
     }
 }
 
@@ -114,10 +128,17 @@ impl SiteSyncJobs {
         F: Future<Output = ()> + Send + 'static,
     {
         let (job, created) = self.claim();
-        let answer = job.snapshot();
-        if created {
-            tokio::spawn(run(job));
+        if !created {
+            return job.snapshot();
         }
+        // Cover both constructing the future and dropping it before dispatch.
+        let worker = SyncWorker(job.clone());
+        let answer = job.snapshot();
+        let task = run(job);
+        tokio::spawn(async move {
+            let _worker = worker;
+            task.await;
+        });
         answer
     }
 
@@ -137,6 +158,26 @@ mod tests {
     use serde_json::json;
 
     use super::SiteSyncJobs;
+
+    #[tokio::test]
+    async fn panicking_sync_releases_its_slot() {
+        let jobs = SiteSyncJobs::default();
+        jobs.start(|job| async move {
+            job.set_phase("apply");
+            panic!("interrupted sync");
+        });
+        let first = jobs.get().unwrap();
+        crate::job_test::bounded(async {
+            while first.is_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let snapshot = first.snapshot();
+        assert_eq!(snapshot.phase, "failed");
+        assert_eq!(snapshot.error.as_deref(), Some("sync_interrupted"));
+        assert!(jobs.claim().1);
+    }
 
     #[tokio::test]
     async fn manual_sync_one_owner() {

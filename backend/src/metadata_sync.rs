@@ -114,6 +114,18 @@ pub struct MetadataSyncJob {
     pub(crate) committed: crate::job_test::Pause,
 }
 
+/// Owned by the worker future, even before its first poll. Only this job's
+/// outcome releases its slot, so a later claim cannot be affected.
+struct SyncWorker(Arc<MetadataSyncJob>);
+
+impl Drop for SyncWorker {
+    fn drop(&mut self) {
+        if self.0.is_running() {
+            self.0.end(Err("metadata sync interrupted".into()));
+        }
+    }
+}
+
 impl MetadataSyncJob {
     fn new(sources: Vec<(Source, String)>) -> Arc<Self> {
         Arc::new(Self {
@@ -180,7 +192,7 @@ impl MetadataSyncJob {
     }
 
     pub fn snapshot(&self) -> MetadataSyncSnapshot {
-        let progress = self.progress.lock().unwrap();
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         let (result, error) = match self.finished.borrow().as_ref() {
             Some(Ok(result)) => (Some(result.clone()), None),
             Some(Err(message)) => (None, Some(message.clone())),
@@ -246,7 +258,7 @@ impl MetadataSyncJob {
     }
 
     pub(crate) fn try_cancel(&self) -> bool {
-        let progress = self.progress.lock().unwrap();
+        let progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         if progress.phase != "fetching" {
             return false;
         }
@@ -269,7 +281,7 @@ impl MetadataSyncJob {
     }
 
     fn end(&self, outcome: Result<serde_json::Value, String>) {
-        let mut progress = self.progress.lock().unwrap();
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
         let (phase, outcome) = match outcome {
             Ok(summary) => ("done", Ok(summary)),
             Err(_) if progress.phase == "fetching" && self.is_cancelled() => {
@@ -333,14 +345,14 @@ fn start_configured(
     if !created {
         return job;
     }
+    let worker = SyncWorker(job.clone());
     let task_state = state.clone();
-    let task_job = job.clone();
     tokio::spawn(async move {
-        let outcome = crate::admin::sync_model_metadata_value(&task_state, Some(&task_job))
+        let outcome = crate::admin::sync_model_metadata_value(&task_state, Some(&worker.0))
             .await
             .map_err(|(_, message)| message);
         let applied = outcome.is_ok();
-        task_job.end(outcome);
+        worker.0.end(outcome);
         if applied {
             task_state.events.publish(&["providers", "routes"]);
         }
@@ -361,6 +373,25 @@ mod tests {
             (Source::Primary, "models.dev".into()),
             (Source::OpenRouter, "OpenRouter".into()),
         ])
+    }
+
+    #[tokio::test]
+    async fn unpolled_sync_releases_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::job_test::state(dir.path()).await;
+        // Enter a runtime without driving it, then drop its queued future.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let first = {
+            let _entered = runtime.enter();
+            super::start_sync(&state)
+        };
+        runtime.shutdown_background();
+        assert_eq!(first.snapshot().phase, "failed");
+        assert!(first.snapshot().error.is_some());
+        assert!(state.metadata_sync_jobs.running().is_none());
+        assert!(state.metadata_sync_jobs.claim(job()).1);
     }
 
     #[tokio::test]
