@@ -390,7 +390,6 @@ fn terminal(
     if state.finished {
         return Ok(output);
     }
-    state.finished = true;
     if let Some(usage) = response.get("usage").filter(|usage| !usage.is_null()) {
         if !usage.is_object() {
             return Err("usage must be a JSON object".into());
@@ -413,12 +412,14 @@ fn terminal(
             reasoning_tokens,
         });
     }
+    state.finished = true;
+    state.text = TextState::default();
     output.push(StreamEvent::Stop(reason));
     Ok(output)
 }
 
 // Part indices are local to a Responses output item. Retain only unfinished
-// prefixes, but keep a bounded tombstone for each completed part until EOF.
+// prefixes, but keep a bounded tombstone for each completed part until the terminal event.
 const MAX_TEXT_PARTS: usize = 4096;
 type PartIndex = (usize, usize);
 
@@ -667,6 +668,62 @@ pub fn decode_sse(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn responses_terminal_releases_unfinished_text_and_ignores_late_frames() {
+        for (status, reason) in [
+            ("completed", FinishReason::Stop),
+            ("incomplete", FinishReason::Length),
+        ] {
+            let mut state = crate::protocol::ResponsesState::default();
+            let chunk = "甲".repeat(128 * 1024);
+            for index in 0..3 {
+                let event = json!({"type":"response.output_text.delta",
+                    "output_index":index,"delta":chunk});
+                assert_eq!(
+                    decode_sse(event.as_object().unwrap(), &mut state).unwrap(),
+                    [StreamEvent::Delta(chunk.clone())]
+                );
+            }
+            assert_eq!(state.text.prefix_bytes, 3 * chunk.len());
+            assert_eq!(state.text.parts.len(), 3);
+
+            let mut terminal = json!({"type":format!("response.{status}"),"response":{
+                "status":status,"usage":{"input_tokens":7,"output_tokens":4}
+            }});
+            if status == "incomplete" {
+                terminal["response"]["incomplete_details"] = json!({"reason":"max_output_tokens"});
+            }
+            assert_eq!(
+                decode_sse(terminal.as_object().unwrap(), &mut state).unwrap(),
+                [
+                    StreamEvent::Usage {
+                        input_tokens: 7,
+                        output_tokens: 4,
+                        cached_tokens: 0,
+                        cache_write_tokens: 0,
+                        reasoning_tokens: 0,
+                    },
+                    StreamEvent::Stop(reason),
+                ]
+            );
+            assert_eq!(state.text.prefix_bytes, 0);
+            assert!(state.text.parts.is_empty());
+            for late in [
+                json!({"type":"response.output_text.delta","delta":"late"}),
+                json!({"type":"response.output_text.done","text":"late"}),
+                json!({"type":"response.output_item.done","item":{"type":"message",
+                    "content":[{"type":"output_text","text":"late"}]}}),
+                terminal,
+            ] {
+                assert!(
+                    decode_sse(late.as_object().unwrap(), &mut state)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
 
     #[test]
     fn encodes_inbound_chat_reasoning_effort_as_responses_reasoning() {
