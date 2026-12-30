@@ -1,14 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { Bot, LoaderCircle, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { useDeleteConfirmation } from './DeleteConfirmation'
 import { api } from '../api'
+import { useSettingsList, type ReloadSettingsList } from '../use-settings-list'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
 import type { TranslationKey } from '../i18n'
 import { aiServiceInput, createAiServiceDetection, emptyAiServiceDraft, mapAiPoolService, serviceDraftFrom, validateAiServiceDraft, type AiPoolService, type AiPoolServiceDraft, type ApiAiPoolService } from '../ai-pool'
 
-function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | null; onClose: () => void; onSaved: () => Promise<void> }) {
+function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | null; onClose: () => void; onSaved: ReloadSettingsList }) {
   const { notify, providers } = useWorkspace()
   const t = useTranslation()
   const [draft, setDraft] = useState<AiPoolServiceDraft>(() => service ? serviceDraftFrom(service) : { ...emptyAiServiceDraft })
@@ -16,7 +17,14 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
   const [detectError, setDetectError] = useState('')
   const [detection] = useState(() => createAiServiceDetection(setDetecting, setDetectError))
   const [busy, setBusy] = useState(false)
-  useEffect(() => () => detection.dispose(), [detection])
+  const mounted = useRef(false)
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      detection.dispose()
+    }
+  }, [detection])
   const update = <K extends keyof AiPoolServiceDraft>(key: K, value: AiPoolServiceDraft[K]) => {
     if (key === 'endpoint' || key === 'secret') detection.invalidate()
     setDraft((current) => ({ ...current, [key]: value }))
@@ -51,11 +59,15 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
     setBusy(true)
     try {
       await api(service ? `/api/v1/ai/pool/${service.id}` : '/api/v1/ai/pool', { method: service ? 'PUT' : 'POST', body: JSON.stringify(aiServiceInput(draft)) })
-      await onSaved()
-      notify(t(service ? 'aiServiceUpdated' : 'aiServiceAdded'))
-      onClose()
-    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-    finally { setBusy(false) }
+      await onSaved(() => {
+        if (mounted.current) notify(t(service ? 'aiServiceUpdated' : 'aiServiceAdded'))
+      })
+      if (mounted.current) onClose()
+    } catch (cause) {
+      if (mounted.current) notify(cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
   }
   return <form className="ai-service-form" onSubmit={save}>
     <Field label={t('aiServiceName')} value={draft.name} onChange={(v) => update('name', v)} placeholder="OpenRouter" required />
@@ -80,25 +92,24 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
 export function AiPoolSection() {
   const { notify, providers } = useWorkspace()
   const t = useTranslation()
-  const [services, setServices] = useState<AiPoolService[]>([])
+  const { items: services, load, isMounted } = useSettingsList(
+    async signal => (await api<{ services: ApiAiPoolService[] }>('/api/v1/ai/pool', { signal })).services.map(mapAiPoolService),
+    notify,
+  )
   const [editing, setEditing] = useState<AiPoolService | null>(null)
   const [formOpen, setFormOpen] = useState(false)
-  const load = async () => {
-    try { setServices((await api<{ services: ApiAiPoolService[] }>('/api/v1/ai/pool')).services.map(mapAiPoolService)) }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
-  useEffect(() => { void load() }, [])
   const toggle = async (service: AiPoolService) => {
     try {
       await api(`/api/v1/ai/pool/${service.id}`, { method: 'PUT', body: JSON.stringify(aiServiceInput({ ...serviceDraftFrom(service), enabled: !service.enabled })) })
       await load()
-    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+    } catch (cause) {
+      if (isMounted()) notify(cause instanceof Error ? cause.message : String(cause))
+    }
   }
   const deletion = useDeleteConfirmation()
   const remove = (id: number, name: string) => deletion.request(name, 'aiServiceDeleteWarning', async () => {
     await api(`/api/v1/ai/pool/${id}`, { method: 'DELETE' })
-    await load()
-    notify(t('aiServiceRemoved'))
+    await load(() => notify(t('aiServiceRemoved')))
   })
   return <section className="settings-card glass-panel">
     <div className="settings-card-title"><div><h3>{t('aiPoolServices')}</h3><p>{t('aiPoolServicesDescription')}</p></div><button type="button" className="button secondary" onClick={() => { setEditing(null); setFormOpen(true) }}><Plus size={14} />{t('aiServiceAdd')}</button></div>

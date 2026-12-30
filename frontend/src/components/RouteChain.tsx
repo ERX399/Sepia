@@ -13,12 +13,12 @@ import { formatRequestDateTime } from '../analytics'
 import {
   moveRouteCandidate,
   removeRouteCandidate,
-  reorderRouteCandidates,
   routeDisplayCandidates,
 } from '../route-display'
 import { api, mapAttempt, type ApiAttempt } from '../api'
 import { ProviderCell, StatusBadge, StatusText } from './UI'
 import { strategyLabelKey } from '../route-strategy'
+import { useRouteCandidateDrag } from '../use-route-candidate-drag'
 import type { RouteEdit } from '../route-persist'
 
 export function RouteChain({
@@ -41,6 +41,7 @@ export function RouteChain({
   // Inline editing (delete + drag reorder) is opt-in: the Routing detail passes
   // canEdit + onPersist; any other caller keeps the read-only preview.
   const editable = canEdit && !!onPersist
+  const drag = useRouteCandidateDrag([route], canEdit ? onPersist : undefined)
   const [dragOverId, setDragOverId] = useState<string | null>(null)
   const [attempts, setAttempts] = useState<{ requestId: string; records: AttemptRecord[] } | null>(
     null,
@@ -144,10 +145,13 @@ export function RouteChain({
               draggable={editable}
               onDragStart={
                 editable
-                  ? (event) => event.dataTransfer.setData('text/plain', candidate.id)
+                  ? (event) => drag.start(event, route, candidate)
                   : undefined
               }
-              onDragEnd={editable ? () => setDragOverId(null) : undefined}
+              onDragEnd={editable ? () => {
+                drag.end()
+                setDragOverId(null)
+              } : undefined}
               onDragOver={
                 editable
                   ? (event) => {
@@ -164,10 +168,8 @@ export function RouteChain({
               onDrop={
                 editable
                   ? (event) => {
-                      event.preventDefault()
                       setDragOverId(null)
-                      const sourceId = event.dataTransfer.getData('text/plain')
-                      editCandidates((list) => reorderRouteCandidates(list, sourceId, candidate.id))
+                      drag.drop(event, route, candidate)
                     }
                   : undefined
               }
