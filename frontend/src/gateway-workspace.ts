@@ -64,6 +64,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   }, [loginScope])
   const [keySession, setKeySession] = useState<KeyPanelData | null>(null)
   const [keyRestoreNotice, setKeyRestoreNotice] = useState<KeyRestoreNotice | null>(null)
+  const endSession = useCallback(() => {
+    // Retire queued and in-flight reads before they can restore ready state.
+    ++sequence.current
+    setKeyRestoreNotice(null)
+    setAuth(captureSession(null))
+    setStatus('login')
+    void readCache.clear()
+  }, [captureSession])
   const [data, setData] = useState<WorkspaceData>(() => ({
     providers: [],
     routes: [],
@@ -113,10 +121,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         // Only an expired session changes the gate. Background failures keep
         // the last good data instead of dropping the console offline.
         if (cause instanceof ApiError && cause.status === 401) {
-          setAuth(captureSession(null))
-          setStatus('login')
-          // The session is gone: the answers cached for it must not outlive it.
-          void readCache.clear()
+          endSession()
           throw cause
         }
         if (background) throw cause
@@ -125,7 +130,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         throw cause
       }
     })
-  }, [captureSession])
+  }, [endSession])
   const providersRef = useRef(data.providers)
   providersRef.current = data.providers
   const refreshRef = useRef(refresh)
@@ -281,13 +286,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   }, [finishLogin])
   const logout = useCallback(async () => {
     await api('/api/v1/auth/logout', { method: 'POST' })
-    ++sequence.current
-    setKeyRestoreNotice(null)
-    setAuth(captureSession(null))
-    setStatus('login')
-    // Cached answers belong to the session that read them.
-    void readCache.clear()
-  }, [captureSession])
+    endSession()
+  }, [endSession])
   // A client key signs in with the key itself: no console session is made.
   // `keySessionEpoch` invalidates a panel read that was still on its way when
   // the key session changed: a refresh that lands after a sign-out must not
@@ -378,9 +378,12 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         // without letting a slow probe block recovery or a 5xx close the gate.
         probe = new AbortController()
         const { signal } = probe
+        const current = sequence.current
         void api('/api/v1/auth/session', { signal }).catch((cause) => {
-          if (!signal.aborted && active() && cause instanceof ApiError && cause.status === 401) {
-            void checkGateway().catch(() => {})
+          if (signal.aborted || !active() || current !== sequence.current) return
+          if (cause instanceof ApiError && cause.status === 401) {
+            clearTimeout(retry)
+            endSession()
           }
         })
       }
@@ -403,7 +406,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       source?.close()
       live.cancel()
     }
-  }, [capturedEpoch, checkGateway, live, liveSession])
+  }, [capturedEpoch, endSession, live, liveSession])
 
   const setSettings = useCallback((update: React.SetStateAction<Settings>) => {
     setData((current) => {

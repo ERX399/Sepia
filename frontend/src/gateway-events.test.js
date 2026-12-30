@@ -27,18 +27,20 @@ async function mount(t) {
     removeEventListener: (_, fn) => listeners.delete(fn),
   }
   const reads = []
-  const gateway = { expired: false }
+  const gateway = { expired: false, responses: {}, authReads: [] }
   const api = async (path, options) => {
+    gateway.authReads.push(path)
     if (path.endsWith('/session')) {
       if (gateway.probe && options?.signal) return gateway.probe(options.signal)
       if (gateway.expired) throw new ApiError('expired', 401)
-      return { username: 'operator' }
+      return gateway.session ?? { username: 'operator' }
     }
-    return { initialized: true }
+    return gateway.status ?? { initialized: true }
   }
   const fetch = async url => {
     const part = url.split('/').pop().split('?')[0]
     reads.push(part)
+    if (gateway.responses[part]) return gateway.responses[part]
     return Response.json(({ version: { version: '1' }, 'model-groups': { groups: [] }, settings: {}, analytics: {} })[part] ?? [])
   }
   const { useGatewayWorkspace } = loadModule('./gateway-workspace.ts', {
@@ -53,6 +55,7 @@ async function mount(t) {
   assert.equal(probe.current().status, 'ready')
   assert.equal(sources.length, 1)
   reads.length = 0
+  gateway.authReads.length = 0
   return {
     ...probe, sources, document, listeners, reads, gateway,
     tick: ms => act(async () => t.mock.timers.tick(ms)),
@@ -125,16 +128,59 @@ test('transient and delayed session checks cannot stall recovery or expire a suc
   await tick(2000)
   assert.equal(sources.length, 3)
   assert.ok(signal.aborted)
+  const revision = current().providersRevision
+  sources[2].onopen()
+  await tick(400)
+  assert.equal(current().providersRevision, revision + 1)
   gateway.expired = true
   await act(async () => pending.reject(new ApiError('expired', 401)))
   assert.equal(current().status, 'ready')
+  assert.equal(sources[2].closed, undefined)
 })
 
-test('a confirmed expired session retires the stream before retry', async t => {
+test('a newer session check supersedes a pending probe even before reconnect', async t => {
+  const { sources, tick, gateway, current } = await mount(t)
+  const pending = Promise.withResolvers()
+  gateway.probe = () => pending.promise
+  sources[0].fail()
+  await act(async () => { await current().checkGateway() })
+  await act(async () => pending.reject(new ApiError('expired', 401)))
+  await tick(1000)
+  assert.equal(current().status, 'ready')
+  assert.equal(sources.length, 2)
+})
+
+test('a probe 401 retires the stream without a second session read that could outlive backoff', async t => {
+  const { sources, tick, gateway, current } = await mount(t)
+  const recheck = Promise.withResolvers()
+  gateway.session = recheck.promise
+  gateway.probe = async () => { throw new ApiError('expired', 401) }
+  await act(async () => sources[0].fail())
+  await tick(1000)
+  assert.deepEqual(gateway.authReads, ['/api/v1/auth/session'])
+  assert.equal(sources.length, 1)
+  assert.equal(current().status, 'login')
+  await act(async () => recheck.resolve({ username: 'operator' }))
+  assert.equal(current().session, null)
+})
+
+test('expiry ignores a stalled public status read and retires in-flight workspace reads', async t => {
   const { sources, tick, gateway, current, listeners } = await mount(t)
+  const revision = current().providersRevision
+  const providers = Promise.withResolvers()
+  gateway.responses.providers = providers.promise
+  const refresh = current().refresh(undefined, ['providers'], { background: true })
+  await tick(0)
+  gateway.status = Promise.withResolvers().promise
   gateway.expired = true
   await act(async () => sources[0].fail())
+  assert.equal(current().status, 'login')
+  await act(async () => {
+    providers.resolve(Response.json([]))
+    await refresh
+  })
   await tick(60000)
+  assert.equal(current().providersRevision, revision)
   assert.equal(current().status, 'login')
   assert.equal(sources.length, 1)
   assert.equal(listeners.size, 0)
