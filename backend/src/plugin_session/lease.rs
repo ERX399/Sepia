@@ -102,7 +102,7 @@ mod tests {
     fn lease_has_an_absolute_half_open_window_and_fails_closed_on_invalid_records() {
         let input = uuid::Uuid::new_v4().to_string();
         let now = DateTime::UNIX_EPOCH;
-        assert!(SessionLeaseV1::issue(DateTime::MAX_UTC, None, &input).is_err());
+        assert!(SessionLeaseV1::issue(DateTime::<Utc>::MAX_UTC, None, &input).is_err());
         let mut lease = SessionLeaseV1::issue(now, None, &input).unwrap();
         let decode =
             |lease: &SessionLeaseV1| SessionLeaseV1::decode(&serde_json::to_string(lease).unwrap());
