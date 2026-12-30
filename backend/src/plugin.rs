@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 use tokio::time::{Duration, Instant};
 use wasmtime::{Caller, Engine, Extern, Linker, Module, Store as WasmStore, StoreLimits};
 
@@ -1826,8 +1827,25 @@ fn rewrite_module_specifiers(
     (output, true)
 }
 
+// stderr may block indefinitely. Share one writer across runtimes, outside
+// Tokio's blocking pool. Each queued message is already bounded by MAX_IO_BYTES.
+static PLUGIN_LOGS: std::sync::LazyLock<mpsc::Sender<String>> = std::sync::LazyLock::new(|| {
+    use std::io::Write;
+    let (sender, mut receiver) = mpsc::channel::<String>(16);
+    // A failed spawn disconnects the queue and leaves plugins usable.
+    let _ = std::thread::Builder::new()
+        .name("plugin-logs".into())
+        .spawn(move || {
+            while let Some(line) = receiver.blocking_recv() {
+                let _ = writeln!(std::io::stderr(), "{line}");
+            }
+        });
+    sender
+});
+
 pub struct PluginRuntime {
     engine: Engine,
+    logs: mpsc::Sender<String>,
     modules: HashMap<String, Module>,
     pub(crate) sessions: HashMap<String, Arc<crate::plugin_session::Hub>>,
 }
@@ -1840,6 +1858,7 @@ impl PluginRuntime {
         let engine = Engine::new(&config).map_err(|e| e.to_string())?;
         Ok(Self {
             engine,
+            logs: PLUGIN_LOGS.clone(),
             modules: HashMap::new(),
             sessions: HashMap::new(),
         })
@@ -2003,7 +2022,7 @@ impl PluginRuntime {
             plugin_id,
             manifest,
             input: input_bytes,
-            logs: Vec::new(),
+            logs: self.logs.clone(),
             limits: wasmtime::StoreLimitsBuilder::new().build(),
             runtime: tokio::runtime::Handle::current(),
             admin,
@@ -2073,9 +2092,6 @@ impl PluginRuntime {
                 .ok_or("plugin output out of bounds")?;
             let value: Value =
                 serde_json::from_slice(slice).map_err(|e| format!("plugin output json: {e}"))?;
-            for line in &wasm_store.data().logs {
-                tracing_log(&wasm_store.data().plugin_id, line);
-            }
             deadline.check()?;
             Ok(value)
         });
@@ -2089,9 +2105,6 @@ impl PluginRuntime {
             }
         }
     }
-}
-fn tracing_log(plugin_id: &str, line: &str) {
-    eprintln!("[plugin {plugin_id}] {line}");
 }
 fn write_input(
     wasm_store: &mut WasmStore<HostState>,
@@ -2145,7 +2158,7 @@ struct HostState {
     plugin_id: String,
     manifest: Manifest,
     input: Vec<u8>,
-    logs: Vec<String>,
+    logs: mpsc::Sender<String>,
     limits: StoreLimits,
     runtime: tokio::runtime::Handle,
     admin: Option<AdminContext>,
@@ -2248,6 +2261,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
     let session = state.session.clone();
     let session_write = state.session_write;
     let admin = state.admin.clone();
+    let logs = state.logs.clone();
     let dispatch = async move {
         if capability.starts_with("session.") {
             let hub = session.ok_or("permission session not granted or plugin inactive")?;
@@ -2269,6 +2283,7 @@ fn host_call(mut caller: Caller<'_, HostState>, ptr: i32, len: i32) -> wasmtime:
                 &http,
                 &plugin_id,
                 &manifest,
+                &logs,
                 capability,
                 payload,
                 connect_fault.as_deref(),
@@ -2310,6 +2325,7 @@ async fn dispatch_capability(
     http: &reqwest::Client,
     plugin_id: &str,
     manifest: &Manifest,
+    logs: &mpsc::Sender<String>,
     capability: &str,
     payload: Value,
     connect_fault: Option<&std::sync::atomic::AtomicBool>,
@@ -2376,8 +2392,12 @@ async fn dispatch_capability(
             Ok(json!({}))
         }
         "log.write" => {
-            let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
-            eprintln!("[plugin {plugin_id}] {message}");
+            // Best effort: drop new lines on saturation without waiting or
+            // allocating another copy of the guest message.
+            if let Ok(slot) = logs.try_reserve() {
+                let message = payload.get("message").and_then(Value::as_str).unwrap_or("");
+                slot.send(format!("[plugin {plugin_id}] {message}"));
+            }
             Ok(json!({}))
         }
         "http.request" => host_http(http, manifest, payload, connect_fault, proxy_health).await,
@@ -3438,6 +3458,53 @@ mod tests {
         ))
         .unwrap();
         Module::new(&runtime.engine, wasm).unwrap()
+    }
+
+    #[test]
+    fn stalled_log_receiver_does_not_hold_the_only_worker() {
+        single_worker().block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::connect(&directory.path().join("logs.db"))
+                .await
+                .unwrap();
+            let mut runtime = PluginRuntime::new().unwrap();
+            let (sender, mut receiver) = mpsc::channel(1);
+            runtime.logs = sender;
+            let mut record = ui_record("index.html", &[]);
+            record.manifest.permissions = vec!["log".into()];
+            record.manifest.timeout_ms = 500;
+            // The guest calls twice. Leave the first message queued until a
+            // second blocking job has run on the same worker.
+            let guest = calling_guest(
+                &runtime,
+                json!({
+                    "capability": "log.write", "payload": {"message": "ready"}
+                }),
+            );
+            let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let result = runtime
+                    .invoke_using_module(
+                        &store,
+                        &KeyStore::testing(),
+                        &reqwest::Client::new(),
+                        &record,
+                        guest,
+                        "http.rpc",
+                        Value::Null,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await;
+                tokio::task::spawn_blocking(|| ()).await.unwrap();
+                result
+            })
+            .await;
+            let line = receiver.try_recv();
+            drop(receiver);
+            assert_eq!(result.unwrap().unwrap(), json!({"ok":true, "result":{}}));
+            assert_eq!(line.unwrap(), format!("[plugin {}] ready", record.id));
+        });
     }
 
     #[test]
