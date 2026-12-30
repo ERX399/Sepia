@@ -6,7 +6,7 @@ import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import * as jsx from 'react/jsx-runtime'
 import ts from 'typescript'
-import { providerInput } from './api.ts'
+import { needsEndpointEdit, providerInput } from './api.ts'
 import * as fetchModels from './fetch-models.ts'
 import * as drafts from './key-drafts.ts'
 import * as rewrite from './rewrite.ts'
@@ -51,7 +51,7 @@ async function mount(t, provider = existing()) {
   const workspace = { channelGroups: [], plugins: [], notify: (message) => notices.push(message) }
   let setRuns
   const modules = {
-    react: React, 'react/jsx-runtime': jsx, '../api': { api }, '../rewrite': rewrite,
+    react: React, 'react/jsx-runtime': jsx, '../api': { api, needsEndpointEdit }, '../rewrite': rewrite,
     '../fetch-models': {
       ...fetchModels,
       createProbeSession(onChange, onError) {
