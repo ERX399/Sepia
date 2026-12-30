@@ -5,8 +5,117 @@ use aes_gcm::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use sha2::{Digest, Sha256};
-use std::path::{Path, PathBuf};
+use crate::private_file::{PrivateFile, open_private};
+use std::{
+    io::{self, ErrorKind, Read, Write},
+    path::{Path, PathBuf},
+};
 use zeroize::Zeroizing;
+
+#[cfg(test)]
+mod publication_tests;
+
+fn read_existing(path: &Path) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let mut file = match open_private(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+fn stage(path: &Path, mut candidate: impl FnMut() -> String) -> io::Result<PrivateFile> {
+    for _ in 0..16 {
+        let temporary = path.with_file_name(format!(".master-{}.tmp", candidate()));
+        match PrivateFile::create(&temporary) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            result => return result,
+        }
+    }
+    Err(io::Error::other("private staging name unavailable"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_STAGE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn fail_at(stage: &str) -> io::Result<()> {
+    if FAIL_STAGE.get() == Some(stage) {
+        FAIL_STAGE.set(None);
+        return Err(io::Error::other("injected storage failure"));
+    }
+    Ok(())
+}
+
+fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(parent)?
+            .sync_all()?;
+    }
+    #[cfg(windows)]
+    let _ = path;
+    Ok(())
+}
+
+/// A hard link is the only commit point. Never fall back to replacing the
+/// destination, even on a filesystem with no hard-link support.
+fn publish(mut staged: PrivateFile, path: &Path) -> io::Result<bool> {
+    #[cfg(test)]
+    fail_at("file sync")?;
+    staged.writer().sync_all()?;
+    staged.close();
+    staged.verify()?;
+    #[cfg(test)]
+    fail_at("link")?;
+    match std::fs::hard_link(staged.path(), path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            staged.remove()?;
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    }
+    let mut finish = || -> io::Result<()> {
+        staged.verify_at(path)?;
+        #[cfg(test)]
+        fail_at("first directory sync")?;
+        sync_parent(path)?;
+        #[cfg(test)]
+        fail_at("unlink")?;
+        staged.remove()?;
+        #[cfg(test)]
+        fail_at("last directory sync")?;
+        sync_parent(path)
+    };
+    finish().map_err(|e| io::Error::other(format!("master key published, finalization failed: {e}")))?;
+    Ok(true)
+}
+
+fn load_or_publish(path: &Path) -> io::Result<Zeroizing<Vec<u8>>> {
+    if let Some(bytes) = read_existing(path)? {
+        return Ok(bytes);
+    }
+    let mut staged = stage(path, || uuid::Uuid::new_v4().simple().to_string())?;
+    {
+        let mut master = Zeroizing::new([0; 32]);
+        OsRng.fill_bytes(&mut *master);
+        let encoded = Zeroizing::new(BASE64.encode(&*master));
+        staged.writer().write_all(encoded.as_bytes())?;
+    }
+    publish(staged, path)?;
+    // Re-open the winner even if we won. A vanished or invalid winner is
+    // an error, never an invitation to try another initialization.
+    read_existing(path)?.ok_or_else(|| io::Error::other("published master key disappeared"))
+}
 
 #[derive(Clone)]
 pub struct KeyStore {
@@ -22,25 +131,11 @@ impl KeyStore {
         Self::from_master([7; 32])
     }
     pub fn at(path: &Path) -> Result<Self, String> {
-        if std::fs::exists(path).map_err(|e| e.to_string())? {
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            let decoded = BASE64.decode(bytes).map_err(|e| e.to_string())?;
-            return Ok(Self::from_master(
-                decoded
-                    .try_into()
-                    .map_err(|_| "invalid master key".to_string())?,
-            ));
-        }
-        let mut master = [0; 32];
-        OsRng.fill_bytes(&mut master);
-        std::fs::write(path, BASE64.encode(master)).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(Self::from_master(master))
+        let bytes = load_or_publish(path).map_err(|e| e.to_string())?;
+        let decoded = BASE64.decode(&*bytes).map_err(|e| e.to_string())?;
+        Ok(Self::from_master(
+            decoded.try_into().map_err(|_| "invalid master key".to_string())?,
+        ))
     }
     pub fn production(data_directory: &Path) -> Result<Self, String> {
         Self::from_keyring(
@@ -105,8 +200,8 @@ impl KeyStore {
             return Self::production_with_override(Some(encoded), directory);
         }
         let path = directory.join("master-key");
-        let encoded = if path.is_file() {
-            std::fs::read_to_string(path).map_err(|error| error.to_string())?
+        let encoded = if let Some(bytes) = read_existing(&path).map_err(|e| e.to_string())? {
+            std::str::from_utf8(&bytes).map_err(|_| "invalid master key")?.to_owned()
         } else {
             keyring::Entry::new("dev.sepia.gateway", "master-key")
                 .map_err(|error| error.to_string())?
