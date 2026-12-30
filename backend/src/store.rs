@@ -3893,23 +3893,27 @@ impl Store {
     }
     pub async fn plugin_records(&self) -> Result<Vec<PluginRecord>, String> {
         let rows = sqlx::query("SELECT id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at FROM plugins ORDER BY id").fetch_all(&self.pool).await.map_err(|e| e.to_string())?;
+        let column_error = |e: sqlx::Error| e.to_string();
         rows.into_iter()
             .map(|row| {
                 Ok(PluginRecord {
-                    id: row.get("id"),
-                    name: row.get("name"),
-                    version: row.get("version"),
-                    enabled: row.get("enabled"),
-                    status: row.get("status"),
-                    manifest: serde_json::from_str(row.get("manifest"))
+                    id: row.try_get("id").map_err(column_error)?,
+                    name: row.try_get("name").map_err(column_error)?,
+                    version: row.try_get("version").map_err(column_error)?,
+                    enabled: row.try_get("enabled").map_err(column_error)?,
+                    status: row.try_get("status").map_err(column_error)?,
+                    manifest: serde_json::from_str(row.try_get("manifest").map_err(column_error)?)
                         .map_err(|e| e.to_string())?,
-                    config: serde_json::from_str(row.get("config")).map_err(|e| e.to_string())?,
-                    wasm: row.get("wasm"),
-                    ui_bundle: serde_json::from_str(row.get("ui_bundle"))
+                    config: serde_json::from_str(row.try_get("config").map_err(column_error)?)
                         .map_err(|e| e.to_string())?,
-                    sha256: row.get("sha256"),
-                    installed_at: row.get("installed_at"),
-                    updated_at: row.get("updated_at"),
+                    wasm: row.try_get("wasm").map_err(column_error)?,
+                    ui_bundle: serde_json::from_str(
+                        row.try_get("ui_bundle").map_err(column_error)?,
+                    )
+                    .map_err(|e| e.to_string())?,
+                    sha256: row.try_get("sha256").map_err(column_error)?,
+                    installed_at: row.try_get("installed_at").map_err(column_error)?,
+                    updated_at: row.try_get("updated_at").map_err(column_error)?,
                 })
             })
             .collect()

@@ -3,10 +3,11 @@ use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
     rewrite::{HeaderRule, ParamReplaceRule, RewriteConfig},
     server::{AppState, app},
+    snapshot::Snapshots,
 };
 use serde_json::json;
 use sqlx::SqlitePool;
-use std::{net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
@@ -23,6 +24,7 @@ const LIMIT: Duration = Duration::from_secs(10);
 struct Gateway {
     _dir: tempfile::TempDir,
     store: Store,
+    snapshots: Arc<Snapshots>,
     db: SqlitePool,
     pool: i64,
     addr: SocketAddr,
@@ -114,6 +116,7 @@ impl Gateway {
             .unwrap()
             .plaintext;
         let state = AppState::for_testing(store.clone()).await;
+        let snapshots = state.snapshots.clone();
         let listener = listen().await;
         let addr = listener.local_addr().unwrap();
         tokio::spawn(
@@ -126,6 +129,7 @@ impl Gateway {
         Self {
             _dir: dir,
             store,
+            snapshots,
             db,
             pool,
             addr,
@@ -377,6 +381,55 @@ async fn socks_resolves_locally_only_for_socks5() {
             stream
         })
         .await;
+    }
+}
+
+#[tokio::test]
+async fn only_a_timeout_during_proxy_connect_cools_the_node() {
+    for (scheme, cancel) in [("http", false), ("https", true), ("https", false)] {
+        let gateway = Gateway::new("upstream.invalid:8080", true, true).await;
+        gateway
+            .store
+            .set_setting("connect_timeout_seconds", &json!(1))
+            .await
+            .unwrap();
+        gateway.snapshots.refresh(&gateway.store).await.unwrap();
+        let proxy = listen().await;
+        let id = gateway.add_proxy(&proxy, scheme).await;
+        let mut ws = gateway.open(PATHS[0]).await.unwrap();
+        timeout(LIMIT, async {
+            let (mut socket, _) = proxy.accept().await.unwrap();
+            // Stall the proxy's TLS handshake or the reply to CONNECT.
+            let first = socket.read_u8().await.unwrap();
+            assert_eq!(first, if scheme == "https" { 0x16 } else { b'C' });
+            if cancel {
+                ws.close(None).await.unwrap();
+            }
+            let _ = ws.next().await;
+        })
+        .await
+        .unwrap();
+        let reason: String = sqlx::query_scalar("SELECT close_reason FROM realtime_sessions")
+            .fetch_one(&gateway.db)
+            .await
+            .unwrap();
+        assert_eq!(
+            reason,
+            if cancel {
+                "client_disconnected_during_handshake"
+            } else {
+                "upstream_handshake_timeout"
+            }
+        );
+        let health = gateway.store.proxy_health(gateway.pool).await.unwrap();
+        if scheme == "https" && !cancel {
+            assert_eq!(health[&id].consecutive_failures, 1);
+            assert!(health[&id].cooldown_until.is_some());
+            assert!(matches!(gateway.open(PATHS[1]).await, Err(503)));
+        } else {
+            assert!(health.is_empty());
+        }
+        assert_eq!(gateway.counts().await, (1, 1, 0));
     }
 }
 

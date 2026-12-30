@@ -430,6 +430,7 @@ async fn run_session(
                 }
             }
             _ = &mut deadline => {
+                egress.record_connect_timeout(&state.store).await;
                 finish_session(&state.store, &summary, guard, "upstream_handshake_timeout").await;
                 return;
             }

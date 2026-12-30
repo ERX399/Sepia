@@ -13,7 +13,11 @@ use hyper_util::{
     },
     rt::TokioIo,
 };
-use std::{io, sync::Arc, time::Instant};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
 use tokio::net::TcpStream;
 use tokio_rustls::{
     TlsConnector,
@@ -33,6 +37,7 @@ pub(super) enum Egress {
 pub(super) struct ProxyPlan {
     proxy: Intercept,
     target: Uri,
+    connecting_since: Arc<Mutex<Option<Instant>>>,
     entry_id: i64,
     fail_threshold: i64,
     cooldown_seconds: i64,
@@ -69,20 +74,30 @@ impl Egress {
         Ok(Self::Via(Box::new(ProxyPlan {
             proxy,
             target,
+            connecting_since: Default::default(),
             entry_id: node.entry_id,
             fail_threshold: node.fail_threshold,
             cooldown_seconds: node.cooldown_seconds,
         })))
     }
 
+    pub(super) async fn record_connect_timeout(&self, store: &Store) {
+        if let Self::Via(plan) = self {
+            let started = plan.connecting_since.lock().unwrap().take();
+            if let Some(started) = started {
+                plan.record_outcome(store, started, false).await;
+            }
+        }
+    }
+
     pub(super) async fn connect_upstream(
-        self,
+        &self,
         store: &Store,
         request: Request,
     ) -> Result<impl Stream<Item = Result<Message, Error>> + Sink<Message, Error = Error> + Unpin, ()>
     {
         let tls = if request.uri().scheme_str() == Some("wss")
-            || matches!(&self, Self::Via(plan) if plan.proxy.uri().scheme_str() == Some("https"))
+            || matches!(self, Self::Via(plan) if plan.proxy.uri().scheme_str() == Some("https"))
         {
             Some(
                 tokio::task::spawn_blocking(tls_config)
@@ -104,16 +119,7 @@ impl Egress {
                 // Once CONNECT/SOCKS succeeds, a target TLS or upgrade failure
                 // says nothing about the node. Cancellation never reaches here.
                 if !matches!(tunnel, Err(TunnelFailure::Unattributed)) {
-                    let _ = store
-                        .record_proxy_outcome(
-                            plan.entry_id,
-                            tunnel.is_ok(),
-                            started.elapsed().as_millis() as i64,
-                            "realtime proxy connection failed",
-                            plan.fail_threshold,
-                            plan.cooldown_seconds,
-                        )
-                        .await;
+                    plan.record_outcome(store, started, tunnel.is_ok()).await;
                 }
                 client_async_tls_with_config(request, tunnel.map_err(|_| ())?, None, connector)
                     .await
@@ -145,7 +151,32 @@ enum TunnelFailure {
     Unattributed,
 }
 
+// Only the inner connector is unambiguously talking to the proxy. Clear the
+// marker before CONNECT/SOCKS negotiation or any health write can block.
+async fn track_proxy_connect<F: Future>(
+    since: Arc<Mutex<Option<Instant>>>,
+    connect: F,
+) -> F::Output {
+    *since.lock().unwrap() = Some(Instant::now());
+    let result = connect.await;
+    *since.lock().unwrap() = None;
+    result
+}
+
 impl ProxyPlan {
+    async fn record_outcome(&self, store: &Store, started: Instant, success: bool) {
+        let _ = store
+            .record_proxy_outcome(
+                self.entry_id,
+                success,
+                started.elapsed().as_millis() as i64,
+                "realtime proxy connection failed",
+                self.fail_threshold,
+                self.cooldown_seconds,
+            )
+            .await;
+    }
+
     async fn tunnel(
         &self,
         tls: Option<Arc<ClientConfig>>,
@@ -173,7 +204,8 @@ impl ProxyPlan {
                 };
                 Ok::<_, io::Error>(TokioIo::new(stream))
             }
-        });
+        })
+        .map_future(|connect| track_proxy_connect(self.connecting_since.clone(), connect));
         let mut tunnel = Tunnel::new(uri, connector);
         if let Some(auth) = self.proxy.basic_auth() {
             tunnel = tunnel.with_auth(auth.clone());
@@ -206,6 +238,8 @@ impl ProxyPlan {
         };
         let mut connector = HttpConnector::new();
         connector.enforce_http(false);
+        let connector = connector
+            .map_future(|connect| track_proxy_connect(self.connecting_since.clone(), connect));
         let mut socks = SocksV5::new(uri, connector).local_dns(false);
         if let Some((user, pass)) = self.proxy.raw_auth() {
             socks = socks.with_auth(user.into(), pass.into());

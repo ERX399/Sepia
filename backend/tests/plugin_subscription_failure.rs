@@ -87,7 +87,7 @@ enum Failure {
     BeforeRoute,
     Filter,
     Upstream,
-    Response,
+    Response(&'static str),
     Completion,
 }
 
@@ -108,8 +108,8 @@ async fn exercise(failure: Failure, replay: bool) {
             let hits = hits.clone();
             async move {
                 hits.fetch_add(1, Ordering::SeqCst);
-                if failure == Failure::Response {
-                    sqlx::query("UPDATE plugins SET manifest = '{'").execute(&db).await.unwrap();
+                if let Failure::Response(inject) = failure {
+                    sqlx::query(inject).execute(&db).await.unwrap();
                 }
                 Json(if replay {
                     json!({"id":"answer","model":"voice","role":"assistant","type":"message",
@@ -200,7 +200,7 @@ async fn exercise(failure: Failure, replay: bool) {
         Failure::Completion => {
             "CREATE TRIGGER fail_observer AFTER UPDATE OF status ON requests WHEN NEW.status = 'success' BEGIN UPDATE plugins SET config = '{'; END"
         }
-        Failure::Response => "SELECT 1",
+        Failure::Response(_) => "SELECT 1",
     };
     sqlx::query(inject).execute(&db).await.unwrap();
     let response = reqwest::Client::new()
@@ -230,7 +230,7 @@ async fn exercise(failure: Failure, replay: bool) {
         .enter(Duration::from_secs(5))
         .await
         .unwrap();
-    let sent = matches!(failure, Failure::Response | Failure::Completion);
+    let sent = matches!(failure, Failure::Response(_) | Failure::Completion);
     let reserved = sent || failure == Failure::Upstream;
     assert_eq!(hits.load(Ordering::SeqCst), usize::from(sent));
     let counts: (i64, i64) = sqlx::query_as(
@@ -259,7 +259,12 @@ async fn policy_reads_stop_before_any_upstream_send() {
 #[tokio::test]
 async fn response_policy_failures_never_replay_or_deliver_unprocessed_output() {
     for replay in [false, true] {
-        exercise(Failure::Response, replay).await;
+        for inject in [
+            "UPDATE plugins SET manifest = '{'",
+            "UPDATE plugins SET enabled = 'not-a-boolean'",
+        ] {
+            exercise(Failure::Response(inject), replay).await;
+        }
     }
 }
 
