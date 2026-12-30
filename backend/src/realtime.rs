@@ -565,6 +565,10 @@ impl Forwarding<'_> {
                 if source.received(pong) {
                     continue;
                 }
+                if let Message::Ping(payload) = &message {
+                    // Register before send: a reply may arrive during flush.
+                    target.forwarding_ping(payload);
+                }
                 (message, false)
             };
             let bytes = message.len();

@@ -13,11 +13,13 @@ pub(super) struct RealtimeLimits {
     pub write: Duration,
 }
 
-#[derive(Clone, Copy)]
 enum Phase {
     Idle(Instant),
     Sending,
-    Waiting(Instant),
+    Waiting {
+        deadline: Instant,
+        forwarded_ping: Option<Bytes>,
+    },
 }
 
 struct PeerLiveness {
@@ -48,7 +50,7 @@ impl PeerLiveness {
 
     fn expires_at(&self) -> Option<Instant> {
         match self.phase {
-            Phase::Waiting(at) if self.paused.is_none() => Some(at),
+            Phase::Waiting { deadline, .. } if self.paused.is_none() => Some(deadline),
             _ => None,
         }
     }
@@ -68,31 +70,49 @@ impl PeerLiveness {
     fn on_probe_flushed(&mut self, now: Instant) {
         // The reader can already have observed the reply while send was flushing.
         if matches!(self.phase, Phase::Sending) {
-            self.phase = Phase::Waiting(now + self.limits.grace);
+            self.phase = Phase::Waiting {
+                deadline: now + self.limits.grace,
+                forwarded_ping: None,
+            };
+        }
+    }
+
+    fn forwarding_ping(&mut self, payload: &[u8]) {
+        // RFC 6455 §5.5.3 permits replying only to the most recent Ping.
+        // Sending another Ping must never extend our original deadline.
+        if let Phase::Waiting { forwarded_ping, .. } = &mut self.phase {
+            *forwarded_ping = Some(Bytes::copy_from_slice(payload));
         }
     }
 
     // Consume our replies locally, including duplicates from older probes.
     // An unrelated Pong is forwarded and cannot acknowledge a probe.
     fn on_receive(&mut self, pong: Option<&[u8]>, now: Instant) -> bool {
+        let mut local = false;
         if let Some(payload) = pong {
-            if payload.len() != 24 || !payload.starts_with(self.tag.as_bytes()) {
+            local = payload.len() == 24 && payload.starts_with(self.tag.as_bytes());
+            if local {
+                if payload[16..] != self.sequence.to_be_bytes()
+                    || matches!(self.phase, Phase::Idle(_))
+                {
+                    return true;
+                }
+            } else if !matches!(
+                &self.phase,
+                Phase::Waiting { forwarded_ping: Some(ping), .. } if ping.as_ref() == payload
+            ) {
                 return false;
-            }
-            if payload[16..] != self.sequence.to_be_bytes() || matches!(self.phase, Phase::Idle(_))
-            {
-                return true;
             }
         }
         self.phase = Phase::Idle(now + self.limits.probe_after);
-        pong.is_some()
+        local
     }
 
     fn resume(&mut self, now: Instant) {
         // Do not charge the peer for time we couldn't read its response, even
         // if the probe finished flushing in the middle of local backpressure.
         if let Some(start) = self.paused.take()
-            && let Phase::Waiting(deadline) = &mut self.phase
+            && let Phase::Waiting { deadline, .. } = &mut self.phase
         {
             *deadline += now.duration_since(start.max(*deadline - self.limits.grace));
         }
@@ -123,6 +143,10 @@ impl Heartbeat {
     pub fn flushed(&self) {
         self.0
             .send_modify(|state| state.on_probe_flushed(Instant::now()));
+    }
+
+    pub fn forwarding_ping(&self, payload: &[u8]) {
+        self.0.send_modify(|state| state.forwarding_ping(payload));
     }
 
     pub fn received(&self, pong: Option<&[u8]>) -> bool {
@@ -209,6 +233,31 @@ mod tests {
         assert!(!peer.on_receive(None, last));
         assert!(peer.expires_at().is_none());
         assert_eq!(peer.probe_due(), Some(last + LIMITS.probe_after));
+    }
+
+    #[test]
+    fn reply_to_only_the_latest_forwarded_ping_also_proves_liveness() {
+        let start = Instant::now();
+        let mut peer = PeerLiveness::new(LIMITS, start);
+        let due = start + LIMITS.probe_after;
+        let probe = peer.begin_probe(due).unwrap();
+        peer.on_probe_flushed(due);
+        peer.forwarding_ping(b"first");
+        peer.forwarding_ping(b"last");
+        let reply = due + Duration::from_secs(2);
+        assert!(!peer.on_receive(Some(b"other"), reply));
+        assert_eq!(peer.expires_at(), Some(due + LIMITS.grace));
+        // Relay this Pong to its sender, and consume a late local reply.
+        assert!(!peer.on_receive(Some(b"last"), reply));
+        assert!(peer.expires_at().is_none());
+        assert!(peer.on_receive(Some(&probe), reply + Duration::from_secs(1)));
+        assert_eq!(peer.probe_due(), Some(reply + LIMITS.probe_after));
+
+        let next = reply + LIMITS.probe_after;
+        peer.begin_probe(next).unwrap();
+        peer.on_probe_flushed(next);
+        assert!(!peer.on_receive(Some(b"last"), next));
+        assert_eq!(peer.expires_at(), Some(next + LIMITS.grace));
     }
 
     #[test]
