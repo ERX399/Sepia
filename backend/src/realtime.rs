@@ -36,7 +36,7 @@ use crate::{
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HANDSHAKE_FRAMES: usize = 1024;
-const EVENT_STORE_TIMEOUT: Duration = Duration::from_secs(10);
+const STORE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Deserialize)]
@@ -341,16 +341,35 @@ async fn run_session(
     handshake_timeout: std::time::Duration,
     limits: RealtimeLimits,
 ) {
-    let mut request = match upstream_url.as_str().into_client_request() {
-        Ok(request) => request,
-        Err(_) => {
-            finish_session(&state.store, &summary, guard, "invalid_upstream_url").await;
-            return;
-        }
+    // The I/O future owns both sockets, including the inbound permit. Drop
+    // it on every exit (even handshake failure) before waiting on settlement.
+    let reason = drive_session(
+        &state.store,
+        client_socket,
+        &upstream_url,
+        &key,
+        &summary,
+        handshake_timeout,
+        limits,
+    )
+    .await;
+    finish_session(&state.store, &summary, guard, reason).await;
+}
+
+async fn drive_session(
+    store: &crate::Store,
+    client_socket: axum::extract::ws::WebSocket,
+    upstream_url: &str,
+    key: &str,
+    summary: &Mutex<SessionSummary>,
+    handshake_timeout: Duration,
+    limits: RealtimeLimits,
+) -> &'static str {
+    let Ok(mut request) = upstream_url.into_client_request() else {
+        return "invalid_upstream_url";
     };
     let Ok(value) = format!("Bearer {key}").parse() else {
-        finish_session(&state.store, &summary, guard, "invalid_upstream_key").await;
-        return;
+        return "invalid_upstream_key";
     };
     request.headers_mut().insert("authorization", value);
     let (mut client_sink, mut client_stream) = client_socket.split();
@@ -365,31 +384,18 @@ async fn run_session(
             result = &mut handshake => {
                 match result {
                     Ok((socket, _)) => break socket,
-                    Err(_) => {
-                        finish_session(&state.store, &summary, guard, "upstream_handshake_failed").await;
-                        return;
-                    }
+                    Err(_) => return "upstream_handshake_failed",
                 }
             }
             _ = &mut deadline => {
-                finish_session(&state.store, &summary, guard, "upstream_handshake_timeout").await;
-                return;
+                return "upstream_handshake_timeout";
             }
             message = client_stream.next() => {
-                let Some(message) = message else {
-                    finish_session(&state.store, &summary, guard, "client_disconnected_during_handshake").await;
-                    return;
-                };
-                let message = match message {
-                    Ok(message) => message,
-                    Err(_) => {
-                        finish_session(&state.store, &summary, guard, "client_disconnected_during_handshake").await;
-                        return;
-                    }
+                let Some(Ok(message)) = message else {
+                    return "client_disconnected_during_handshake";
                 };
                 if matches!(message, axum::extract::ws::Message::Close(_)) {
-                    finish_session(&state.store, &summary, guard, "client_disconnected_during_handshake").await;
-                    return;
+                    return "client_disconnected_during_handshake";
                 }
                 let message_bytes = match &message {
                     axum::extract::ws::Message::Text(text) => text.len(),
@@ -400,38 +406,39 @@ async fn run_session(
                 };
                 queued_bytes = queued_bytes.saturating_add(message_bytes);
                 if queued_bytes > MAX_FRAME_BYTES {
-                    finish_session(&state.store, &summary, guard, "client_handshake_buffer_limit").await;
-                    return;
+                    return "client_handshake_buffer_limit";
                 }
                 if queued.len() >= MAX_HANDSHAKE_FRAMES {
-                    finish_session(&state.store, &summary, guard, "client_handshake_frame_limit").await;
-                    return;
+                    return "client_handshake_frame_limit";
                 }
                 queued.push_back(message);
             }
         }
     };
-    {
+    let session_id = {
         let mut summary = summary.lock().await;
         summary.state = SessionState::Open;
+        summary.session_id.clone()
+    };
+    match timeout(STORE_TIMEOUT, store.open_realtime_session(&session_id)).await {
+        Err(_) => eprintln!("realtime_session_open_timeout"),
+        Ok(Err(_)) => eprintln!("realtime_session_open_failed"),
+        Ok(Ok(())) => (),
     }
-    let session_id = summary.lock().await.session_id.clone();
-    let _ = state.store.open_realtime_session(&session_id).await;
     let mut client_stream =
         futures_util::stream::iter(queued.into_iter().map(Ok)).chain(client_stream);
     let (mut upstream_sink, mut upstream_stream) = upstream.split();
-    let shared = summary.clone();
     forward_session(
-        &state.store,
-        &shared,
-        guard,
+        store,
+        summary,
         &mut client_stream,
         &mut upstream_sink,
         &mut upstream_stream,
         &mut client_sink,
         limits,
     )
-    .await;
+    .await
+    .reason()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -608,7 +615,7 @@ impl Forwarding<'_> {
                             byte_count: bytes as u64,
                             payload_preview: preview.as_deref(),
                         });
-                match timeout(EVENT_STORE_TIMEOUT, record).await {
+                match timeout(STORE_TIMEOUT, record).await {
                     Err(_) => eprintln!("realtime_event_store_timeout"),
                     Ok(Err(_)) => eprintln!("realtime_event_store_failed"),
                     Ok(Ok(())) => (),
@@ -622,17 +629,15 @@ impl Forwarding<'_> {
 }
 
 // Only an explicit Close frame ends a forwarding loop successfully.
-#[allow(clippy::too_many_arguments)]
 async fn forward_session<C, U, S: futures_util::Sink<ClientMessage> + Unpin>(
     store: &crate::Store,
-    shared: &Arc<Mutex<SessionSummary>>,
-    guard: crate::lifecycle::RequestGuard,
+    shared: &Mutex<SessionSummary>,
     client_stream: &mut (impl futures_util::Stream<Item = Result<ClientMessage, C>> + Unpin),
     upstream_sink: &mut (impl futures_util::Sink<Message> + Unpin),
     upstream_stream: &mut (impl futures_util::Stream<Item = Result<Message, U>> + Unpin),
     client_sink: &mut S,
     limits: RealtimeLimits,
-) {
+) -> ForwardEnd {
     use ForwardEnd::*;
     use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
 
@@ -691,7 +696,7 @@ async fn forward_session<C, U, S: futures_util::Sink<ClientMessage> + Unpin>(
         tokio::join!(close_client, close_upstream);
     })
     .await;
-    finish_session(store, shared, guard, end.reason()).await;
+    end
 }
 
 async fn finish_session(
@@ -862,7 +867,6 @@ mod tests {
             let forward = forward_session(
                 &store,
                 &summary,
-                guard,
                 &mut client,
                 &mut upstream_sink,
                 &mut upstream,
@@ -897,7 +901,8 @@ mod tests {
                 client_tx.try_send(Ok(ClientMessage::Close(None))).unwrap();
             }
             resume();
-            timeout(Duration::from_secs(5), forward).await.unwrap();
+            let end = timeout(Duration::from_secs(5), forward).await.unwrap();
+            finish_session(&store, &summary, guard, end.reason()).await;
             let status = if reason == "closed" {
                 "success"
             } else {
@@ -984,7 +989,6 @@ mod tests {
             let forward = forward_session(
                 &store,
                 &summary,
-                guard,
                 &mut client,
                 &mut upstream_sink,
                 &mut upstream,
@@ -1004,7 +1008,8 @@ mod tests {
             assert!(futures_util::poll!(&mut forward).is_pending());
             advance(LIMITS.write - LIMITS.probe_after - LIMITS.grace).await;
             resume();
-            timeout(Duration::from_secs(5), forward).await.unwrap();
+            let end = timeout(Duration::from_secs(5), forward).await.unwrap();
+            finish_session(&store, &summary, guard, end.reason()).await;
             let reason = if to_client {
                 "client_write_timeout"
             } else {
@@ -1040,10 +1045,9 @@ mod tests {
             sent.push(frame);
             std::future::ready(Ok::<_, ()>(()))
         });
-        forward_session(
+        let end = forward_session(
             &store,
             &summary,
-            guard,
             &mut client,
             &mut upstream_sink,
             &mut stream::pending::<Result<Message, ()>>(),
@@ -1051,6 +1055,7 @@ mod tests {
             LIMITS,
         )
         .await;
+        finish_session(&store, &summary, guard, end.reason()).await;
         assert_finished(&store, "frames", "success", "closed").await;
         assert!(matches!(
             sent.as_slice(),
@@ -1136,10 +1141,9 @@ mod tests {
         for (index, (mut client, mut upstream, status, reason)) in cases.into_iter().enumerate() {
             let id = format!("session-{index}");
             let (summary, guard) = session(&store, &id).await;
-            forward_session(
+            let end = forward_session(
                 &store,
                 &summary,
-                guard,
                 &mut client,
                 &mut sink::unfold((), |(), _| std::future::ready(Err(()))),
                 &mut upstream,
@@ -1147,14 +1151,17 @@ mod tests {
                 LIMITS,
             )
             .await;
+            finish_session(&store, &summary, guard, end.reason()).await;
             assert_finished(&store, &id, status, reason).await;
         }
     }
 
     #[tokio::test]
-    async fn rejected_upstream_handshake_fails_the_session_and_request() {
+    async fn sockets_close_before_settlement_even_when_the_database_is_stalled() {
+        use tokio::io::AsyncReadExt;
+
         let directory = tempfile::tempdir().unwrap();
-        let store = crate::Store::connect(&directory.path().join("handshake.db"))
+        let store = crate::Store::connect(&directory.path().join("settlement.db"))
             .await
             .unwrap();
         let state = AppState::for_testing(store.clone()).await;
@@ -1162,37 +1169,80 @@ mod tests {
             .await
             .unwrap();
         let address = listener.local_addr().unwrap();
-        // The upstream path is deliberately unregistered and returns HTTP 404.
+        let (tx, mut upgrades) = tokio::sync::mpsc::channel(2);
         let router = axum::Router::new().route(
-            "/client",
+            "/socket",
             axum::routing::get(move |ws: WebSocketUpgrade| async move {
-                let (summary, guard) = session(&state.store, "handshake").await;
-                let activity = state.maintenance().track();
-                ws.on_upgrade(move |socket| {
-                    run_session(
-                        state,
-                        socket,
-                        format!("ws://{address}/reject"),
-                        String::new(),
-                        String::new(),
-                        summary,
-                        guard,
-                        activity,
-                        std::time::Duration::from_secs(5),
-                        LIMITS,
-                    )
+                ws.on_upgrade(move |socket| async move {
+                    tx.send(socket).await.unwrap();
                 })
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let (mut client, _) = connect_async(format!("ws://{address}/client"))
-            .await
-            .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), client.next())
-            .await
-            .expect("client connection did not close");
+        let wait = Duration::from_secs(5);
+        for (path, reason) in [
+            ("reject", "upstream_handshake_failed"), // unregistered route
+            ("socket", "client_heartbeat_timeout"),
+        ] {
+            let (summary, guard) = session(&store, path).await;
+            let (mut client, _) = connect_async(format!("ws://{address}/socket"))
+                .await
+                .unwrap();
+            let socket = timeout(wait, upgrades.recv()).await.unwrap().unwrap();
+
+            // Hold the whole pool so both open and finish must wait, without
+            // relying on SQLite's lock retry timing.
+            let pool = store.pool.raw();
+            let mut held = Vec::new();
+            for _ in 0..pool.options().get_max_connections() {
+                held.push(pool.acquire().await.unwrap());
+            }
+            let task = tokio::spawn(run_session(
+                state.clone(),
+                socket,
+                format!("ws://{address}/{path}"),
+                String::new(),
+                String::new(),
+                summary.clone(),
+                guard,
+                state.maintenance().track(),
+                wait,
+                LIMITS,
+            ));
+            if path == "socket" {
+                let _silent_upstream = timeout(wait, upgrades.recv()).await.unwrap().unwrap();
+                timeout(wait, async {
+                    while summary.lock().await.state == SessionState::Handshaking {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                tokio::time::pause();
+                let budget = STORE_TIMEOUT + LIMITS.probe_after + LIMITS.grace + CLOSE_GRACE;
+                timeout(budget + wait, async {
+                    while summary.lock().await.state != SessionState::Closed {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                tokio::time::resume();
+            }
+            // Read the transport directly to avoid automatically answering Ping.
+            timeout(wait, client.get_mut().read_to_end(&mut Vec::new()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!task.is_finished());
+            assert_eq!(summary.lock().await.close_reason, reason);
+            drop(held);
+            timeout(wait, task).await.unwrap().unwrap();
+            // A late open must not resurrect the session.
+            store.open_realtime_session(path).await.unwrap();
+            assert_finished(&store, path, "failed", reason).await;
+        }
         server.abort();
-        assert_finished(&store, "handshake", "failed", "upstream_handshake_failed").await;
     }
 
     #[test]
