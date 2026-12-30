@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { serviceDraftFrom } from './ai-pool.ts'
 import { ApiError } from './api.ts'
 import { act, component } from './component-test.js'
 
@@ -21,7 +22,8 @@ async function setup(t) {
       if (initial) return Promise.resolve(list(false, true))
       const pending = Promise.withResolvers()
       if (options?.method === 'PUT') {
-        writes.push({ ...pending, path, enabled: JSON.parse(options.body).enabled })
+        const { enabled, concurrency } = JSON.parse(options.body)
+        writes.push({ ...pending, path, enabled, concurrency })
       } else {
         reads.push(pending)
       }
@@ -30,8 +32,9 @@ async function setup(t) {
   })
   initial = false
   const toggle = id => view.all('Toggle').find(row => row.label === 'Service ' + id)
+  const edit = id => view.all('button').find(button => button['aria-label'] === 'Service ' + id)
   const click = id => act(toggle(id).onChange)
-  return { ...view, writes, reads, notices, toggle, click }
+  return { ...view, writes, reads, notices, toggle, edit, click }
 }
 
 test('same-turn clicks submit one PUT and stay disabled through the list read', async t => {
@@ -53,6 +56,36 @@ test('same-turn clicks submit one PUT and stay disabled through the list read', 
   await click(1)
   assert.equal(writes.length, 2)
   assert.equal(writes[1].enabled, false)
+})
+
+test('a delayed toggle blocks editing only its row through failed readback', async t => {
+  const { toggle, edit, first, writes, reads, click } = await setup(t)
+  const change = toggle(1).onChange
+  const open = edit(1).onClick
+  await act(() => { change(); open() })
+  assert.ok(!first('Modal'))
+  assert.ok(edit(1).disabled)
+  assert.equal(edit(2).disabled, false)
+  await act(() => writes[0].resolve(service(1, true)))
+  assert.ok(edit(1).disabled)
+  await act(() => reads[0].reject(new TypeError('offline')))
+  assert.equal(edit(1).disabled, false)
+
+  await act(edit(1).onClick)
+  const form = first('Modal').children.props
+  await act(() => form.onSave({ ...serviceDraftFrom(form.service), concurrency: '6' }))
+  assert.equal(writes[1].path, '/api/v1/ai/pool/1')
+  assert.equal(writes[1].enabled, true)
+  assert.equal(writes[1].concurrency, 6)
+  await act(form.onClose)
+  assert.ok(toggle(1).disabled)
+  await click(1)
+  assert.equal(writes.length, 2)
+  await act(() => writes[1].resolve({ ...service(1, true), concurrency: 6 }))
+  await act(() => reads[1].reject(new TypeError('offline')))
+  await click(1)
+  assert.equal(writes[2].concurrency, 6)
+  assert.equal(writes[2].enabled, false)
 })
 
 test('different services toggle concurrently without stale list rollback', async t => {
@@ -122,17 +155,19 @@ test('late writes after unmount do not notify or reload', async t => {
 })
 
 test('a lost write and failed read require a successful refresh before the next PUT', async t => {
-  const { writes, reads, all, toggle, click } = await setup(t)
+  const { writes, reads, all, toggle, edit, click } = await setup(t)
   await click(1)
   await act(() => writes[0].reject(new TypeError('offline')))
   await act(() => reads[0].reject(new TypeError('offline')))
   assert.ok(toggle(1).disabled)
+  assert.ok(edit(1).disabled)
   assert.equal(toggle(2).disabled, false)
   await click(1)
   assert.equal(writes.length, 1)
   await act(all('button').find(button => button['aria-label'] === 'refresh').onClick)
   await act(() => reads[1].resolve(list(true, true)))
   assert.equal(toggle(1).disabled, false)
+  assert.equal(edit(1).disabled, false)
   await click(1)
   assert.equal(writes[1].enabled, false)
 })

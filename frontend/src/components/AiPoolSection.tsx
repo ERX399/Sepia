@@ -7,7 +7,7 @@ import { Dropdown } from './Dropdown'
 import type { TranslationKey } from '../i18n'
 import { aiServiceInput, createAiServiceDetection, emptyAiServiceDraft, mapAiPoolService, serviceDraftFrom, validateAiServiceDraft, type AiPoolService, type AiPoolServiceDraft, type ApiAiPoolService } from '../ai-pool'
 
-function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | null; onClose: () => void; onSaved: () => Promise<void> }) {
+function ServiceForm({ service, onClose, onSave }: { service: AiPoolService | null; onClose: () => void; onSave: (draft: AiPoolServiceDraft) => Promise<boolean> }) {
   const { notify, providers } = useWorkspace()
   const t = useTranslation()
   const [draft, setDraft] = useState<AiPoolServiceDraft>(() => service ? serviceDraftFrom(service) : { ...emptyAiServiceDraft })
@@ -49,10 +49,10 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
     if (invalid) { notify(t(invalid.key as TranslationKey)); return }
     setBusy(true)
     try {
-      await api(service ? `/api/v1/ai/pool/${service.id}` : '/api/v1/ai/pool', { method: service ? 'PUT' : 'POST', body: JSON.stringify(aiServiceInput(draft)) })
-      await onSaved()
-      notify(t(service ? 'aiServiceUpdated' : 'aiServiceAdded'))
-      onClose()
+      if (await onSave(draft)) {
+        notify(t(service ? 'aiServiceUpdated' : 'aiServiceAdded'))
+        onClose()
+      }
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
   }
@@ -87,7 +87,7 @@ export function AiPoolSection() {
   const lifetime = useRef<AbortController | null>(null)
   const latestRead = useRef(0)
   const pending = useRef(new Set<number>())
-  const [toggling, setToggling] = useState(new Set<number>())
+  const [saving, setSaving] = useState(new Set<number>())
   const load = async () => {
     const signal = lifetime.current?.signal
     if (!signal || signal.aborted) return
@@ -105,33 +105,47 @@ export function AiPoolSection() {
     void load()
     return () => current.abort()
   }, [])
-  const toggle = async (service: ServiceRow) => {
+  const edit = (service: ServiceRow) => {
+    if (pending.current.has(service.id) || service.needsRefresh) return
+    setEditing(service)
+    setFormOpen(true)
+  }
+  const update = async (service: ServiceRow, draft: AiPoolServiceDraft) => {
     const signal = lifetime.current?.signal
     const { id } = service
-    if (!signal || signal.aborted || service.needsRefresh || pending.current.has(id)) return
-    // Claim the row before React commits disabled, and keep it through readback.
+    if (!signal || signal.aborted || service.needsRefresh || pending.current.has(id)) return false
+    // Edits and toggles both PUT the whole row. Claim it before React commits
+    // disabled and keep it through readback, even if the form closes.
     pending.current.add(id)
-    setToggling(new Set(pending.current))
+    setSaving(new Set(pending.current))
     try {
       const updated = await api<ApiAiPoolService>(`/api/v1/ai/pool/${id}`, {
         method: 'PUT',
-        body: JSON.stringify(aiServiceInput({ ...serviceDraftFrom(service), enabled: !service.enabled })),
+        body: JSON.stringify(aiServiceInput(draft)),
       })
-      if (signal.aborted) return
+      if (signal.aborted) return false
       const saved = updated?.id === id ? mapAiPoolService(updated) : { ...service, needsRefresh: true }
       setServices(current => current.map(row => row.id === id ? saved : row))
       await load()
+      return true
     } catch (cause) {
-      if (signal.aborted) return
+      if (signal.aborted) return false
       notify(cause instanceof Error ? cause.message : String(cause))
-      if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408) return
+      if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408) return false
       // A lost reply can hide a committed change. Require a fresh snapshot.
       setServices(current => current.map(row => row.id === id ? { ...row, needsRefresh: true } : row))
       await load()
+      return false
     } finally {
       pending.current.delete(id)
-      if (!signal.aborted) setToggling(new Set(pending.current))
+      if (!signal.aborted) setSaving(new Set(pending.current))
     }
+  }
+  const save = async (draft: AiPoolServiceDraft) => {
+    if (editing) return update(editing, draft)
+    await api('/api/v1/ai/pool', { method: 'POST', body: JSON.stringify(aiServiceInput(draft)) })
+    await load()
+    return true
   }
   const remove = async (service: AiPoolService) => {
     try { await api(`/api/v1/ai/pool/${service.id}`, { method: 'DELETE' }); await load(); notify(t('aiServiceRemoved')) }
@@ -144,19 +158,19 @@ export function AiPoolSection() {
       <div><strong>{service.name}</strong><span>{service.model} · {service.providerId !== null ? t('aiServiceFromProvider', { name: providers.find((provider) => provider.id === service.providerId)?.name || String(service.providerId) }) : service.endpoint} · {t('aiServiceLimits', { timeout: service.timeoutSeconds, concurrency: service.concurrency })}</span></div>
       <Toggle
         checked={service.enabled}
-        disabled={toggling.has(service.id) || !!service.needsRefresh}
-        onChange={() => void toggle(service)}
+        disabled={saving.has(service.id) || !!service.needsRefresh}
+        onChange={() => void update(service, { ...serviceDraftFrom(service), enabled: !service.enabled })}
         label={t('toggleNamed', { name: service.name })}
       />
-      {service.needsRefresh && !toggling.has(service.id) && (
+      {service.needsRefresh && !saving.has(service.id) && (
         <button type="button" className="icon-button" onClick={() => void load()} aria-label={t('refresh')}><RefreshCw size={15} /></button>
       )}
-      <button type="button" className="icon-button" onClick={() => { setEditing(service); setFormOpen(true) }} aria-label={t('editNamed', { name: service.name })}><Pencil size={15} /></button>
+      <button type="button" className="icon-button" disabled={saving.has(service.id) || !!service.needsRefresh} onClick={() => edit(service)} aria-label={t('editNamed', { name: service.name })}><Pencil size={15} /></button>
       <button type="button" className="icon-button danger-icon" onClick={() => void remove(service)} aria-label={t('deleteNamed', { name: service.name })}><Trash2 size={15} /></button>
     </div>)}
     {services.length === 0 && <div className="empty-state">{t('aiPoolEmpty')}</div>}
     <Modal open={formOpen} onClose={() => setFormOpen(false)} title={t(editing ? 'aiServiceEdit' : 'aiServiceAdd')} description={t('aiServiceDialogSubtitle')}>
-      <ServiceForm key={editing?.id || 'new'} service={editing} onClose={() => setFormOpen(false)} onSaved={load} />
+      <ServiceForm key={editing?.id || 'new'} service={editing} onClose={() => setFormOpen(false)} onSave={save} />
     </Modal>
   </section>
 }
