@@ -316,16 +316,90 @@ test('F03 switch read failure permits local-only changes, but no further server 
   assert.equal(s.posts.length, 1)
 })
 
-test('F04 an intentional sharing change preserves later theme edits in the same batch', async (t) => {
+test('F02 editing only a prefix during save keeps concurrently refreshed suffixes', async (t) => {
+  const s = await mount(t)
+  await s.change('workspaceName', 'renamed')
+  await s.save()
+  await s.click('routing')
+  const editor = () => s.find((p) => p.prefixes && p.suffixes && p.mappings)
+  const { onChange, prefixes, suffixes, mappings } = editor()
+  await React.act(async () => onChange({ prefixes: [...prefixes, 'edge-'], suffixes, mappings }))
+  await s.finish({ workspace: 'renamed', normalizeSuffixes: ['-remote'] })
+  assert.deepEqual(s.workspace.settings.normalizeSuffixes, ['-remote'])
+  assert.deepEqual(editor().suffixes, ['-remote'])
+  await s.save()
+  assert.deepEqual(s.posts[1].body, { model_normalize_router_prefixes: ['edge-'] })
+})
+
+test('F02 a full rule import during save explicitly replaces all three lists', async (t) => {
+  const s = await mount(t)
+  await s.change('workspaceName', 'renamed')
+  await s.save()
+  await s.click('routing')
+  const editor = s.find((p) => p.prefixes && p.suffixes && p.mappings)
+  await React.act(async () => editor.onChange({ prefixes: [], suffixes: [], mappings: [] }))
+  await s.finish({
+    workspace: 'renamed', normalizePrefixes: ['edge-'], normalizeSuffixes: ['-remote'],
+    normalizeMappings: [{ variant: 'alias', canonical: 'model' }],
+  })
+  await s.save()
+  assert.deepEqual(s.posts[1].body, {
+    model_normalize_router_prefixes: [], model_normalize_functional_suffixes: [], model_normalize_explicit_mappings: [],
+  })
+})
+
+for (const timing of ['same batch', 'retry', 'retry after local save']) {
+  test('F04 an intentional sharing change preserves later theme edits, ' + timing, async (t) => {
+    const s = await mount(t)
+    await s.click('appearance')
+    await s.change('sharedTheme')
+    await s.save()
+    assert.equal(s.posts[0].body.shared_theme_enabled, true)
+    assert.equal(s.posts[0].body.shared_theme_mode, 'dark')
+    await s.click('lightTheme')
+    const readback = { sharedThemeEnabled: true, themeMode: 'dark' }
+    if (timing === 'same batch') {
+      await s.finish(readback)
+    } else {
+      await s.finish(false)
+      assert.equal(s.button('lightTheme')['aria-pressed'], true)
+      if (timing === 'retry after local save') {
+        await s.click('general')
+        await s.change('compactTables')
+        await s.save()
+        assert.equal(s.workspace.settings.compact, true)
+        assert.equal(s.workspace.settings.themeMode, 'dark')
+        assert.equal(s.find((p) => p.form === 'settings-form').disabled, true)
+        await s.click('appearance')
+      }
+      await s.click('retry')
+      assert.equal(s.reads.length, 1)
+      assert.deepEqual(s.reads[0].domains, ['settings'])
+      await React.act(async () => s.reads[0].resolve(readback))
+      assert.equal(s.button('retry'), undefined)
+    }
+    assert.equal(s.posts.length, 1)
+    assert.equal(s.button('lightTheme')['aria-pressed'], true)
+    await s.save()
+    assert.deepEqual(s.posts[1].body, { shared_theme_mode: 'light' })
+  })
+}
+
+test('F04 retry clears satisfied theme edits and a later external switch clears new edits', async (t) => {
   const s = await mount(t)
   await s.click('appearance')
   await s.change('sharedTheme')
   await s.save()
   await s.click('lightTheme')
-  await s.finish({ sharedThemeEnabled: true })
-  assert.equal(s.button('lightTheme')['aria-pressed'], true)
-  await s.save()
-  assert.deepEqual(s.posts[1].body, { shared_theme_mode: 'light' })
+  await s.finish(false)
+  await s.click('retry')
+  await React.act(async () => s.reads[0].resolve({ sharedThemeEnabled: true, themeMode: 'light' }))
+  assert.equal(s.button('discardChanges').disabled, true)
+  await s.click('darkTheme')
+  await s.refresh({ sharedThemeEnabled: false, themeMode: 'system' })
+  assert.equal(s.button('followBrowser')['aria-pressed'], true)
+  assert.equal(s.button('discardChanges').disabled, true)
+  assert.equal(s.posts.length, 1)
 })
 
 for (const timing of ['during POST', 'after failed read']) {

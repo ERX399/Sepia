@@ -175,6 +175,7 @@ type DraftState = {
   sent: Patch | null
   edits: Patch
   shared: boolean
+  pendingShared?: boolean
   awaitingRead: readonly (keyof Settings)[]
 }
 type DraftAction =
@@ -203,15 +204,17 @@ function draftReducer(state: DraftState, action: DraftAction): DraftState {
     case 'ack': {
       const sent = state.sent ?? {}
       const shared = sent.sharedThemeEnabled ?? state.shared
+      const pendingShared = action.confirmed ? state.pendingShared : sent.sharedThemeEnabled
       // The refresh and ACK can land together, before sync has seen the switch.
       return {
-        ...state, sent: null,
+        ...state, sent: null, pendingShared,
         shared: action.confirmed ? shared : state.shared,
-        // A failed read leaves the pre-write value on screen. Remember only
-        // the affected keys so a later reversion isn't mistaken for a no-op.
-        awaitingRead: action.confirmed ? state.awaitingRead : serverSettingKeys.filter(
-          (key) => key in sent && (shared || !themeKeys.includes(key)),
-        ),
+        // A sharing switch changes ownership of the entire theme, even fields
+        // absent from sent. Keep later edits separate until the read confirms it.
+        awaitingRead: action.confirmed ? state.awaitingRead : serverSettingKeys.filter((key) => {
+          if (!themeKeys.includes(key)) return key in sent
+          return pendingShared !== undefined || (shared && key in sent)
+        }),
       }
     }
     case 'reject':
@@ -240,8 +243,10 @@ function draftReducer(state: DraftState, action: DraftAction): DraftState {
       const sent = state.sent && { ...state.sent }
       const edits = { ...state.edits }
       // An external ownership change must not turn a browser edit into a server write.
-      const switched = shared !== state.shared && sent?.sharedThemeEnabled !== shared &&
-        edits.sharedThemeEnabled !== shared
+      const ownerChanged = state.pendingShared === undefined
+        ? shared !== state.shared
+        : !action.unconfirmed && shared !== state.pendingShared
+      const switched = ownerChanged && sent?.sharedThemeEnabled !== shared && edits.sharedThemeEnabled !== shared
       for (const key of patchKeys({ ...sent, ...edits })) {
         if (locked.includes(key) || (switched && themeKeys.includes(key))) {
           if (sent) delete sent[key]
@@ -250,7 +255,7 @@ function draftReducer(state: DraftState, action: DraftAction): DraftState {
           delete edits[key]
         }
       }
-      return { sent, edits, shared, awaitingRead }
+      return { sent, edits, shared, awaitingRead, pendingShared: action.unconfirmed ? state.pendingShared : undefined }
     }
   }
 }
@@ -302,7 +307,7 @@ export default function SettingsView() {
       ? serverSettingKeys.filter((key) => !siteLocalKeys.includes(key))
       : []
   ).filter((key) => !(themeKeys.includes(key) && !settings.sharedThemeEnabled))
-  const [{ sent, edits, awaitingRead }, dispatch] = useReducer(draftReducer, {
+  const [{ sent, edits, awaitingRead, pendingShared }, dispatch] = useReducer(draftReducer, {
     sent: null, edits: {}, shared: settings.sharedThemeEnabled, awaitingRead: [],
   })
   const saving = sent !== null
@@ -385,7 +390,8 @@ export default function SettingsView() {
     dispatch({ type: 'sync', settings, locked: lockedServerKeys, unconfirmed: unconfirmed > 0 })
   }, [settings, saving, isAdmin, isReplica, unconfirmed])
 
-  const dirty = patchKeys({ ...sent, ...edits }).some((key) => !equalValue(draft[key], settings[key])) ||
+  const dirty = patchKeys({ ...sent, ...edits }).some((key) =>
+    (pendingShared === undefined || !themeKeys.includes(key)) && !equalValue(draft[key], settings[key])) ||
     (draft.chinaMode && Number(rateInput) !== draft.exchangeRate)
   const hasDraft = dirty || awaitingRead.some((key) => key in edits)
   const patchDraft = (patch: Patch) => dispatch({ type: 'edit', patch, settings })
@@ -528,7 +534,7 @@ export default function SettingsView() {
     const serverPatch = serverChanges(normalized)
     const requiresPost = Object.keys(serverPatch).length > 0
     if (requiresPost && unconfirmed) return
-    const delta = localDelta(settings, normalized)
+    const delta = localDelta(settings, normalized).filter(({ key }) => !awaitingRead.includes(key))
     const epoch = generation.current
     inFlight.current = true
     if (rateText !== null && draft.chinaMode) {
@@ -1119,13 +1125,14 @@ export default function SettingsView() {
                   prefixes={draft.normalizePrefixes}
                   suffixes={draft.normalizeSuffixes}
                   mappings={draft.normalizeMappings}
-                  onChange={({ prefixes, suffixes, mappings }) =>
-                    patchDraft({
-                      normalizePrefixes: prefixes,
-                      normalizeSuffixes: suffixes,
-                      normalizeMappings: mappings,
-                    })
-                  }
+                  onChange={({ prefixes, suffixes, mappings }) => {
+                    // Single edits reuse untouched arrays. An import replaces all three.
+                    const patch: Patch = {}
+                    if (prefixes !== draft.normalizePrefixes) patch.normalizePrefixes = prefixes
+                    if (suffixes !== draft.normalizeSuffixes) patch.normalizeSuffixes = suffixes
+                    if (mappings !== draft.normalizeMappings) patch.normalizeMappings = mappings
+                    patchDraft(patch)
+                  }}
                 />
               </fieldset>
               {!isAdmin && <p className="setting-note">{t('settingsAdminOnly')}</p>}
