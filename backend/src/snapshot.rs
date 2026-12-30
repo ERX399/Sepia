@@ -16,6 +16,9 @@ pub struct ConfigSnapshot {
     pub inbound_max_connections: usize,
     /// Per HTTP/1 request, sampled once per accepted socket.
     pub inbound_header_timeout_seconds: u64,
+    pub realtime_idle_probe_seconds: u64,
+    pub realtime_pong_grace_seconds: u64,
+    pub realtime_write_timeout_seconds: u64,
     /// TCP connect timeout for the shared outbound client.
     pub connect_timeout_seconds: u64,
     /// How long an upstream may take to return response headers.
@@ -116,6 +119,9 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
         max_attempts: bounded_attempts(&settings),
         inbound_max_connections: settings::INBOUND_MAX_CONNECTIONS.read(&settings) as usize,
         inbound_header_timeout_seconds: settings::INBOUND_HEADER_TIMEOUT.read(&settings),
+        realtime_idle_probe_seconds: settings::REALTIME_IDLE_PROBE.read(&settings),
+        realtime_pong_grace_seconds: settings::REALTIME_PONG_GRACE.read(&settings),
+        realtime_write_timeout_seconds: settings::REALTIME_WRITE_TIMEOUT.read(&settings),
         connect_timeout_seconds: bounded_seconds(&settings, "connect_timeout_seconds", 10, 60),
         first_byte_timeout_seconds: bounded_seconds(
             &settings,

@@ -26,7 +26,31 @@ pub(crate) const INBOUND_HEADER_TIMEOUT: NetworkLimit = NetworkLimit {
     default: 30,
     max: 120,
 };
-const NETWORK_LIMITS: &[NetworkLimit] = &[INBOUND_MAX_CONNECTIONS, INBOUND_HEADER_TIMEOUT];
+pub(crate) const REALTIME_IDLE_PROBE: NetworkLimit = NetworkLimit {
+    name: "realtime_idle_probe_seconds",
+    min: 15,
+    default: 60,
+    max: 600,
+};
+pub(crate) const REALTIME_PONG_GRACE: NetworkLimit = NetworkLimit {
+    name: "realtime_pong_grace_seconds",
+    min: 5,
+    default: 30,
+    max: 120,
+};
+pub(crate) const REALTIME_WRITE_TIMEOUT: NetworkLimit = NetworkLimit {
+    name: "realtime_write_timeout_seconds",
+    min: 10,
+    default: 120,
+    max: 600,
+};
+const NETWORK_LIMITS: &[NetworkLimit] = &[
+    INBOUND_MAX_CONNECTIONS,
+    INBOUND_HEADER_TIMEOUT,
+    REALTIME_IDLE_PROBE,
+    REALTIME_PONG_GRACE,
+    REALTIME_WRITE_TIMEOUT,
+];
 
 impl NetworkLimit {
     fn parse(self, value: &Value) -> Option<u64> {

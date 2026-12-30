@@ -4,16 +4,24 @@
 //! can retry before a response starts, while a realtime session becomes an
 //! external side effect as soon as the first media or protocol frame is sent.
 
+mod heartbeat;
+
 use axum::{
     extract::{ConnectInfo, Query, State, WebSocketUpgrade},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
+use heartbeat::{Heartbeat, RealtimeLimits};
 use serde::Deserialize;
 use serde_json::Value;
-use std::{collections::VecDeque, net::SocketAddr, sync::Arc, time::Instant};
-use tokio::sync::Mutex;
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{sync::Mutex, time::timeout};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{client::IntoClientRequest, protocol::Message},
@@ -28,6 +36,8 @@ use crate::{
 
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HANDSHAKE_FRAMES: usize = 1024;
+const EVENT_STORE_TIMEOUT: Duration = Duration::from_secs(10);
+const CLOSE_GRACE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Deserialize)]
 pub struct RealtimeQuery {
@@ -43,7 +53,7 @@ enum SessionState {
     Closed,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct SessionSummary {
     session_id: String,
     request_id: String,
@@ -254,6 +264,11 @@ pub async fn realtime_upgrade(
     let activity = state.maintenance().track();
     let handshake_timeout =
         std::time::Duration::from_secs(snapshot.connect_timeout_seconds.clamp(1, 120));
+    let limits = RealtimeLimits {
+        probe_after: Duration::from_secs(snapshot.realtime_idle_probe_seconds),
+        grace: Duration::from_secs(snapshot.realtime_pong_grace_seconds),
+        write: Duration::from_secs(snapshot.realtime_write_timeout_seconds),
+    };
     ws.max_message_size(MAX_FRAME_BYTES)
         .max_frame_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| {
@@ -267,6 +282,7 @@ pub async fn realtime_upgrade(
                 guard,
                 activity,
                 handshake_timeout,
+                limits,
             )
         })
         .into_response()
@@ -323,6 +339,7 @@ async fn run_session(
     guard: crate::lifecycle::RequestGuard,
     _activity: crate::maintenance::Activity,
     handshake_timeout: std::time::Duration,
+    limits: RealtimeLimits,
 ) {
     let mut request = match upstream_url.as_str().into_client_request() {
         Ok(request) => request,
@@ -412,12 +429,19 @@ async fn run_session(
         &mut upstream_sink,
         &mut upstream_stream,
         &mut client_sink,
+        limits,
     )
     .await;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ForwardEnd {
-    Closed,
+    ClientClosed,
+    UpstreamClosed,
+    ClientHeartbeatTimeout,
+    UpstreamHeartbeatTimeout,
+    ClientWriteTimeout,
+    UpstreamWriteTimeout,
     ClientReadError,
     UpstreamWriteError,
     ClientEof,
@@ -429,7 +453,11 @@ enum ForwardEnd {
 impl ForwardEnd {
     fn reason(self) -> &'static str {
         match self {
-            Self::Closed => "closed",
+            Self::ClientClosed | Self::UpstreamClosed => "closed",
+            Self::ClientHeartbeatTimeout => "client_heartbeat_timeout",
+            Self::UpstreamHeartbeatTimeout => "upstream_heartbeat_timeout",
+            Self::ClientWriteTimeout => "client_write_timeout",
+            Self::UpstreamWriteTimeout => "upstream_write_timeout",
             Self::ClientReadError => "client_read_error",
             Self::UpstreamWriteError => "upstream_write_error",
             Self::ClientEof => "client_eof",
@@ -442,96 +470,223 @@ impl ForwardEnd {
 
 use axum::extract::ws::Message as ClientMessage;
 
+fn from_client(message: ClientMessage) -> Message {
+    match message {
+        ClientMessage::Text(text) => Message::Text(text.to_string().into()),
+        ClientMessage::Binary(bytes) => Message::Binary(bytes),
+        ClientMessage::Ping(bytes) => Message::Ping(bytes),
+        ClientMessage::Pong(bytes) => Message::Pong(bytes),
+        ClientMessage::Close(_) => Message::Close(None),
+    }
+}
+
+fn to_client(message: Message) -> ClientMessage {
+    match message {
+        Message::Text(text) => ClientMessage::Text(text.to_string().into()),
+        Message::Binary(bytes) => ClientMessage::Binary(bytes),
+        Message::Ping(bytes) => ClientMessage::Ping(bytes),
+        Message::Pong(bytes) => ClientMessage::Pong(bytes),
+        Message::Close(frame) => {
+            ClientMessage::Close(frame.map(|frame| axum::extract::ws::CloseFrame {
+                code: frame.code.into(),
+                reason: Default::default(),
+            }))
+        }
+        Message::Frame(_) => unreachable!("raw frames are filtered before forwarding"),
+    }
+}
+
+enum Direction {
+    ToUpstream,
+    ToClient,
+}
+
+struct Forwarding<'a> {
+    store: &'a crate::Store,
+    summary: &'a Mutex<SessionSummary>,
+    client: Heartbeat,
+    upstream: Heartbeat,
+    limits: RealtimeLimits,
+}
+
+impl Forwarding<'_> {
+    // Each direction has exclusive access to its destination sink, including probes.
+    async fn relay<E>(
+        &self,
+        direction: Direction,
+        mut stream: impl futures_util::Stream<Item = Result<Message, E>> + Unpin,
+        mut sink: impl futures_util::Sink<Message> + Unpin,
+        writing: &mut bool,
+    ) -> ForwardEnd {
+        use ForwardEnd::*;
+        let (source, target, closed, eof, read_error, write_error, write_timeout) = match direction
+        {
+            Direction::ToUpstream => (
+                &self.client,
+                &self.upstream,
+                ClientClosed,
+                ClientEof,
+                ClientReadError,
+                UpstreamWriteError,
+                UpstreamWriteTimeout,
+            ),
+            Direction::ToClient => (
+                &self.upstream,
+                &self.client,
+                UpstreamClosed,
+                UpstreamEof,
+                UpstreamReadError,
+                ClientWriteError,
+                ClientWriteTimeout,
+            ),
+        };
+        loop {
+            tokio::task::consume_budget().await;
+            // Recheck before reading so sustained one-way traffic cannot starve a probe.
+            let (message, probe) = if let Some(payload) = target.begin_probe() {
+                (Message::Ping(payload), true)
+            } else {
+                let frame = tokio::select! {
+                    biased;
+                    frame = stream.next() => frame,
+                    _ = target.probe_due() => continue,
+                };
+                let message = match frame {
+                    None => return eof,
+                    Some(Err(_)) => return read_error,
+                    Some(Ok(Message::Close(_))) => return closed,
+                    Some(Ok(Message::Frame(_))) => continue,
+                    Some(Ok(message)) => message,
+                };
+                let pong = match &message {
+                    Message::Pong(payload) => Some(payload.as_ref()),
+                    _ => None,
+                };
+                if source.received(pong) {
+                    continue;
+                }
+                (message, false)
+            };
+            let bytes = message.len();
+            let metadata = (!probe).then(|| frame_metadata(&message));
+            source.pause();
+            *writing = true;
+            match timeout(self.limits.write, sink.send(message)).await {
+                Ok(Ok(())) => *writing = false,
+                Ok(Err(_)) => return write_error,
+                Err(_) => {
+                    // Give an already readable Close on the other leg priority.
+                    tokio::task::yield_now().await;
+                    return write_timeout;
+                }
+            }
+            if let Some((frame_type, event_type, preview)) = metadata {
+                let (sequence, session_id, direction) = {
+                    let mut summary = self.summary.lock().await;
+                    let (sequence, label) = match direction {
+                        Direction::ToUpstream => {
+                            (summary.note_client_frame(bytes), "client_to_upstream")
+                        }
+                        Direction::ToClient => {
+                            (summary.note_upstream_frame(bytes), "upstream_to_client")
+                        }
+                    };
+                    (sequence, summary.session_id.clone(), label)
+                };
+                let record =
+                    self.store
+                        .record_realtime_event(crate::observability::RealtimeEvent {
+                            session_id: &session_id,
+                            sequence,
+                            direction,
+                            frame_type,
+                            event_type: event_type.as_deref(),
+                            byte_count: bytes as u64,
+                            payload_preview: preview.as_deref(),
+                        });
+                match timeout(EVENT_STORE_TIMEOUT, record).await {
+                    Err(_) => eprintln!("realtime_event_store_timeout"),
+                    Ok(Err(_)) => eprintln!("realtime_event_store_failed"),
+                    Ok(Ok(())) => (),
+                }
+            } else {
+                target.flushed();
+            }
+            source.resume();
+        }
+    }
+}
+
 // Only an explicit Close frame ends a forwarding loop successfully.
-async fn forward_session<C, U>(
+#[allow(clippy::too_many_arguments)]
+async fn forward_session<C, U, S: futures_util::Sink<ClientMessage> + Unpin>(
     store: &crate::Store,
     shared: &Arc<Mutex<SessionSummary>>,
     guard: crate::lifecycle::RequestGuard,
     client_stream: &mut (impl futures_util::Stream<Item = Result<ClientMessage, C>> + Unpin),
     upstream_sink: &mut (impl futures_util::Sink<Message> + Unpin),
     upstream_stream: &mut (impl futures_util::Stream<Item = Result<Message, U>> + Unpin),
-    client_sink: &mut (impl futures_util::Sink<ClientMessage> + Unpin),
+    client_sink: &mut S,
+    limits: RealtimeLimits,
 ) {
-    let client_to_upstream = async {
-        while let Some(message) = client_stream.next().await {
-            let message = match message {
-                Ok(message) => message,
-                Err(_) => return ForwardEnd::ClientReadError,
-            };
-            let converted = match message {
-                ClientMessage::Text(text) => Message::Text(text.to_string().into()),
-                ClientMessage::Binary(bytes) => Message::Binary(bytes.to_vec().into()),
-                ClientMessage::Ping(bytes) => Message::Ping(bytes.to_vec().into()),
-                ClientMessage::Pong(bytes) => Message::Pong(bytes.to_vec().into()),
-                ClientMessage::Close(_) => return ForwardEnd::Closed,
-            };
-            let bytes = converted.len();
-            let (frame_type, event_type, preview) = frame_metadata(&converted);
-            if upstream_sink.send(converted).await.is_err() {
-                return ForwardEnd::UpstreamWriteError;
-            }
-            let (sequence, session_id) = {
-                let mut summary = shared.lock().await;
-                (summary.note_client_frame(bytes), summary.session_id.clone())
-            };
-            let _ = store
-                .record_realtime_event(crate::observability::RealtimeEvent {
-                    session_id: &session_id,
-                    sequence,
-                    direction: "client_to_upstream",
-                    frame_type,
-                    event_type: event_type.as_deref(),
-                    byte_count: bytes as u64,
-                    payload_preview: preview.as_deref(),
-                })
-                .await;
-        }
-        ForwardEnd::ClientEof
+    use ForwardEnd::*;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+
+    let session = Forwarding {
+        store,
+        summary: shared,
+        client: Heartbeat::new(limits),
+        upstream: Heartbeat::new(limits),
+        limits,
     };
-    let upstream_to_client = async {
-        while let Some(message) = upstream_stream.next().await {
-            let message = match message {
-                Ok(message) => message,
-                Err(_) => return ForwardEnd::UpstreamReadError,
-            };
-            let bytes = message.len();
-            let (frame_type, event_type, preview) = frame_metadata(&message);
-            let converted = match message {
-                Message::Text(text) => ClientMessage::Text(text.to_string().into()),
-                Message::Binary(bytes) => ClientMessage::Binary(bytes.to_vec().into()),
-                Message::Ping(bytes) => ClientMessage::Ping(bytes.to_vec().into()),
-                Message::Pong(bytes) => ClientMessage::Pong(bytes.to_vec().into()),
-                Message::Close(_) => return ForwardEnd::Closed,
-                Message::Frame(_) => continue,
-            };
-            if client_sink.send(converted).await.is_err() {
-                return ForwardEnd::ClientWriteError;
-            }
-            let (sequence, session_id) = {
-                let mut summary = shared.lock().await;
-                (
-                    summary.note_upstream_frame(bytes),
-                    summary.session_id.clone(),
-                )
-            };
-            let _ = store
-                .record_realtime_event(crate::observability::RealtimeEvent {
-                    session_id: &session_id,
-                    sequence,
-                    direction: "upstream_to_client",
-                    frame_type,
-                    event_type: event_type.as_deref(),
-                    byte_count: bytes as u64,
-                    payload_preview: preview.as_deref(),
-                })
-                .await;
-        }
-        ForwardEnd::UpstreamEof
-    };
+    let client_stream = client_stream.map(|item| item.map(from_client));
+    let mut client_sink =
+        client_sink.with(|message| std::future::ready(Ok::<_, S::Error>(to_client(message))));
+    let (mut writing_client, mut writing_upstream) = (false, false);
     let end = tokio::select! {
-        end = client_to_upstream => end,
-        end = upstream_to_client => end,
+        biased;
+        end = session.relay(Direction::ToUpstream, client_stream, &mut *upstream_sink, &mut writing_upstream) => end,
+        end = session.relay(Direction::ToClient, upstream_stream, &mut client_sink, &mut writing_client) => end,
+        _ = session.client.expired() => ClientHeartbeatTimeout,
+        _ = session.upstream.expired() => UpstreamHeartbeatTimeout,
     };
+
+    // Never resume a cancelled send. Flush the library's automatic Close reply
+    // and only send a new Close on the opposite, writable leg.
+    let close = |code| {
+        Message::Close(Some(CloseFrame {
+            code,
+            reason: Default::default(),
+        }))
+    };
+    let close_client = async {
+        if !writing_client {
+            let _ = match end {
+                ClientClosed => client_sink.flush().await,
+                UpstreamClosed => client_sink.send(close(CloseCode::Normal)).await,
+                UpstreamHeartbeatTimeout | UpstreamWriteTimeout => {
+                    client_sink.send(close(CloseCode::Error)).await
+                }
+                _ => return,
+            };
+        }
+    };
+    let close_upstream = async {
+        if !writing_upstream {
+            let _ = match end {
+                UpstreamClosed => upstream_sink.flush().await,
+                ClientClosed => upstream_sink.send(close(CloseCode::Normal)).await,
+                ClientHeartbeatTimeout | ClientWriteTimeout => {
+                    upstream_sink.send(close(CloseCode::Error)).await
+                }
+                _ => return,
+            };
+        }
+    };
+    let _ = timeout(CLOSE_GRACE, async {
+        tokio::join!(close_client, close_upstream);
+    })
+    .await;
     finish_session(store, shared, guard, end.reason()).await;
 }
 
@@ -541,8 +696,11 @@ async fn finish_session(
     guard: crate::lifecycle::RequestGuard,
     reason: &'static str,
 ) {
-    let mut summary = summary.lock().await;
-    summary.finish(reason);
+    let summary = {
+        let mut summary = summary.lock().await;
+        summary.finish(reason);
+        summary.clone()
+    };
     let status = if reason == "closed" {
         "success"
     } else {
@@ -563,7 +721,7 @@ async fn finish_session(
         summary.upstream_to_client_bytes,
         summary.sent_side_effect,
     );
-    let _ = store
+    if store
         .finish_realtime_session(
             &summary.session_id,
             status,
@@ -575,8 +733,14 @@ async fn finish_session(
                 upstream_to_client_bytes: summary.upstream_to_client_bytes,
             },
         )
-        .await;
-    let _ = guard.complete(status, 0, 0, Some(0)).await;
+        .await
+        .is_err()
+    {
+        eprintln!("realtime_session_finish_failed");
+    }
+    if guard.complete(status, 0, 0, Some(0)).await.is_err() {
+        eprintln!("realtime_request_finish_failed");
+    }
 }
 
 fn frame_metadata(message: &Message) -> (&'static str, Option<String>, Option<String>) {
@@ -601,6 +765,12 @@ fn frame_metadata(message: &Message) -> (&'static str, Option<String>, Option<St
 mod tests {
     use super::*;
     use futures_util::{sink, stream};
+
+    const LIMITS: RealtimeLimits = RealtimeLimits {
+        probe_after: Duration::from_secs(60),
+        grace: Duration::from_secs(30),
+        write: Duration::from_secs(120),
+    };
 
     async fn session(
         store: &crate::Store,
@@ -646,6 +816,269 @@ mod tests {
             (status.into(), status.into(), reason.into()),
             "{id}"
         );
+    }
+
+    fn incoming<T>() -> (
+        tokio::sync::mpsc::Sender<Result<T, ()>>,
+        impl futures_util::Stream<Item = Result<T, ()>> + Unpin,
+    ) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        (tx, stream::poll_fn(move |cx| rx.poll_recv(cx)))
+    }
+
+    fn outgoing<T>() -> (
+        impl futures_util::Sink<T> + Unpin,
+        tokio::sync::mpsc::Receiver<T>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let sink = sink::unfold(tx, |tx, frame| {
+            std::future::ready(tx.try_send(frame).map(|_| tx).map_err(|_| ()))
+        });
+        (sink, rx)
+    }
+
+    #[tokio::test]
+    async fn idle_sessions_probe_each_peer_without_recording_control_traffic() {
+        use tokio::time::{advance, pause, resume};
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&dir.path().join("idle.db"))
+            .await
+            .unwrap();
+        for reason in [
+            "client_heartbeat_timeout",
+            "upstream_heartbeat_timeout",
+            "closed",
+        ] {
+            let (summary, guard) = session(&store, reason).await;
+            let (client_tx, mut client) = incoming();
+            let (upstream_tx, mut upstream) = incoming();
+            let (mut client_sink, mut client_rx) = outgoing();
+            let (mut upstream_sink, mut upstream_rx) = outgoing();
+            pause();
+            let forward = forward_session(
+                &store,
+                &summary,
+                guard,
+                &mut client,
+                &mut upstream_sink,
+                &mut upstream,
+                &mut client_sink,
+                LIMITS,
+            );
+            tokio::pin!(forward);
+            assert!(futures_util::poll!(&mut forward).is_pending());
+            for cycle in 0..12 {
+                advance(LIMITS.probe_after + Duration::from_millis(1)).await;
+                assert!(futures_util::poll!(&mut forward).is_pending());
+                let ClientMessage::Ping(client_probe) = client_rx.try_recv().unwrap() else {
+                    panic!("expected a client probe")
+                };
+                let Message::Ping(upstream_probe) = upstream_rx.try_recv().unwrap() else {
+                    panic!("expected an upstream probe")
+                };
+                if cycle < 11 || reason == "upstream_heartbeat_timeout" {
+                    client_tx
+                        .try_send(Ok(ClientMessage::Pong(client_probe)))
+                        .unwrap();
+                }
+                if cycle < 11 || reason == "client_heartbeat_timeout" {
+                    upstream_tx
+                        .try_send(Ok(Message::Pong(upstream_probe)))
+                        .unwrap();
+                }
+                assert!(futures_util::poll!(&mut forward).is_pending());
+            }
+            advance(LIMITS.grace + Duration::from_millis(1)).await;
+            if reason == "closed" {
+                client_tx.try_send(Ok(ClientMessage::Close(None))).unwrap();
+            }
+            resume();
+            timeout(Duration::from_secs(5), forward).await.unwrap();
+            let status = if reason == "closed" {
+                "success"
+            } else {
+                "failed"
+            };
+            assert_finished(&store, reason, status, reason).await;
+            let close_code = if reason == "upstream_heartbeat_timeout" {
+                let ClientMessage::Close(Some(frame)) = client_rx.try_recv().unwrap() else {
+                    panic!("expected client close")
+                };
+                frame.code
+            } else {
+                let Message::Close(Some(frame)) = upstream_rx.try_recv().unwrap() else {
+                    panic!("expected upstream close")
+                };
+                u16::from(frame.code)
+            };
+            assert_eq!(close_code, if reason == "closed" { 1000 } else { 1011 });
+            let events: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM realtime_events WHERE session_id = ?")
+                    .bind(reason)
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(events, 0);
+            let summary = summary.lock().await;
+            assert!(!summary.sent_side_effect);
+            assert_eq!(
+                summary.client_to_upstream_frames + summary.upstream_to_client_frames,
+                0
+            );
+            assert_eq!(
+                summary.client_to_upstream_bytes + summary.upstream_to_client_bytes,
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_frame_or_probe_times_out_once_on_the_destination() {
+        use std::cell::Cell;
+        use tokio::time::{advance, pause, resume};
+
+        fn writer<T>(blocked: bool, writes: &Cell<usize>) -> impl futures_util::Sink<T> + Unpin {
+            sink::unfold((), move |(), _| {
+                writes.set(writes.get() + 1);
+                if blocked {
+                    futures_util::future::Either::Left(std::future::pending())
+                } else {
+                    futures_util::future::Either::Right(std::future::ready(Ok::<_, ()>(())))
+                }
+            })
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&dir.path().join("blocked.db"))
+            .await
+            .unwrap();
+        for (index, (to_client, probe)) in
+            [(true, false), (false, false), (true, true), (false, true)]
+                .into_iter()
+                .enumerate()
+        {
+            let id = format!("blocked-{index}");
+            let (summary, guard) = session(&store, &id).await;
+            let (client_tx, mut client) = incoming();
+            let (upstream_tx, mut upstream) = incoming();
+            if !probe {
+                if to_client {
+                    upstream_tx
+                        .try_send(Ok(Message::Binary(Default::default())))
+                        .unwrap();
+                } else {
+                    client_tx
+                        .try_send(Ok(ClientMessage::Binary(Default::default())))
+                        .unwrap();
+                }
+            }
+            let client_writes = Cell::new(0);
+            let upstream_writes = Cell::new(0);
+            let mut client_sink = writer(to_client, &client_writes);
+            let mut upstream_sink = writer(!to_client, &upstream_writes);
+            pause();
+            let forward = forward_session(
+                &store,
+                &summary,
+                guard,
+                &mut client,
+                &mut upstream_sink,
+                &mut upstream,
+                &mut client_sink,
+                LIMITS,
+            );
+            tokio::pin!(forward);
+            assert!(futures_util::poll!(&mut forward).is_pending());
+            if probe {
+                advance(LIMITS.probe_after + Duration::from_millis(1)).await;
+                assert!(futures_util::poll!(&mut forward).is_pending());
+            }
+            // The source reader cannot see replies while the destination is stuck.
+            advance(LIMITS.probe_after + Duration::from_millis(1)).await;
+            assert!(futures_util::poll!(&mut forward).is_pending());
+            advance(LIMITS.grace + Duration::from_millis(1)).await;
+            assert!(futures_util::poll!(&mut forward).is_pending());
+            advance(LIMITS.write - LIMITS.probe_after - LIMITS.grace).await;
+            resume();
+            timeout(Duration::from_secs(5), forward).await.unwrap();
+            let reason = if to_client {
+                "client_write_timeout"
+            } else {
+                "upstream_write_timeout"
+            };
+            assert_finished(&store, &id, "failed", reason).await;
+            assert_eq!(
+                if to_client {
+                    client_writes.get()
+                } else {
+                    upstream_writes.get()
+                },
+                1
+            );
+            assert!(!summary.lock().await.sent_side_effect);
+        }
+    }
+
+    #[tokio::test]
+    async fn business_frames_and_peer_control_frames_still_reach_the_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&dir.path().join("frames.db"))
+            .await
+            .unwrap();
+        let (summary, guard) = session(&store, "frames").await;
+        let mut client = stream::iter([
+            Ok::<_, ()>(ClientMessage::Binary(bytes::Bytes::from_static(b"audio"))),
+            Ok(ClientMessage::Pong(Default::default())),
+            Ok(ClientMessage::Close(None)),
+        ]);
+        let mut sent = Vec::new();
+        let mut upstream_sink = sink::unfold((), |(), frame| {
+            sent.push(frame);
+            std::future::ready(Ok::<_, ()>(()))
+        });
+        forward_session(
+            &store,
+            &summary,
+            guard,
+            &mut client,
+            &mut upstream_sink,
+            &mut stream::pending::<Result<Message, ()>>(),
+            &mut sink::drain(),
+            LIMITS,
+        )
+        .await;
+        assert_finished(&store, "frames", "success", "closed").await;
+        assert!(matches!(
+            sent.as_slice(),
+            [Message::Binary(_), Message::Pong(_), Message::Close(_)]
+        ));
+        let events: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM realtime_events WHERE session_id = ?")
+                .bind("frames")
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(events, 2);
+        let summary = summary.lock().await;
+        assert!(summary.sent_side_effect);
+        assert_eq!(summary.client_to_upstream_frames, 2);
+        assert_eq!(summary.client_to_upstream_bytes, 5);
+    }
+
+    #[tokio::test]
+    async fn session_finish_failure_still_settles_the_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::Store::connect(&directory.path().join("finish.db"))
+            .await
+            .unwrap();
+        let (summary, guard) = session(&store, "finish").await;
+        // Force the session counter conversion to fail before its UPDATE.
+        summary.lock().await.client_to_upstream_frames = u64::MAX;
+        finish_session(&store, &summary, guard, "client_heartbeat_timeout").await;
+        let status: (String, String) = sqlx::query_as(
+            "SELECT r.status, s.status FROM realtime_sessions s JOIN requests r ON s.request_id = r.id WHERE s.id = ?",
+        ).bind("finish").fetch_one(&store.pool).await.unwrap();
+        assert_eq!(status, ("failed".into(), "connecting".into()));
     }
 
     #[tokio::test]
@@ -707,6 +1140,7 @@ mod tests {
                 &mut sink::unfold((), |(), _| std::future::ready(Err(()))),
                 &mut upstream,
                 &mut sink::unfold((), |(), _| std::future::ready(Err(()))),
+                LIMITS,
             )
             .await;
             assert_finished(&store, &id, status, reason).await;
@@ -741,6 +1175,7 @@ mod tests {
                         guard,
                         activity,
                         std::time::Duration::from_secs(5),
+                        LIMITS,
                     )
                 })
             }),
