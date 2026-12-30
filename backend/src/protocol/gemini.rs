@@ -104,8 +104,10 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
         Some(_) => return Err("unsupported_feature: multiple candidates".into()),
     }
     remove_shared_generation_fields(&mut generation);
-    if generation.get("thinkingConfig").is_some_and(Value::is_null) {
-        generation.remove("thinkingConfig");
+    for key in ["thinkingConfig", "thinking_config"] {
+        if generation.get(key).is_some_and(Value::is_null) {
+            generation.remove(key);
+        }
     }
     let instruction = root.get("systemInstruction");
     let alias = root.get("system_instruction");

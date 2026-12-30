@@ -402,6 +402,10 @@ fn generation_extra_survives_native_roundtrip() {
     for config in [
         generation(),
         json!({
+            "responseJsonSchema":{"const":{"thinkingConfig":null,"thinking_config":null}},
+            "future":null
+        }),
+        json!({
             "responseJsonSchema":{"type":"array","items":{"anyOf":[{"type":"number"},{"type":"null"}]}},
             "future":{"enabled":false,"values":[0,null,{"nested":true}]}
         }),
@@ -652,28 +656,49 @@ async fn generation_projection_skips_only_incompatible_plugins() {
 
 #[tokio::test]
 async fn null_thinking_config_allows_ordinary_plugin_calls() {
-    for config in [json!({}), json!({"thinkingConfig":null})] {
-        let body = configured(config);
-        let request = native(body.clone()).unwrap();
-        assert!(request.gemini_generation_extra.is_empty());
-        assert_eq!(gemini(&request)["generationConfig"], json!({}));
-        let gateway = Gateway::new(&[Target::Plugin], 1, Default::default()).await;
-        let response = gateway.post(GENERATE).json(&body).send().await.unwrap();
-        assert_eq!(response.status(), 200);
-        assert_eq!(
-            gateway
-                .state
-                .store
-                .plugin_kv_get("native", "fetch")
-                .await
-                .unwrap()
-                .as_deref(),
-            Some("called")
-        );
+    for outer in ["generationConfig", "generation_config"] {
+        for config in [
+            json!({}),
+            json!({"thinkingConfig":null}),
+            json!({"thinking_config":null}),
+        ] {
+            let mut body = prompt();
+            body[outer] = config;
+            let request = native(body.clone()).unwrap();
+            assert!(request.gemini_generation_extra.is_empty(), "{body}");
+            assert_eq!(gemini(&request)["generationConfig"], json!({}));
+            let gateway = Gateway::new(&[Target::Plugin], 1, Default::default()).await;
+            let response = gateway.post(GENERATE).json(&body).send().await.unwrap();
+            assert_eq!(response.status(), 200, "{body}");
+            assert_eq!(
+                gateway
+                    .state
+                    .store
+                    .plugin_kv_get("native", "fetch")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("called")
+            );
+        }
     }
-    let config = json!({"thinkingConfig":null,"candidateCount":1});
+    let config = json!({"thinkingConfig":null,"thinking_config":null,"candidateCount":1});
     let wire = plugin_fallback(GENERATE, configured(config)).await;
     assert_eq!(wire["generationConfig"], json!({"candidateCount":1}));
+}
+
+#[tokio::test]
+async fn non_null_thinking_config_requires_native_projection() {
+    for outer in ["generationConfig", "generation_config"] {
+        for inner in ["thinkingConfig", "thinking_config"] {
+            for value in [json!({}), json!({"thinkingBudget":128})] {
+                let mut body = prompt();
+                body[outer] = json!({(inner):value});
+                let wire = plugin_fallback(GENERATE, body.clone()).await;
+                assert_eq!(wire["generationConfig"], body[outer], "{body}");
+            }
+        }
+    }
 }
 
 const CHAT: &str = "/v1/chat/completions";
