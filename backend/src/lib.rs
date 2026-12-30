@@ -32,6 +32,7 @@ pub mod plugin_install;
 mod plugin_session;
 pub mod policy;
 pub mod privacy;
+mod private_file;
 pub mod probe;
 pub mod protocol;
 pub mod provider_monitor;

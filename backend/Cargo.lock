@@ -4044,6 +4044,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "keyring",
+ "libc",
  "lmfpd",
  "p256",
  "percent-encoding",
@@ -4077,6 +4078,7 @@ dependencies = [
  "wasmtime",
  "wat",
  "webauthn-rs-core",
+ "windows-sys 0.61.2",
  "zeroize",
  "zip",
 ]
