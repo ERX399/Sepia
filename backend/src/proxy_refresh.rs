@@ -4,7 +4,7 @@
 //! cancel before the nodes are merged. (The periodic sweep runs the same
 //! refresh directly and waits for it.)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -153,12 +153,15 @@ impl ProxyRefreshJobs {
         self.0.lock().unwrap().get(&subscription_id).cloned()
     }
 
-    fn insert(&self, job: Arc<ProxyRefreshJob>) -> Arc<ProxyRefreshJob> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert(job.subscription_id, job.clone());
-        job
+    fn claim(&self, job: Arc<ProxyRefreshJob>) -> (Arc<ProxyRefreshJob>, bool) {
+        let mut jobs = self.0.lock().unwrap();
+        match jobs.entry(job.subscription_id) {
+            Entry::Occupied(entry) if entry.get().is_running() => (entry.get().clone(), false),
+            entry => {
+                entry.insert_entry(job.clone());
+                (job, true)
+            }
+        }
     }
 
     /// Forgets the subscription's job once the subscription is deleted. A
@@ -183,9 +186,23 @@ pub fn start_refresh(
     if let Some(job) = state.proxy_refresh_jobs.running(subscription_id) {
         return job;
     }
-    let job = state
-        .proxy_refresh_jobs
-        .insert(ProxyRefreshJob::new(subscription_id, pool_id));
+    start_prepared(
+        state,
+        ProxyRefreshJob::new(subscription_id, pool_id),
+        client,
+    )
+}
+
+fn start_prepared(
+    state: &crate::server::AppState,
+    candidate: Arc<ProxyRefreshJob>,
+    client: reqwest::Client,
+) -> Arc<ProxyRefreshJob> {
+    let subscription_id = candidate.subscription_id;
+    let (job, created) = state.proxy_refresh_jobs.claim(candidate);
+    if !created {
+        return job;
+    }
     let task_state = state.clone();
     let task_job = job.clone();
     let activity = state.maintenance().track();
@@ -220,6 +237,75 @@ mod tests {
         ProxyRefreshJob::new(7, 3)
     }
 
+    #[tokio::test]
+    async fn manual_refresh_one_fetch() {
+        use crate::job_test::{bounded, finished, race, source};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::job_test::state(dir.path()).await;
+        let store = &state.store;
+        let pool = store.create_proxy_pool("manual", 3, 60).await.unwrap().id;
+        let (feed, mut downloads) = source().await;
+        let (other_feed, mut independent) = source().await;
+        let id = store
+            .create_proxy_subscription(pool, &feed, "raw", 600, true)
+            .await
+            .unwrap()
+            .id;
+        let other = store
+            .create_proxy_subscription(pool, &other_feed, "raw", 600, true)
+            .await
+            .unwrap()
+            .id;
+        let mut events = state.events.subscribe();
+        let jobs = &state.proxy_refresh_jobs;
+        for cancel in [true, false] {
+            let callers = state.clone();
+            let [a, b] = race(move |_, barrier| {
+                let candidate = ProxyRefreshJob::new(id, pool);
+                let client = callers.http();
+                barrier.wait();
+                super::start_prepared(&callers, candidate, client)
+            })
+            .await;
+            assert!(Arc::ptr_eq(&a, &b));
+            assert!(Arc::ptr_eq(&a, &jobs.get(id).unwrap()));
+            let reply = bounded(downloads.recv()).await.unwrap();
+            let parallel = super::start_refresh(&state, pool, other, state.http());
+            let _pending = bounded(independent.recv()).await.unwrap();
+            jobs.running(other).unwrap().cancel();
+            finished(&parallel.finished).await;
+            assert_eq!(parallel.snapshot().phase, "cancelled");
+            assert!(!a.is_cancelled());
+            if cancel {
+                jobs.running(id).unwrap().cancel();
+                finished(&a.finished).await;
+                assert_eq!(a.snapshot().phase, "cancelled");
+                assert!(store.proxy_entries(pool).await.unwrap().is_empty());
+                assert!(
+                    store
+                        .proxy_subscription(pool, id)
+                        .await
+                        .unwrap()
+                        .last_refreshed_at
+                        .is_none()
+                );
+            } else {
+                reply.send("http://192.0.2.1:8080").unwrap();
+                finished(&a.finished).await;
+                assert_eq!(a.snapshot().phase, "done");
+                assert_eq!(a.snapshot().result.unwrap().last_imported, 1);
+                assert_eq!(store.proxy_entries(pool).await.unwrap().len(), 1);
+                assert_eq!(
+                    bounded(events.recv()).await.unwrap(),
+                    ["providers", "routes"]
+                );
+            }
+            assert!(downloads.is_empty());
+            assert!(events.try_recv().is_err());
+        }
+    }
+
     #[test]
     fn a_job_reports_the_download_bytes_and_the_phases() {
         let job = fresh_job();
@@ -251,7 +337,8 @@ mod tests {
     #[test]
     fn a_cancelled_or_failed_job_keeps_its_reason_and_no_result() {
         let jobs = ProxyRefreshJobs::default();
-        let job = jobs.insert(fresh_job());
+        let (job, created) = jobs.claim(fresh_job());
+        assert!(created);
         assert!(jobs.running(7).is_some());
         assert!(!job.is_cancelled());
         job.cancel();
@@ -269,7 +356,8 @@ mod tests {
         assert!(jobs.running(8).is_none());
 
         // A later job replaces the finished one.
-        let next = jobs.insert(fresh_job());
+        let (next, created) = jobs.claim(fresh_job());
+        assert!(created);
         assert!(jobs.running(7).is_some());
         next.end(
             "failed",
@@ -286,9 +374,14 @@ mod tests {
         jobs.remove(7);
         jobs.remove(8);
         assert!(jobs.get(7).is_none() && jobs.running(7).is_none());
-        let running = jobs.insert(fresh_job());
+        let (running, created) = jobs.claim(fresh_job());
+        assert!(created);
         jobs.remove(7);
         assert!(jobs.get(7).is_none());
         assert!(running.is_running());
+        let (replacement, created) = jobs.claim(fresh_job());
+        assert!(created && !Arc::ptr_eq(&running, &replacement));
+        running.end("failed", Err("subscription removed".into()));
+        assert!(Arc::ptr_eq(&replacement, &jobs.running(7).unwrap()));
     }
 }
