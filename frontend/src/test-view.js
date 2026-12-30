@@ -4,7 +4,7 @@ import { compileFunction } from 'node:vm'
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import ts from 'typescript'
-import { ApiError } from './api.ts'
+import * as gateway from './api.ts'
 import { translations } from './i18n.ts'
 import { translate } from './translation.ts'
 
@@ -20,7 +20,7 @@ export async function mountView(t, path, name, workspace, api) {
       useTranslation: () => (key, values) => translate(translations, workspace.language || 'English', key, values),
       useLocale: () => 'en',
     },
-    '../api': { ApiError, api },
+    '../api': { ...gateway, api },
     './UI': ui, '../components/UI': ui, './Dropdown': ui,
   }
   function load(file) {

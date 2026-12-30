@@ -4094,7 +4094,8 @@ async fn list_plugins(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
 ) -> Response {
-    match plugin_list_value(&state, session.role == UserRole::Admin).await {
+    let admin = session.role == UserRole::Admin;
+    match plugin_list_projection(&state, admin, admin).await {
         Ok(records) => Json(records).into_response(),
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
@@ -4106,6 +4107,31 @@ async fn list_plugins(
 pub(crate) async fn plugin_list_value(
     state: &AppState,
     include_sensitive_config: bool,
+) -> Result<Vec<Value>, String> {
+    plugin_list_projection(state, include_sensitive_config, false).await
+}
+
+// Match host_http's exact origin comparison. Never return paths or queries
+// from declarations that cannot match a request.
+fn add_http_origins(value: &mut Value, declared: &[String]) {
+    let origins: Vec<_> = declared
+        .iter()
+        .filter_map(|raw| {
+            let url = url::Url::parse(raw).ok()?;
+            let origin = raw.trim_end_matches('/');
+            (matches!(url.scheme(), "http" | "https")
+                && url.origin().ascii_serialization() == origin)
+                .then_some(origin)
+        })
+        .collect();
+    value["http_origins_invalid"] = json!(origins.len() != declared.len());
+    value["http_origins"] = json!(origins);
+}
+
+async fn plugin_list_projection(
+    state: &AppState,
+    include_sensitive_config: bool,
+    include_http_origins: bool,
 ) -> Result<Vec<Value>, String> {
     Ok(state
         .store
@@ -4122,7 +4148,7 @@ pub(crate) async fn plugin_list_value(
             } else {
                 redact_plugin_schema_defaults(&record.manifest.config_schema)
             };
-            json!({
+            let mut value = json!({
                 "id": record.id,
                 "name": record.name,
                 "version": record.version,
@@ -4140,7 +4166,11 @@ pub(crate) async fn plugin_list_value(
                 "sha256": record.sha256,
                 "installed_at": record.installed_at,
                 "updated_at": record.updated_at,
-            })
+            });
+            if include_http_origins {
+                add_http_origins(&mut value, &record.manifest.http_origins);
+            }
+            value
         })
         .collect())
 }
@@ -4159,26 +4189,72 @@ fn redact_plugin_schema_defaults(value: &Value) -> Value {
         _ => value.clone(),
     }
 }
-async fn install_plugin(
-    State(state): State<AppState>,
+async fn read_plugin_package(
     mut multipart: axum::extract::Multipart,
-) -> Response {
-    let mut package: Option<Vec<u8>> = None;
-    while let Ok(Some(field)) = multipart.next_field().await {
+) -> Result<crate::plugin::Package, String> {
+    let mut package = None;
+    while let Some(field) = multipart.next_field().await.map_err(|e| e.to_string())? {
         if field.name() == Some("package") {
-            match field.bytes().await {
-                Ok(bytes) => package = Some(bytes.to_vec()),
-                Err(message) => return error(StatusCode::BAD_REQUEST, message.to_string()),
-            }
+            package = Some(field.bytes().await.map_err(|e| e.to_string())?);
         }
     }
-    let Some(package) = package else {
-        return error(StatusCode::BAD_REQUEST, "package field required");
+    crate::plugin::parse_package(&package.ok_or("package field required")?)
+}
+
+// Parsing validates the archive and manifest without compiling or invoking the module.
+async fn preview_plugin(multipart: axum::extract::Multipart) -> Response {
+    let Ok(parsed) = read_plugin_package(multipart).await else {
+        return error(StatusCode::BAD_REQUEST, "invalid plugin package");
     };
-    let parsed = match crate::plugin::parse_package(&package) {
+    let mut value = json!({
+        "id": parsed.manifest.id,
+        "name": parsed.manifest.name,
+        "version": parsed.manifest.version,
+        "sha256": parsed.sha256,
+        "permissions": parsed.manifest.permissions,
+    });
+    add_http_origins(&mut value, &parsed.manifest.http_origins);
+    Json(value).into_response()
+}
+
+// Existing API clients may omit both fields. A console review always binds
+// the version and the digest of the entire archive, including its manifest.
+#[derive(Deserialize)]
+struct PluginReview {
+    reviewed_version: Option<String>,
+    reviewed_sha256: Option<String>,
+}
+
+impl PluginReview {
+    fn matches(&self, version: &str, sha256: &str) -> bool {
+        match (&self.reviewed_version, &self.reviewed_sha256) {
+            (None, None) => true,
+            (Some(v), Some(hash)) => v == version && hash == sha256,
+            _ => false,
+        }
+    }
+}
+
+fn stale_plugin_review() -> Response {
+    coded_error(
+        StatusCode::CONFLICT,
+        "plugin_review_changed",
+        "plugin package changed since review",
+    )
+}
+
+async fn install_plugin(
+    State(state): State<AppState>,
+    Query(review): Query<PluginReview>,
+    multipart: axum::extract::Multipart,
+) -> Response {
+    let parsed = match read_plugin_package(multipart).await {
         Ok(parsed) => parsed,
         Err(message) => return error(StatusCode::BAD_REQUEST, message),
     };
+    if !review.matches(&parsed.manifest.version, &parsed.sha256) {
+        return stale_plugin_review();
+    }
     // Compiling the module, a `plugin.migrate` hook and the runtime reload
     // take as long as the WASM does; they run as a job (no cancellation, see
     // `plugin_install.rs`) the console follows through `plugin_install_status`.
@@ -4225,6 +4301,7 @@ async fn plugin_install_status(
 async fn set_plugin_enabled(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(review): Query<PluginReview>,
     Json(input): Json<serde_json::Value>,
 ) -> Response {
     let enabled = input
@@ -4238,7 +4315,20 @@ async fn set_plugin_enabled(
         return error(StatusCode::CONFLICT, "plugin is uninstalling");
     }
     let status = if enabled { "enabled" } else { "disabled" };
-    if let Err(message) = state.store.set_plugin_enabled(&id, enabled, status).await {
+    if enabled && !review.matches(&record.version, &record.sha256) {
+        return stale_plugin_review();
+    }
+    if enabled && review.reviewed_sha256.is_some() {
+        match state
+            .store
+            .enable_reviewed_plugin(&id, &record.sha256)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return stale_plugin_review(),
+            Err(message) => return error(StatusCode::BAD_REQUEST, message),
+        }
+    } else if let Err(message) = state.store.set_plugin_enabled(&id, enabled, status).await {
         return error(StatusCode::BAD_REQUEST, message);
     }
     if let Err(message) = state.plugins.write().await.reload(&state.store).await {
@@ -4453,8 +4543,8 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     }
     // The metadata sync job publishes providers+routes itself, once, when it
     // has applied a catalog: starting, reading or cancelling it changes
-    // nothing an open console re-reads.
-    if path == "/models/metadata/sync" {
+    // nothing an open console re-reads. A package preview only parses the archive.
+    if path == "/models/metadata/sync" || path == "/plugins/install/preview" {
         return None;
     }
     // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe`,
@@ -4685,6 +4775,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/requests/{id}/attempts", get(attempts))
         .route("/requests/{id}/bodies", get(request_bodies))
         .route("/plugins", get(list_plugins))
+        .route("/plugins/install/preview", post(preview_plugin))
         .route(
             "/plugins/install",
             post(install_plugin).get(plugin_install_status),

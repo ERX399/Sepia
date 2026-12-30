@@ -115,6 +115,8 @@ export type Plugin = {
   status: string
   events: string[]
   permissions: string[]
+  httpOrigins?: string[]
+  httpOriginsInvalid?: boolean
   priority: number
   hasUi: boolean
   uiTitle: string

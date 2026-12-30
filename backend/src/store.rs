@@ -3959,6 +3959,22 @@ impl Store {
         }
         Ok(())
     }
+    // An upgrade can replace the package between the review check and this write.
+    pub(crate) async fn enable_reviewed_plugin(
+        &self,
+        id: &str,
+        sha256: &str,
+    ) -> Result<bool, String> {
+        let result = sqlx::query("UPDATE plugins SET enabled = ?, status = 'enabled', updated_at = ? WHERE id = ? AND sha256 = ? AND status <> 'uninstalling'")
+            .bind(true)
+            .bind(Utc::now().to_rfc3339())
+            .bind(id)
+            .bind(sha256)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(result.rows_affected() > 0)
+    }
     pub async fn set_plugin_enabled(
         &self,
         id: &str,
