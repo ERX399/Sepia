@@ -144,7 +144,11 @@ try {
       assert.notEqual(phase, 'failed', `update failed: ${error}`)
       if ((await api('version')).version === next) break
     } catch (err) {
-      if (!(err instanceof TypeError && err.cause)) throw err
+      // Two answers are expected while the gateway replaces itself: the old
+      // process refusing connections, and the old process answering 503 while
+      // it drains in-flight work before the handoff.
+      const draining = err instanceof assert.AssertionError && err.actual === 503
+      if (!(err instanceof TypeError && err.cause) && !draining) throw err
     }
     assert.ok(Date.now() < restarted, 'Timeout waiting for the restarted gateway')
     await delay(150)
