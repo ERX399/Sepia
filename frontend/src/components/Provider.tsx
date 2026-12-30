@@ -43,7 +43,15 @@ export function ProviderMark({ name, short, color, small = false }: Pick<Provide
   return <span className={`provider-mark ${small ? 'small' : ''}`} style={{ background: `${color}14`, color }} aria-label={name}>{short}</span>
 }
 
-export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provider }: { open: boolean; onClose: () => void; onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>; onDelete?: () => void; onTest?: (provider: Provider, keyId?: number, secret?: string, signal?: AbortSignal) => Promise<string[]>; provider?: Provider | null }) {
+export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest, provider }: {
+  open: boolean
+  saving: boolean
+  onClose: () => void
+  onSave: (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => Promise<void>
+  onDelete?: () => void
+  onTest?: (provider: Provider, keyId?: number, secret?: string, signal?: AbortSignal) => Promise<string[]>
+  provider?: Provider | null
+}) {
   const [name, setName] = useState('')
   const { channelGroups, plugins, notify, run } = useWorkspace()
   const t = useTranslation()
@@ -433,6 +441,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   }
   const submit = async (event: React.FormEvent) => {
     event.preventDefault()
+    if (saving) return
     if (!name.trim()) { notify(t('channelNameRequired')); return }
     if (!provider && !visibleKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
@@ -440,20 +449,18 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!models.length) { notify(t('modelsRequired')); return }
     const rewriteIssues = validateRewrite(rewrite)
     if (rewriteIssues.length) { notify(t(rewriteIssues[0].key, rewriteIssues[0].values)); return }
-    try {
-      // Single-address channels keep only the first address; keys of dropped
-      // addresses are deleted by the endpoint cascade, so never submit them.
-      // Stored keys with a new value are replaced in place by key id; blank
-      // stored keys keep their row and model scope.
-      const { activeDrafts, submitKeys, wireKeys, removed } = planProviderKeySave(keyDrafts, endpointDrafts, mode, removedKeyIds, Boolean(provider))
-      if (activeDrafts.some((entry) => !submitKeys.some((key) => key.endpointId === entry.id))) {
-        notify(t('apiKeyRequired'))
-        return
-      }
-      const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
-      const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, monitor: { providerId: provider?.id || 0, enabled: monitorEnabled, intervalSeconds: provider?.monitor?.intervalSeconds ?? 60, timeoutSeconds: provider?.monitor?.timeoutSeconds ?? 10, failureThreshold: provider?.monitor?.failureThreshold ?? 1, recoveryThreshold: provider?.monitor?.recoveryThreshold ?? 1, status: provider?.monitor?.status || 'unknown', consecutiveFailures: provider?.monitor?.consecutiveFailures || 0, consecutiveSuccesses: provider?.monitor?.consecutiveSuccesses || 0, lastCheckedAt: provider?.monitor?.lastCheckedAt || null, lastSuccessAt: provider?.monitor?.lastSuccessAt || null, lastError: provider?.monitor?.lastError || '', lastLatencyMs: provider?.monitor?.lastLatencyMs || null }, ...rewrite }
-      await onSave(saved, wireKeys, removed)
-    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+    // Single-address channels keep only the first address; keys of dropped
+    // addresses are deleted by the endpoint cascade, so never submit them.
+    // Stored keys with a new value are replaced in place by key id; blank
+    // stored keys keep their row and model scope.
+    const { activeDrafts, submitKeys, wireKeys, removed } = planProviderKeySave(keyDrafts, endpointDrafts, mode, removedKeyIds, Boolean(provider))
+    if (activeDrafts.some((entry) => !submitKeys.some((key) => key.endpointId === entry.id))) {
+      notify(t('apiKeyRequired'))
+      return
+    }
+    const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
+    const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, monitor: { providerId: provider?.id || 0, enabled: monitorEnabled, intervalSeconds: provider?.monitor?.intervalSeconds ?? 60, timeoutSeconds: provider?.monitor?.timeoutSeconds ?? 10, failureThreshold: provider?.monitor?.failureThreshold ?? 1, recoveryThreshold: provider?.monitor?.recoveryThreshold ?? 1, status: provider?.monitor?.status || 'unknown', consecutiveFailures: provider?.monitor?.consecutiveFailures || 0, consecutiveSuccesses: provider?.monitor?.consecutiveSuccesses || 0, lastCheckedAt: provider?.monitor?.lastCheckedAt || null, lastSuccessAt: provider?.monitor?.lastSuccessAt || null, lastError: provider?.monitor?.lastError || '', lastLatencyMs: provider?.monitor?.lastLatencyMs || null }, ...rewrite }
+    await onSave(saved, wireKeys, removed)
   }
   const openGroupManager = () => setGroupOpen(true)
   const groupLabel = (id: string) => {
@@ -474,7 +481,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
       return { ...entry, endpoint: nextId ? `plugin://${nextId}` : '' }
     }))
   }
-  const busy = runs.length > 0
+  const busy = saving || runs.length > 0
   const syncStatus = modelSyncRun ? modelSyncRun.status : (provider?.modelSyncStatus ?? null)
   // The gateway's own status is translated. Text it stored without a status
   // this console knows shows as-is until a sync runs here.

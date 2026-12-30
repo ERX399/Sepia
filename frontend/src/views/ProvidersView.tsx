@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import { Filter, Pencil, Plus, Search, Trash2 } from 'lucide-react'
 import { openAIEndpointPolicies, protocolOf, useWorkspace, useTranslation, type Provider } from '../workspace'
-import { ApiError, api, providerInput, type ApiProvider, type ProviderKeyDraft } from '../api'
+import { ApiError, api, providerInput, type ApiProvider } from '../api'
 import { ProviderDialog, ProviderMark } from '../components/Provider'
 import { ChannelGroupsDialog } from '../components/ChannelGroupsDialog'
 import { DialogActions, Modal, SectionHeading, StatusDot, StatusText, Toggle } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
+import { useProviderEditor } from '../use-provider-editor'
 import { enabledFirst } from '../management-list'
 
 export function ProvidersView() {
@@ -29,8 +30,6 @@ export function ProvidersView() {
     return `${t('openaiCompatible')} · ${t(openAIEndpointPolicies[protocol])}`
   }
 
-  const [editing, setEditing] = useState<Provider | null>(null)
-  const [dialogOpen, setDialogOpen] = useState(false)
   const [deleting, setDeleting] = useState<Provider | null>(null)
   const [removing, setRemoving] = useState(false)
   const [query, setQuery] = useState('')
@@ -53,15 +52,14 @@ export function ProvidersView() {
     (provider) => provider.enabled,
   )
 
-  const save = async (provider: Provider, keys: ProviderKeyDraft[], removedKeyIds: number[]) => {
-    const existing = providers.some((item) => item.id === provider.id)
+  const { editor, open, close, save } = useProviderEditor(canEdit, async ({ provider, keys, removedKeyIds, existing }, isCurrent) => {
     const input = providerInput(provider, keys, existing ? removedKeyIds : undefined)
     try {
       await run(() =>
         api(existing ? `/api/v1/providers/${provider.id}` : '/api/v1/providers', {
           method: existing ? 'PUT' : 'POST',
           body: JSON.stringify(input),
-        }), ['providers', 'routes'],
+        }), ['providers', 'routes'], isCurrent,
       )
     } catch (cause) {
       // The gateway commits a new provider before its follow-up steps (the
@@ -80,20 +78,12 @@ export function ProvidersView() {
             )
           : undefined
       if (!created) throw cause
-      await run(async () => undefined, ['providers', 'routes'])
-      setDialogOpen(false)
-      setEditing(null)
-      notify(message)
-      return
+      await run(async () => undefined, ['providers', 'routes'], isCurrent)
+      return message
     }
-    setDialogOpen(false)
-    setEditing(null)
-    notify(
-      editing
-        ? t('providerUpdated', { name: provider.name })
-        : t('providerConnected', { name: provider.name }),
-    )
-  }
+    return t(existing ? 'providerUpdated' : 'providerConnected', { name: provider.name })
+  })
+  const editing = editor?.provider
 
   const removeProvider = async () => {
     if (!deleting || removing) return
@@ -104,7 +94,6 @@ export function ProvidersView() {
       )
       notify(t('providerRemoved', { name: deleting.name }))
       setDeleting(null)
-      setEditing(null)
     } catch (cause) {
       notify(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -126,10 +115,7 @@ export function ProvidersView() {
             type="button"
             className="button primary"
             disabled={!canEdit}
-            onClick={() => {
-              setEditing(null)
-              setDialogOpen(true)
-            }}
+            onClick={() => open()}
           >
             <Plus size={16} />
             {t('addProvider')}
@@ -248,10 +234,7 @@ export function ProvidersView() {
                           disabled={!canEdit}
                           aria-label={t('editNamed', { name: provider.name })}
                           title={t('editNamed', { name: provider.name })}
-                          onClick={() => {
-                            setEditing(provider)
-                            setDialogOpen(true)
-                          }}
+                          onClick={() => open(provider)}
                         >
                           <Pencil size={15} />
                         </button>
@@ -310,12 +293,10 @@ export function ProvidersView() {
       </section>
 
       <ProviderDialog
-        key={editing?.id || 'new'}
-        open={canEdit && dialogOpen}
-        onClose={() => {
-          setDialogOpen(false)
-          setEditing(null)
-        }}
+        key={editor?.id}
+        open={canEdit && !!editor}
+        saving={!!editor?.saving}
+        onClose={close}
         provider={editing}
         onSave={save}
         onTest={async (provider, keyId, secret, signal) =>
@@ -341,7 +322,7 @@ export function ProvidersView() {
           editing && canEdit
             ? () => {
                 setDeleting(editing)
-                setDialogOpen(false)
+                close()
               }
             : undefined
         }

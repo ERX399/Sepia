@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useWorkspace, useTranslation, type RequestRecord } from './workspace'
 import { api, mapRequest, providerInput, type ApiRequest } from './api'
+import { useProviderEditor } from './use-provider-editor'
 import { useLiveRead } from './use-live-read'
 import { isActiveStatus } from './status'
 import { ProviderDialog } from './components/Provider'
@@ -32,7 +33,16 @@ function App() {
 
   const [page, setPage] = useState<Page>(resolveHashPage)
   const [mobileNav, setMobileNav] = useState(false)
-  const [addProvider, setAddProvider] = useState(false)
+  const canEdit = Boolean(session?.can_edit)
+  const addProvider = useProviderEditor(canEdit, async ({ provider, keys }, isCurrent) => {
+    await run(() =>
+      api('/api/v1/providers', {
+        method: 'POST',
+        body: JSON.stringify(providerInput(provider, keys)),
+      }), ['providers'], isCurrent,
+    )
+    return t('providerConnected', { name: provider.name })
+  })
   const [searchOpen, setSearchOpen] = useState(false)
   const [helpOpen, setHelpOpen] = useState(false)
   const [workspaceOpen, setWorkspaceOpen] = useState(false)
@@ -96,7 +106,7 @@ function App() {
             <OverviewView
               providers={providers}
               navigate={navigate}
-              onAdd={() => setAddProvider(true)}
+              onAdd={() => addProvider.open()}
               onNotify={notify}
             />
           )}
@@ -124,18 +134,11 @@ function App() {
       </main>
 
       <ProviderDialog
-        open={Boolean(session?.can_edit) && addProvider}
-        onClose={() => setAddProvider(false)}
-        onSave={async (provider, keys) => {
-          await run(() =>
-            api('/api/v1/providers', {
-              method: 'POST',
-              body: JSON.stringify(providerInput(provider, keys)),
-            }), ['providers'],
-          )
-          setAddProvider(false)
-          notify(t('providerConnected', { name: provider.name }))
-        }}
+        key={addProvider.editor?.id}
+        open={canEdit && !!addProvider.editor}
+        saving={!!addProvider.editor?.saving}
+        onClose={addProvider.close}
+        onSave={addProvider.save}
       />
 
       <CommandPalette
