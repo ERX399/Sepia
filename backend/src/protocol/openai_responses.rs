@@ -417,6 +417,80 @@ fn terminal(
     Ok(output)
 }
 
+// Part indices are local to a Responses output item. Retain only unfinished
+// prefixes, but keep a bounded tombstone for each completed part until EOF.
+const MAX_TEXT_PARTS: usize = 4096;
+type PartIndex = (usize, usize);
+
+#[derive(Default)]
+pub(super) struct TextState {
+    parts: std::collections::BTreeMap<PartIndex, TextPart>,
+    prefix_bytes: usize,
+}
+
+enum TextPart {
+    Streaming(String),
+    Done,
+}
+
+impl TextState {
+    fn part(&mut self, index: PartIndex) -> Result<&mut TextPart, String> {
+        if self.parts.len() >= MAX_TEXT_PARTS && !self.parts.contains_key(&index) {
+            return Err("upstream Responses text part count exceeds limit".into());
+        }
+        Ok(self
+            .parts
+            .entry(index)
+            .or_insert_with(|| TextPart::Streaming(String::new())))
+    }
+
+    fn delta(
+        &mut self,
+        index: PartIndex,
+        delta: String,
+        output: &mut Vec<StreamEvent>,
+    ) -> Result<(), String> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let available = crate::stream_capture::RESPONSE_LIMIT - self.prefix_bytes;
+        if let TextPart::Streaming(prefix) = self.part(index)? {
+            if delta.len() > available {
+                return Err("upstream Responses text prefixes exceed 16 MiB limit".into());
+            }
+            prefix.push_str(&delta);
+            self.prefix_bytes += delta.len();
+            output.push(StreamEvent::Delta(delta));
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        index: PartIndex,
+        text: Option<&Value>,
+        output: &mut Vec<StreamEvent>,
+    ) -> Result<(), String> {
+        let part = self.part(index)?;
+        let TextPart::Streaming(prefix) = part else {
+            return Ok(());
+        };
+        let full = text
+            .and_then(Value::as_str)
+            .ok_or("Responses output_text snapshot must be a string")?;
+        let suffix = full
+            .strip_prefix(prefix.as_str())
+            .ok_or("conflicting Responses output_text snapshot")?;
+        if !suffix.is_empty() {
+            output.push(StreamEvent::Delta(suffix.to_owned()));
+        }
+        let bytes = prefix.len();
+        *part = TextPart::Done;
+        self.prefix_bytes -= bytes;
+        Ok(())
+    }
+}
+
 pub fn decode_sse(
     root: &Map<String, Value>,
     state: &mut super::ResponsesState,
@@ -446,6 +520,24 @@ pub fn decode_sse(
             let value = root.get("item").ok_or("missing output item")?;
             let item = object(value)?;
             let done = root["type"] == "response.output_item.done";
+            if !state.finished
+                && done
+                && item.get("type").and_then(Value::as_str) == Some("message")
+                && let Some(content) = item.get("content")
+            {
+                let parts = content
+                    .as_array()
+                    .ok_or("Responses message content must be an array")?;
+                for (content_index, part) in parts.iter().enumerate() {
+                    if part.get("type").and_then(Value::as_str) == Some("output_text") {
+                        state.text.finish(
+                            (output_index, content_index),
+                            part.get("text"),
+                            &mut output,
+                        )?;
+                    }
+                }
+            }
             if done
                 && !state.reasoning_seen.contains(&output_index)
                 && let Some(text) = super::openai::reasoning_item_text(value)
@@ -490,11 +582,16 @@ pub fn decode_sse(
                 }
             }
         }
-        Some("response.output_text.delta") => {
-            let delta = text(root.get("delta"))?;
-            if !delta.is_empty() {
-                state.text_delta_seen.insert(output_index);
-                output.push(StreamEvent::Delta(delta));
+        Some("response.output_text.delta" | "response.output_text.done") if !state.finished => {
+            let content_index = usize::try_from(optional_u64(root, "content_index")?.unwrap_or(0))
+                .map_err(|_| "invalid Responses content_index")?;
+            let index = (output_index, content_index);
+            if root["type"] == "response.output_text.delta" {
+                state
+                    .text
+                    .delta(index, text(root.get("delta"))?, &mut output)?;
+            } else {
+                state.text.finish(index, root.get("text"), &mut output)?;
             }
         }
         Some("response.reasoning_text.delta") => {
@@ -513,14 +610,6 @@ pub fn decode_sse(
                 output.push(StreamEvent::Content(ContentBlock::OpenAIReasoning(
                     full.into(),
                 )));
-            }
-        }
-        Some("response.output_text.done") => {
-            if !state.text_delta_seen.remove(&output_index)
-                && let Some(full) = root.get("text").and_then(Value::as_str)
-                && !full.is_empty()
-            {
-                output.push(StreamEvent::Delta(full.into()));
             }
         }
         Some("response.function_call_arguments.delta") => {

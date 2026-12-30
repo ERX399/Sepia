@@ -31,7 +31,7 @@ pub struct AnthropicState {
 pub struct ResponsesState {
     calls: std::collections::BTreeMap<usize, openai_responses::FunctionCallState>,
     next_call: usize,
-    text_delta_seen: std::collections::BTreeSet<usize>,
+    text: openai_responses::TextState,
     reasoning_seen: std::collections::BTreeSet<usize>,
     finished: bool,
 }
