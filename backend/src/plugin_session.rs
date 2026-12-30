@@ -6,11 +6,13 @@ use axum::{
     body::Bytes,
     extract::{
         Path, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
+        ws::{CloseFrame, Message, WebSocket, close_code},
     },
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use chrono::{DateTime, Utc};
+use lease::SessionLeaseV1;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -21,12 +23,14 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use subtle::ConstantTimeEq;
 use tokio::{
     sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
     time::timeout,
 };
 
+mod lease;
+
+const STORAGE_UNAVAILABLE: &str = "session_storage_unavailable";
 const PROTOCOL: &str = "sepia-session-v1";
 const CHUNK: usize = 32 * 1024;
 const MAX_BODY: usize = 16 * 1024 * 1024;
@@ -375,14 +379,20 @@ impl Hub {
         let out = match op {
             "session.issue" => {
                 let token = format!("{id}.{}", hex::encode(rand::random::<[u8; 32]>()));
-                let (nonce, secret) = keys.encrypt(&crate::crypto::token_hash(&token))?;
+                let lease = SessionLeaseV1::issue(Utc::now(), payload.get("ttl_seconds"), &token)?;
+                let saved = serde_json::to_string(&lease).map_err(|_| STORAGE_UNAVAILABLE)?;
+                let (nonce, secret) = keys.encrypt(&saved).map_err(|_| STORAGE_UNAVAILABLE)?;
                 store
                     .plugin_secret_set(plugin, &key, &nonce, &secret)
-                    .await?;
-                json!({"token":token})
+                    .await
+                    .map_err(|_| STORAGE_UNAVAILABLE)?;
+                json!({"token":token, "expires_at":lease.expires_at})
             }
             "session.revoke" => {
-                store.plugin_secret_delete(plugin, &key).await?;
+                store
+                    .plugin_secret_delete(plugin, &key)
+                    .await
+                    .map_err(|_| STORAGE_UNAVAILABLE)?;
                 json!({})
             }
             _ => return Err("unknown session capability".into()),
@@ -392,6 +402,46 @@ impl Hub {
         }
         Ok(out)
     }
+
+    async fn register(
+        self: &Arc<Self>,
+        state: &AppState,
+        plugin: &str,
+        id: &str,
+        token: &str,
+        peer: &Arc<Peer>,
+        now: impl Fn() -> DateTime<Utc>,
+    ) -> Result<(), AuthError> {
+        // An upgrade may finish after revocation, rotation or a plugin reload.
+        let runtime = state.plugins.read().await;
+        if !runtime
+            .sessions
+            .get(plugin)
+            .is_some_and(|current| Arc::ptr_eq(current, self))
+        {
+            return Err(AuthError::Denied);
+        }
+        let _activity = state
+            .maintenance()
+            .try_activity()
+            .ok_or(AuthError::Unavailable)?;
+        let _guard = self.credentials.lock().await;
+        let lease = authenticated(state, plugin, id, token, &now).await?;
+        let mut peers = self.peers.lock().await;
+        if !lease.is_current(now()) || peers.contains_key(id) {
+            return Err(AuthError::Denied);
+        }
+        peers.insert(id.to_owned(), peer.clone());
+        Ok(())
+    }
+
+    async fn disconnect(&self, id: &str, peer: &Arc<Peer>) {
+        let mut peers = self.peers.lock().await;
+        if peers.get(id).is_some_and(|p| Arc::ptr_eq(p, peer)) {
+            peers.remove(id);
+        }
+    }
+
     pub async fn request(
         &self,
         id: &str,
@@ -450,20 +500,66 @@ fn is_hex(value: &str, len: usize) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
-async fn authenticated(state: &AppState, plugin: &str, id: &str, token: &str) -> bool {
-    let Ok(Some((nonce, cipher))) = state
+
+#[derive(Debug, PartialEq, Eq)]
+enum AuthError {
+    Denied,
+    Unavailable,
+}
+
+impl AuthError {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Denied => StatusCode::UNAUTHORIZED,
+            Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        }
+    }
+
+    fn close_frame(&self) -> CloseFrame {
+        CloseFrame {
+            code: match self {
+                Self::Denied => close_code::POLICY,
+                Self::Unavailable => close_code::ERROR,
+            },
+            reason: Default::default(),
+        }
+    }
+}
+
+async fn authenticated(
+    state: &AppState,
+    plugin: &str,
+    id: &str,
+    token: &str,
+    now: impl FnOnce() -> DateTime<Utc>,
+) -> Result<SessionLeaseV1, AuthError> {
+    let key = format!("session:{id}");
+    let (nonce, cipher) = state
         .store
-        .plugin_secret_get(plugin, &format!("session:{id}"))
+        .plugin_secret_get(plugin, &key)
         .await
-    else {
-        return false;
-    };
-    state.keys.decrypt(&nonce, &cipher).is_ok_and(|saved| {
-        saved
-            .as_bytes()
-            .ct_eq(crate::crypto::token_hash(token).as_bytes())
-            .into()
-    })
+        .map_err(|_| AuthError::Unavailable)?
+        .ok_or(AuthError::Denied)?;
+    let saved = state
+        .keys
+        .decrypt(&nonce, &cipher)
+        .map_err(|_| AuthError::Denied)?;
+    let lease = SessionLeaseV1::decode(&saved).ok_or(AuthError::Denied)?;
+    let now = now();
+    if !lease.is_current(now) {
+        // Only remove a well-formed expired record. Existing streams may finish.
+        if now >= lease.expires_at {
+            let _ = state
+                .store
+                .plugin_secret_delete_if_unchanged(plugin, &key, &nonce, &cipher)
+                .await;
+        }
+        return Err(AuthError::Denied);
+    }
+    if !lease.matches(token) {
+        return Err(AuthError::Denied);
+    }
+    Ok(lease)
 }
 
 pub(crate) async fn connect(
@@ -502,8 +598,8 @@ pub(crate) async fn connect(
     let Some(_activity) = state.maintenance().try_activity() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    if !authenticated(&state, &plugin, id, token).await {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if let Err(error) = authenticated(&state, &plugin, id, token, Utc::now).await {
+        return error.status().into_response();
     }
     let id = id.to_owned();
     let token = zeroize::Zeroizing::new(token.to_owned());
@@ -531,32 +627,19 @@ pub(crate) async fn connect(
             }
             let (peer, jobs) = Peer::new(max_concurrency, max_request_bytes.min(MAX_BODY));
             let mut stop = peer.stop.subscribe();
-            {
-                // Recheck under the rotation lock after HELLO. An old upgrade may
-                // complete after a token was revoked or a plugin was replaced.
-                let runtime = state.plugins.read().await;
-                if !runtime
-                    .sessions
-                    .get(&plugin)
-                    .is_some_and(|current| Arc::ptr_eq(current, &hub))
-                {
-                    return;
-                }
-                let Some(_activity) = state.maintenance().try_activity() else {
-                    return;
-                };
-                let _guard = hub.credentials.lock().await;
-                if !authenticated(&state, &plugin, &id, &token).await {
-                    return;
-                }
-                let mut peers = hub.peers.lock().await;
-                if peers.contains_key(&id) {
-                    return;
-                }
-                peers.insert(id.clone(), peer.clone());
-            }
+            let registered = hub
+                .register(&state, &plugin, &id, &token, &peer, Utc::now)
+                .await;
             drop(slot);
             drop(token);
+            if let Err(error) = registered {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    socket.send(Message::Close(Some(error.close_frame()))),
+                )
+                .await;
+                return;
+            }
             tokio::select! {
                 biased;
                 _ = stop.changed() => (),
@@ -566,12 +649,7 @@ pub(crate) async fn connect(
                 } => (),
             }
             drop(socket);
-            {
-                let mut peers = hub.peers.lock().await;
-                if peers.get(&id).is_some_and(|p| Arc::ptr_eq(p, &peer)) {
-                    peers.remove(&id);
-                }
-            }
+            hub.disconnect(&id, &peer).await;
             notify(&state, &plugin, &hub, "session.disconnected", &id).await;
         })
 }
@@ -612,6 +690,202 @@ async fn notify(state: &AppState, plugin: &str, hub: &Arc<Hub>, event: &str, id:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PLUGIN: &str = "demo";
+
+    async fn load_installation(store: Store) -> (AppState, Arc<Hub>) {
+        let state = AppState::for_testing(store).await;
+        state
+            .plugins
+            .write()
+            .await
+            .reload(&state.store)
+            .await
+            .unwrap();
+        let hub = state.plugins.read().await.sessions[PLUGIN].clone();
+        (state, hub)
+    }
+
+    async fn installation(dir: &tempfile::TempDir) -> (AppState, Arc<Hub>, String) {
+        let store = Store::connect(&dir.path().join("sessions.db"))
+            .await
+            .unwrap();
+        let now = Utc::now().to_rfc3339();
+        let manifest: crate::plugin::Manifest = serde_json::from_value(json!({
+            "id": PLUGIN, "name": "Demo", "version": "1.0.0", "permissions": ["session"]
+        }))
+        .unwrap();
+        store
+            .insert_plugin(
+                &crate::store::PluginRecord {
+                    id: PLUGIN.into(),
+                    name: manifest.name.clone(),
+                    version: manifest.version.clone(),
+                    manifest,
+                    enabled: true,
+                    status: "enabled".into(),
+                    config: json!({}),
+                    wasm: b"\0asm\x01\0\0\0".to_vec(),
+                    ui_bundle: json!({}),
+                    sha256: String::new(),
+                    installed_at: now.clone(),
+                    updated_at: now,
+                },
+                false,
+            )
+            .await
+            .unwrap();
+        let (state, hub) = load_installation(store).await;
+        (state, hub, uuid::Uuid::new_v4().simple().to_string())
+    }
+
+    #[tokio::test]
+    async fn reconnect_does_not_renew_and_expiry_only_blocks_new_peers() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, id) = installation(&dir).await;
+        let issued = hub
+            .capability(
+                &state.store,
+                &state.keys,
+                PLUGIN,
+                "session.issue",
+                json!({"id":id,"ttl_seconds":60}),
+                true,
+            )
+            .await
+            .unwrap();
+        let token = issued["token"].as_str().unwrap();
+        let end: DateTime<Utc> = serde_json::from_value(issued["expires_at"].clone()).unwrap();
+        let before = end - chrono::TimeDelta::seconds(1);
+        state.store.pool.raw().close().await;
+        let store = Store::connect(&dir.path().join("sessions.db"))
+            .await
+            .unwrap();
+        let (state, hub) = load_installation(store).await;
+        let check = |at| authenticated(&state, PLUGIN, &id, token, move || at);
+        let (first, _) = Peer::new(1, MAX_BODY);
+        assert_eq!(check(before).await.unwrap().expires_at, end);
+        // Cross the boundary while waiting for the peer map after HELLO.
+        let clock = std::cell::Cell::new(before);
+        let result = hub
+            .register(&state, PLUGIN, &id, token, &first, || clock.replace(end))
+            .await;
+        assert_eq!(result, Err(AuthError::Denied));
+        assert!(hub.peers.lock().await.is_empty());
+        hub.register(&state, PLUGIN, &id, token, &first, || before)
+            .await
+            .unwrap();
+        hub.disconnect(&id, &first).await;
+        let (second, _) = Peer::new(1, MAX_BODY);
+        hub.register(&state, PLUGIN, &id, token, &second, || before)
+            .await
+            .unwrap();
+        assert_eq!(check(before).await.unwrap().expires_at, end);
+        let error = check(end).await.err().unwrap();
+        assert_eq!(error.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(error.close_frame().code, 1008);
+        assert!(!*second.stop.borrow());
+        assert!(
+            state
+                .store
+                .plugin_secret_get(PLUGIN, &format!("session:{id}"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn rotation_and_revocation_cannot_be_undone_by_a_late_handshake_or_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, id) = installation(&dir).await;
+        let call = |op| {
+            hub.capability(
+                &state.store,
+                &state.keys,
+                PLUGIN,
+                op,
+                json!({"id":id}),
+                true,
+            )
+        };
+        let first = call("session.issue").await.unwrap();
+        let old = first["token"].as_str().unwrap();
+        let key = format!("session:{id}");
+        let (nonce, cipher) = state
+            .store
+            .plugin_secret_get(PLUGIN, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        let (a, _) = Peer::new(1, MAX_BODY);
+        hub.register(&state, PLUGIN, &id, old, &a, Utc::now)
+            .await
+            .unwrap();
+        let second = call("session.issue").await.unwrap();
+        let current = second["token"].as_str().unwrap();
+        assert!(*a.stop.borrow());
+        assert_eq!(
+            hub.register(&state, PLUGIN, &id, old, &a, Utc::now).await,
+            Err(AuthError::Denied)
+        );
+        state
+            .store
+            .plugin_secret_delete_if_unchanged(PLUGIN, &key, &nonce, &cipher)
+            .await
+            .unwrap();
+        let (b, _) = Peer::new(1, MAX_BODY);
+        hub.register(&state, PLUGIN, &id, current, &b, Utc::now)
+            .await
+            .unwrap();
+        hub.disconnect(&id, &a).await;
+        assert!(Arc::ptr_eq(&hub.peers.lock().await[&id], &b));
+        call("session.revoke").await.unwrap();
+        call("session.revoke").await.unwrap();
+        assert!(*b.stop.borrow());
+        assert_eq!(
+            hub.register(&state, PLUGIN, &id, current, &b, Utc::now)
+                .await,
+            Err(AuthError::Denied)
+        );
+        assert!(hub.peers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn invalid_ttl_and_storage_failures_leave_the_peer_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, hub, id) = installation(&dir).await;
+        let call =
+            |op, payload| hub.capability(&state.store, &state.keys, PLUGIN, op, payload, true);
+        let issued = call("session.issue", json!({"id":id})).await.unwrap();
+        let token = issued["token"].as_str().unwrap();
+        let (peer, _) = Peer::new(1, MAX_BODY);
+        hub.register(&state, PLUGIN, &id, token, &peer, Utc::now)
+            .await
+            .unwrap();
+        let invalid = call("session.issue", json!({"id":id, "ttl_seconds":0})).await;
+        assert_eq!(invalid.err().as_deref(), Some("session_invalid_ttl"));
+        assert!(
+            authenticated(&state, PLUGIN, &id, token, Utc::now)
+                .await
+                .is_ok()
+        );
+        state.store.pool.raw().close().await;
+        let error = authenticated(&state, PLUGIN, &id, token, Utc::now)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.close_frame().code, 1011);
+        for op in ["session.issue", "session.revoke"] {
+            assert_eq!(
+                call(op, json!({"id":id})).await.err().as_deref(),
+                Some(STORAGE_UNAVAILABLE)
+            );
+        }
+        assert!(!*peer.stop.borrow());
+        assert!(hub.peers.lock().await.contains_key(&id));
+    }
 
     #[tokio::test]
     async fn cancel_before_headers_and_after_first_chunk_releases_capacity() {
