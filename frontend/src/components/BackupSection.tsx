@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import { Check, CircleStop, Database, Download, FolderOpen, Globe, LoaderCircle, Pencil, Plus, RefreshCw, RotateCcw, ShieldCheck, Terminal, Trash2, TriangleAlert, Upload } from 'lucide-react'
 import { ApiError, api } from '../api'
 import { formatRequestDateTime } from '../analytics'
@@ -41,6 +41,7 @@ import {
   type RemoteDraft,
   type WatchedCheck,
 } from '../backup'
+import { createBackupStatusReader, type BackupReader } from '../backup-status'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { Dropdown } from './Dropdown'
 import { Field, InfoTip, Modal, Toggle } from './UI'
@@ -81,66 +82,37 @@ export function BackupSection() {
   // and how it ends.
   const watchedCreate = useRef<string | null>(null)
 
-  const loadStatus = async (background = false) => {
-    if (!background) setLoading(true)
-    try {
-      const next = parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store' }))
-      setStatus(next)
-      watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
-      watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
-      watchedCreate.current = settleCreate(watchedCreate.current, next)
-      // Only the first successful load seeds the form, even if edits arrive mid-request.
-      setDraft((current) => scheduleDraft(next.config, current))
-      setStatusError('')
-    } catch (cause) {
-      setStatusError(errorText(cause))
-    } finally {
-      setLoading(false)
-    }
-  }
+  const reader = useRef<BackupReader | null>(null)
+  const loadStatus = (reason: 'manual' | 'mutation' = 'manual') => reader.current?.refresh(reason)
 
-  useEffect(() => {
-    void loadStatus()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
-  // While a backup is being created, any record's copies are uploading, or a
-  // check is running, the list is re-read every two seconds. The next read
-  // is scheduled only after the previous one has landed (each read replaces
-  // `status`), so reads never overlap and the polling stops by itself, and
-  // on unmount, when nothing is pending.
-  useEffect(() => {
-    if (!status || (pendingBackups(status.backups).length === 0 && activeChecks(status.backups).length === 0 && !activeCreation(status.creations))) return
-    const timer = window.setTimeout(() => void loadStatus(true), 2000)
-    return () => window.clearTimeout(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [status])
-
-  const run = async (key: string, action: () => Promise<void>, report: (cause: unknown) => string = errorText) => {
+  const run = async (key: string, action: (owner: BackupReader) => Promise<void>, report: (cause: unknown) => string = errorText) => {
+    const owner = reader.current
+    if (!owner) return
     setBusy(key)
     try {
-      await action()
+      await action(owner)
     } catch (cause) {
-      notify(report(cause))
+      if (reader.current === owner) notify(report(cause))
     } finally {
-      setBusy(null)
+      if (reader.current === owner) setBusy(null)
     }
   }
 
   const saveRecovery = () =>
-    run('recovery', async () => {
+    run('recovery', async (owner) => {
       const issue = recoveryPhraseIssue(recoveryPhrase, recoveryConfirm)
       setRecoveryIssue(issue)
       if (issue) return
       await api(`${backupPath()}/recovery`, { method: 'POST', body: JSON.stringify({ recovery_password: recoveryPhrase }) })
+      if (reader.current !== owner) return
       setRecoveryPhrase('')
       setRecoveryConfirm('')
       notify(t('backupRecoverySaved'))
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
 
   const saveSchedule = () =>
-    run('schedule', async () => {
+    run('schedule', async (owner) => {
       if (!draft) return
       const outcome = backupConfigRequest(draft)
       if ('issue' in outcome) {
@@ -149,8 +121,9 @@ export function BackupSection() {
       }
       setScheduleIssue(null)
       await api(backupPath(), { method: 'PUT', body: JSON.stringify(outcome.request) })
+      if (reader.current !== owner) return
       notify(t('backupScheduleSaved'))
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
 
   // Destination changes report the gateway's reason in the operator's language.
@@ -164,7 +137,7 @@ export function BackupSection() {
   const saveRemote = () =>
     run(
       'remote',
-      async () => {
+      async (owner) => {
         if (!editor) return
         const issue = validateRemoteDraft(editor.draft, editor.remote)
         setRemoteIssue(issue)
@@ -173,9 +146,10 @@ export function BackupSection() {
           method: editor.remote ? 'PUT' : 'POST',
           body: JSON.stringify(remoteRequest(editor.draft)),
         })
+        if (reader.current !== owner) return
         setEditor(null)
         notify(t('backupRemoteSaved'))
-        await loadStatus(true)
+        await owner.refresh('mutation')
       },
       remoteFailure,
     )
@@ -183,12 +157,13 @@ export function BackupSection() {
   const removeRemote = () =>
     run(
       'remote',
-      async () => {
+      async (owner) => {
         if (!pendingDeleteRemote) return
         await api(backupRemotePath(pendingDeleteRemote.id), { method: 'DELETE' })
+        if (reader.current !== owner) return
         setPendingDeleteRemote(null)
         notify(t('backupRemoteRemoved'))
-        await loadStatus(true)
+        await owner.refresh('mutation')
       },
       remoteFailure,
     )
@@ -196,10 +171,11 @@ export function BackupSection() {
   const toggleRemote = (remote: BackupRemote) =>
     run(
       `remote:${remote.id}`,
-      async () => {
+      async (owner) => {
         await api(`${backupRemotePath(remote.id)}/enabled`, { method: 'POST', body: JSON.stringify({ enabled: !remote.enabled }) })
+        if (reader.current !== owner) return
         notify(t(remote.enabled ? 'backupRemoteDisabledNotice' : 'backupRemoteEnabledNotice', { name: remote.name }))
-        await loadStatus(true)
+        await owner.refresh('mutation')
       },
       remoteFailure,
     )
@@ -245,7 +221,7 @@ export function BackupSection() {
   }
 
   // Reports a backup whose archive now exists: its copies may still be
-  // running, in which case the polling above reports how they end.
+  // running, in which case polling reports how they end.
   const reportCreated = (record: BackupRecord | null) => {
     if (!record) {
       notify(t('backupCreated'))
@@ -276,15 +252,16 @@ export function BackupSection() {
   // The request only starts the backup; the gateway writes the archive in
   // the background and the list shows the job's phase, then its record.
   const createNow = (includeBodies: boolean) =>
-    run('create', async () => {
+    run('create', async (owner) => {
       const answer = await api<{ create?: { started_at?: string } }>(backupPath(), { method: 'POST', body: JSON.stringify({ include_bodies: includeBodies }) })
+      if (reader.current !== owner) return
       if (answer.create?.started_at) watchedCreate.current = answer.create.started_at
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
 
   // Reports the watched checks that have ended, each with its outcome, and
-  // keeps only the ones the listing has not shown ending yet; the polling
-  // above reports how they end.
+  // keeps only the ones the listing has not shown ending yet; polling
+  // reports how they end.
   const settleChecks = (watched: WatchedCheck[], records: BackupRecord[]) => {
     for (const { record, check } of finishedChecks(watched, records)) {
       if (check.phase === 'done') setResults((previous) => ({ ...previous, [record.id]: check.kind === 'verify' ? t('backupVerified') : t('backupRestoreChecked') }))
@@ -305,22 +282,28 @@ export function BackupSection() {
   // The request only starts (or joins) the check; the row shows the job's
   // own phase and progress, and its outcome is reported by `settleChecks`.
   const checkRecord = (record: BackupRecord, action: 'verify' | 'restore-check') => {
-    if (!verifyPhrase.trim()) return
+    const owner = reader.current
+    if (!owner || !verifyPhrase.trim()) return
     void (async () => {
       try {
         const answer = await api<{ check?: { started_at?: string } }>(backupActionPath(record.id, action), { method: 'POST', body: JSON.stringify({ recovery_password: verifyPhrase }) })
-        if (answer.check?.started_at) watchedChecks.current = [...watchedChecks.current, { id: record.id, started_at: answer.check.started_at }]
+        if (reader.current !== owner) return
+        const startedAt = answer.check?.started_at
+        if (startedAt && !watchedChecks.current.some(watch => watch.id === record.id && watch.started_at === startedAt)) {
+          watchedChecks.current = [...watchedChecks.current, { id: record.id, started_at: startedAt }]
+        }
         // The outcome note of an earlier check no longer says anything about the one now running.
         setResults((previous) => ({ ...previous, [record.id]: '' }))
       } catch (cause) {
+        if (reader.current !== owner) return
         notify(errorText(cause))
       }
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })()
   }
 
   const cancelCheck = (record: BackupRecord) =>
-    run(`cancel:${record.id}`, async () => {
+    run(`cancel:${record.id}`, async (owner) => {
       try {
         await api(`${backupPath()}/${encodeURIComponent(record.id)}/check`, { method: 'DELETE' })
       } catch (cause) {
@@ -328,17 +311,45 @@ export function BackupSection() {
         // reports that outcome.
         if (!(cause instanceof ApiError && cause.status === 409)) throw cause
       }
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
 
   const deleteRecord = () =>
-    run(`delete:${pendingDelete?.id ?? ''}`, async () => {
+    run(`delete:${pendingDelete?.id ?? ''}`, async (owner) => {
       if (!pendingDelete) return
       await api(`${backupPath()}/${encodeURIComponent(pendingDelete.id)}`, { method: 'DELETE' })
+      if (reader.current !== owner) return
       setPendingDelete(null)
       notify(t('backupDeleted'))
-      await loadStatus(true)
+      await owner.refresh('mutation')
     })
+
+  const acceptStatus = (next: BackupStatus) => {
+    setStatus(next)
+    watchedUploads.current = settleUploads(watchedUploads.current, next.backups)
+    watchedChecks.current = settleChecks(watchedChecks.current, next.backups)
+    watchedCreate.current = settleCreate(watchedCreate.current, next)
+    setDraft(current => scheduleDraft(next.config, current))
+  }
+  // Use the latest committed translation and notification callbacks without
+  // restarting the reader when the workspace or the listing changes.
+  const acceptRef = useRef(acceptStatus)
+  useLayoutEffect(() => { acceptRef.current = acceptStatus })
+  useLayoutEffect(() => {
+    const owner = createBackupStatusReader({
+      read: async signal => parseBackupStatus(await api<unknown>(backupPath(), { cache: 'no-store', signal })),
+      accept: next => acceptRef.current(next),
+      isActive: next => pendingBackups(next.backups).length > 0 || activeChecks(next.backups).length > 0 || !!activeCreation(next.creations),
+      setLoading,
+      setError: cause => setStatusError(cause === null ? '' : errorText(cause)),
+    })
+    reader.current = owner
+    void owner.refresh('initial')
+    return () => {
+      reader.current = null
+      owner.dispose()
+    }
+  }, [])
 
   const locked = busy !== null
   // The backup this gateway process is writing right now, if any: at most
@@ -673,7 +684,7 @@ export function BackupSection() {
           backupId={restoring.id}
           onClose={() => {
             setRestoring(null)
-            void loadStatus(true)
+            void loadStatus('mutation')
           }}
         />
       )}
