@@ -1,5 +1,10 @@
 //! Encrypted, authenticated gateway backup archives and SQLite snapshot helpers.
 mod remote;
+pub(crate) mod snapshot;
+#[cfg(test)]
+mod snapshot_tests;
+
+use snapshot::{OwnedSnapshot, SnapshotSource};
 
 pub use remote::{
     RemoteInput, RemoteRejected, RemoteSaveError, RemoteStatus, create_remote, delete_remote,
@@ -1295,7 +1300,7 @@ pub async fn import_archive(
         return Err("the file is not a Sepia backup".into());
     }
     let dir = directory.join("backups");
-    fs::create_dir_all(&dir).map_err(|_| "backup directory unavailable")?;
+    crate::private_file::ensure_directory(&dir).map_err(|e| format!("backup directory unavailable: {e}"))?;
     let id = format!(
         "{}-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
@@ -1557,65 +1562,86 @@ pub async fn sqlite_snapshot(
     destination: &Path,
     include_bodies: bool,
 ) -> Result<(), String> {
-    if destination.exists() {
-        return Err("snapshot already exists".into());
-    }
-    if !include_bodies {
-        return sqlite_snapshot_without_bodies(source, destination).await;
-    }
-    let opts = SqliteConnectOptions::new()
-        .filename(source)
-        .create_if_missing(false);
-    let mut conn = SqliteConnection::connect_with(&opts)
-        .await
-        .map_err(|_| "SQLite source unavailable")?;
-    let path = destination.to_string_lossy().replace('\'', "''");
-    let result = sqlx::query(&format!("VACUUM INTO '{path}'"))
-        .execute(&mut conn)
-        .await;
-    let close = conn.close().await;
-    if result.is_err() || close.is_err() {
-        let _ = fs::remove_file(destination);
-        return Err("consistent SQLite snapshot failed".into());
-    }
-    Ok(())
+    snapshot::export(SnapshotSource::Sqlite(source.to_owned()), destination, include_bodies).await
 }
-async fn sqlite_snapshot_without_bodies(source: &Path, destination: &Path) -> Result<(), String> {
-    let target = sqlx::sqlite::SqlitePool::connect_with(
-        SqliteConnectOptions::new()
-            .filename(destination)
-            .create_if_missing(true),
-    )
-    .await
-    .map_err(|_| "snapshot database could not be created".to_string())?;
-    // The same entry point the gateway starts with, so the snapshot schema is
-    // the one a restore expects and its columns match the source's order.
-    crate::MIGRATIONS
-        .run(&target)
+
+async fn fill_sqlite(
+    source: &Path,
+    destination: &OwnedSnapshot,
+    include_bodies: bool,
+) -> Result<(), String> {
+    let uri = destination.uri()?;
+    destination.check_empty()?;
+    if !include_bodies {
+        // Migrate only the filtered copy. VACUUM needs the original zero length.
+        let target = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+            SqliteConnectOptions::new()
+                .filename(destination.path())
+                .create_if_missing(false),
+        )
         .await
-        .map_err(|_| "snapshot schema initialization failed".to_string())?;
-    target.close().await;
-    // Foreign keys stay off on this connection only: rows arrive in the
-    // source's own (consistent) order, not in parent-before-child order.
+        .map_err(|_| "snapshot database could not be opened")?;
+        let migration = async {
+            #[cfg(test)]
+            destination.checkpoint("migration")?;
+            crate::MIGRATIONS.run(&target).await
+                .map_err(|_| "snapshot schema initialization failed".to_string())
+        }.await;
+        target.close().await;
+        migration?;
+    }
     let opts = SqliteConnectOptions::new()
         .filename(source)
         .create_if_missing(false)
-        .foreign_keys(false);
+        .foreign_keys(include_bodies);
     let mut conn = SqliteConnection::connect_with(&opts)
         .await
         .map_err(|_| "SQLite source unavailable")?;
-    let attached = destination.to_string_lossy().to_string();
+    let result = async {
+        if include_bodies {
+            destination.check_empty()?;
+            sqlx::query("VACUUM INTO ?")
+                .bind(&uri)
+                .execute(&mut conn)
+                .await
+                .map_err(|_| "consistent SQLite snapshot failed")?;
+        } else {
+            destination.check_complete()?;
+            sqlx::query("ATTACH DATABASE ? AS snapshot")
+                .bind(&uri)
+                .execute(&mut conn)
+                .await
+                .map_err(|_| "snapshot attach failed")?;
+            let result = copy_without_bodies(&mut conn, destination).await;
+            let detached = sqlx::query("DETACH DATABASE snapshot").execute(&mut conn).await;
+            result?;
+            detached.map_err(|_| "snapshot detach failed")?;
+            #[cfg(test)]
+            destination.checkpoint("detach")?;
+        }
+        Ok::<_, String>(())
+    }.await;
+    let close = conn.close().await;
+    result?;
+    close.map_err(|_| "SQLite source could not be closed".to_string())
+}
+
+async fn copy_without_bodies(
+    conn: &mut SqliteConnection,
+    _destination: &OwnedSnapshot,
+) -> Result<(), String> {
+    #[cfg(test)]
+    _destination.checkpoint("attach")?;
+    sqlx::query("BEGIN").execute(&mut *conn).await.map_err(|_| "snapshot read failed")?;
     let copy = async {
-        sqlx::query("ATTACH DATABASE ? AS snapshot")
-            .bind(&attached)
-            .execute(&mut conn)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("BEGIN").execute(&mut conn).await.map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        _destination.checkpoint("copy")?;
         let tables: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY rowid",
         )
-        .fetch_all(&mut conn)
+        .fetch_all(&mut *conn)
         .await
         .map_err(|e| e.to_string())?;
         for table in tables.iter().filter(|table| table.as_str() != "request_bodies") {
@@ -1625,21 +1651,18 @@ async fn sqlite_snapshot_without_bodies(source: &Path, destination: &Path) -> Re
                 format!("INSERT INTO snapshot.{quoted} SELECT * FROM main.{quoted}"),
             ] {
                 sqlx::query(&statement)
-                    .execute(&mut conn)
+                    .execute(&mut *conn)
                     .await
                     .map_err(|e| e.to_string())?;
             }
         }
-        sqlx::query("COMMIT").execute(&mut conn).await.map_err(|e| e.to_string())?;
-        sqlx::query("DETACH DATABASE snapshot")
-            .execute(&mut conn)
-            .await
-            .map_err(|e| e.to_string())
-    }
-    .await;
-    if let Err(message) = copy {
-        eprintln!("SQLite snapshot without bodies failed: {message}");
-        let _ = fs::remove_file(destination);
+        #[cfg(test)]
+        _destination.checkpoint("commit")?;
+        sqlx::query("COMMIT").execute(&mut *conn).await.map_err(|e| e.to_string())?;
+        Ok::<_, String>(())
+    }.await;
+    if copy.is_err() {
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
         return Err("consistent SQLite snapshot failed".into());
     }
     Ok(())
@@ -1771,29 +1794,22 @@ async fn run_backup(
         blocking(move || saved_recovery(&directory, &keys)).await?
     };
     let dir = state.data_directory.join("backups");
-    fs::create_dir_all(&dir).map_err(|_| "backup directory unavailable")?;
+    crate::private_file::ensure_directory(&dir).map_err(|e| format!("backup directory unavailable: {e}"))?;
     let id = format!(
         "{}-{}",
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
         hex::encode(rand::random::<[u8; 6]>())
     );
     let archive = dir.join(format!("{id}.sepia"));
-    let snapshot = dir.join(format!(".{id}.snapshot.tmp"));
-    let guard = Cleanup(Some(snapshot.clone()));
-    if state.store.pool.kind() == crate::database::DatabaseKind::Sqlite {
+    let snapshot = OwnedSnapshot::reserve(&dir.join(format!(".{id}.snapshot.tmp")))?;
+    let source = if state.store.pool.kind() == crate::database::DatabaseKind::Sqlite {
         let db_config = crate::db_settings::effective_config(&state.data_directory)?.0;
         let url = crate::db_settings::resolve_url(&db_config, &state.data_directory)?;
-        sqlite_snapshot(
-            &crate::db_settings::sqlite_path(&url)?,
-            &snapshot,
-            include_bodies,
-        )
-        .await?;
+        SnapshotSource::Sqlite(crate::db_settings::sqlite_path(&url)?)
     } else {
-        // Server engines are read in one consistent snapshot and written to
-        // a portable SQLite file, so every archive restores into any engine.
-        crate::restore::snapshot_from_store(&state.store, &snapshot, include_bodies).await?;
-    }
+        SnapshotSource::Store(state.store.clone())
+    };
+    let snapshot = snapshot.build(source, include_bodies).await?;
     if let Some(progress) = progress {
         progress.set_phase(CreatePhase::Archiving);
     }
@@ -1806,14 +1822,14 @@ async fn run_backup(
     };
     let metadata = {
         let (snapshot, archive, master_key) = (
-            snapshot.clone(),
+            snapshot.path().to_owned(),
             archive.clone(),
             state.keys.backup_master_key(),
         );
         blocking(move || encrypt_with_key(&snapshot, &archive, &key, &salt, &master_key, &settings))
             .await?
     };
-    drop(guard);
+    snapshot.remove()?;
     let mut record = BackupRecord {
         id: id.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),

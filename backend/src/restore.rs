@@ -156,24 +156,53 @@ pub async fn snapshot_from_store(
     destination: &Path,
     include_bodies: bool,
 ) -> Result<(), String> {
-    if destination.exists() {
-        return Err("snapshot already exists".into());
-    }
-    let kind = source.pool.kind();
+    crate::backup::snapshot::export_store(source, destination, include_bodies).await
+}
+
+pub(crate) async fn fill_from_store(
+    source: &Store,
+    destination: &crate::backup::snapshot::OwnedSnapshot,
+    include_bodies: bool,
+) -> Result<(), String> {
+    destination.check_empty()?;
     let options = SqliteConnectOptions::new()
-        .filename(destination)
-        .create_if_missing(true)
+        .filename(destination.path())
+        .create_if_missing(false)
         .journal_mode(SqliteJournalMode::Off)
         .synchronous(SqliteSynchronous::Off);
-    let target = SqlitePool::connect_with(options)
+    let target = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
         .await
-        .map_err(|_| "snapshot database could not be created".to_string())?;
+        .map_err(|_| "snapshot database could not be opened".to_string())?;
+    let outcome = export_rows(source, &target, include_bodies, destination).await;
+    target.close().await;
+    outcome
+}
+
+async fn export_rows(
+    source: &Store,
+    target: &SqlitePool,
+    include_bodies: bool,
+    _destination: &crate::backup::snapshot::OwnedSnapshot,
+) -> Result<(), String> {
+    let kind = source.pool.kind();
     // Same entry point the gateway uses at startup, so the snapshot schema is
     // exactly the one a restore expects.
     crate::MIGRATIONS
-        .run(&target)
+        .run(target)
         .await
         .map_err(|_| "snapshot schema initialization failed".to_string())?;
+    let mut layout = std::collections::BTreeMap::new();
+    {
+        let mut schema = target
+            .acquire()
+            .await
+            .map_err(|_| "snapshot database could not be opened".to_string())?;
+        for table in IMPORT_TABLE_ORDER {
+            layout.insert(*table, read_source_columns(&mut schema, table).await?);
+        }
+    }
     let mut connection = source
         .pool
         .raw()
@@ -190,98 +219,101 @@ pub async fn snapshot_from_store(
             .await
             .map_err(|error| format!("cannot isolate the source snapshot: {error}"))?;
     }
-    let snapshot = connection
+    let mut snapshot = connection
         .begin()
         .await
         .map_err(|error| format!("cannot start the source read snapshot: {error}"))?;
-    let mut snapshot = snapshot;
-    if kind == DatabaseKind::Postgres {
-        // First statement of the transaction: every later read in it sees the
-        // same committed state.
-        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-            .execute(&mut *snapshot)
-            .await
-            .map_err(|error| format!("cannot isolate the source snapshot: {error}"))?;
-    }
-    let mut layout = std::collections::BTreeMap::new();
-    {
-        let mut schema = target
-            .acquire()
-            .await
-            .map_err(|_| "snapshot database could not be opened".to_string())?;
-        for table in IMPORT_TABLE_ORDER {
-            layout.insert(*table, read_source_columns(&mut schema, table).await?);
-        }
-    }
     let outcome = async {
-        let write = target
-            .begin()
-            .await
-            .map_err(|_| "snapshot write transaction failed".to_string())?;
-        let mut write = write;
-        for table in IMPORT_TABLE_ORDER {
-            // An archive without request bodies never reads them (issue #28).
-            if !include_bodies && *table == "request_bodies" {
-                continue;
-            }
-            let columns = &layout[table];
-            // Each identifier is quoted for the database that reads it: the
-            // source follows its own dialect, the snapshot is always SQLite.
-            let source_columns = columns
-                .iter()
-                .map(|column| match (kind, column.kind) {
-                    // MySQL's BOOLEAN is TINYINT, which the Any driver cannot
-                    // read; integers and flags are read as plain integers.
-                    (DatabaseKind::MySql, ColumnKind::Integer | ColumnKind::Boolean) => {
-                        format!("CAST({} AS SIGNED)", quote(kind, &column.name))
-                    }
-                    _ => quote(kind, &column.name),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let snapshot_columns = columns
-                .iter()
-                .map(|column| quote(DatabaseKind::Sqlite, &column.name))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let select_sql = format!(
-                "SELECT {source_columns} FROM {}{}",
-                quote(kind, table),
-                order_clause(kind, columns)
-            );
-            let insert_sql = format!(
-                "INSERT INTO {} ({snapshot_columns}) VALUES ({})",
-                quote(DatabaseKind::Sqlite, table),
-                vec!["?"; columns.len()].join(", ")
-            );
-            let mut rows = sqlx::query(&select_sql).fetch(&mut *snapshot);
-            while let Some(row) = rows
-                .try_next()
+        #[cfg(test)]
+        _destination.checkpoint("isolation")?;
+        if kind == DatabaseKind::Postgres {
+            // First statement of the transaction: every later read in it sees the
+            // same committed state.
+            sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .execute(&mut *snapshot)
                 .await
-                .map_err(|error| format!("cannot read table \"{table}\": {error}"))?
-            {
-                let mut query = sqlx::query(&insert_sql);
-                for (index, column) in columns.iter().enumerate() {
-                    query = match read_value(&row, index, table, column, kind)? {
-                        Some(Value::Int(value)) => query.bind(value),
-                        Some(Value::Text(value)) => query.bind(value),
-                        Some(Value::Blob(value)) => query.bind(value),
-                        Some(Value::Real(value)) => query.bind(value),
-                        None => query.bind(Option::<i64>::None),
-                    };
-                }
-                query.execute(&mut *write).await.map_err(|error| {
-                    format!("cannot write snapshot row for table \"{table}\": {error}")
-                })?;
-            }
+                .map_err(|error| format!("cannot isolate the source snapshot: {error}"))?;
         }
-        write
-            .commit()
-            .await
-            .map_err(|_| "snapshot commit failed".to_string())
+        let mut write = target
+            .acquire().await
+            .map_err(|_| "snapshot database could not be opened")?;
+        sqlx::query("BEGIN").execute(&mut *write).await
+            .map_err(|_| "snapshot write transaction failed")?;
+        let copied = async {
+            #[cfg(test)]
+            _destination.checkpoint("export")?;
+            for table in IMPORT_TABLE_ORDER {
+                // An archive without request bodies never reads them (issue #28).
+                if !include_bodies && *table == "request_bodies" {
+                    continue;
+                }
+                let columns = &layout[table];
+                // Each identifier is quoted for the database that reads it: the
+                // source follows its own dialect, the snapshot is always SQLite.
+                let source_columns = columns
+                    .iter()
+                    .map(|column| match (kind, column.kind) {
+                        // MySQL's BOOLEAN is TINYINT, which the Any driver cannot
+                        // read; integers and flags are read as plain integers.
+                        (DatabaseKind::MySql, ColumnKind::Integer | ColumnKind::Boolean) => {
+                            format!("CAST({} AS SIGNED)", quote(kind, &column.name))
+                        }
+                        _ => quote(kind, &column.name),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let snapshot_columns = columns
+                    .iter()
+                    .map(|column| quote(DatabaseKind::Sqlite, &column.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let select_sql = format!(
+                    "SELECT {source_columns} FROM {}{}",
+                    quote(kind, table),
+                    order_clause(kind, columns)
+                );
+                let insert_sql = format!(
+                    "INSERT INTO {} ({snapshot_columns}) VALUES ({})",
+                    quote(DatabaseKind::Sqlite, table),
+                    vec!["?"; columns.len()].join(", ")
+                );
+                let mut rows = sqlx::query(&select_sql).fetch(&mut *snapshot);
+                while let Some(row) = rows
+                    .try_next()
+                    .await
+                    .map_err(|error| format!("cannot read table \"{table}\": {error}"))?
+                {
+                    let mut query = sqlx::query(&insert_sql);
+                    for (index, column) in columns.iter().enumerate() {
+                        query = match read_value(&row, index, table, column, kind)? {
+                            Some(Value::Int(value)) => query.bind(value),
+                            Some(Value::Text(value)) => query.bind(value),
+                            Some(Value::Blob(value)) => query.bind(value),
+                            Some(Value::Real(value)) => query.bind(value),
+                            None => query.bind(Option::<i64>::None),
+                        };
+                    }
+                    query.execute(&mut *write).await.map_err(|error| {
+                        format!("cannot write snapshot row for table \"{table}\": {error}")
+                    })?;
+                }
+            }
+            #[cfg(test)]
+            _destination.checkpoint("target commit")?;
+            sqlx::query("COMMIT").execute(&mut *write).await
+                .map_err(|_| "snapshot commit failed".to_string())
+                .map(|_| ())
+        }.await;
+        if copied.is_err() {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *write).await;
+        }
+        copied
+    }.await;
+    let ended = snapshot.rollback().await;
+    if ended.is_err() {
+        connection.close_on_drop();
+        return Err("cannot finish the source read snapshot".into());
     }
-    .await;
-    let _ = snapshot.rollback().await;
     outcome
 }
 

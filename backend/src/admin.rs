@@ -1242,7 +1242,7 @@ async fn backup_import_begin(
         return error(status, message);
     }
     let dir = state.data_directory.join("backups");
-    if std::fs::create_dir_all(&dir).is_err() {
+    if crate::private_file::ensure_directory(&dir).is_err() {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "backup directory unavailable",
