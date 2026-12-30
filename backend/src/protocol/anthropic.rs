@@ -101,14 +101,27 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
         "thinking" | "redacted_thinking" => Ok(ContentBlock::AnthropicThinking(value.clone())),
         "tool_result" => {
             let content = match part.get("content") {
-                Some(Value::String(value)) => value.clone(),
-                Some(Value::Array(parts)) => parts
-                    .iter()
-                    .filter_map(|part| part.get("text"))
-                    .filter_map(Value::as_str)
-                    .collect(),
-                Some(value) => value.to_string(),
-                None => String::new(),
+                Some(Value::Array(parts)) => {
+                    let blocks = parts
+                        .iter()
+                        .map(|part| match part.get("type").and_then(Value::as_str) {
+                            Some("text" | "input_text" | "output_text" | "image" | "document") => {
+                                content_block(part)
+                            }
+                            _ => Err("unsupported_feature: tool_result content block".into()),
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    // Keep the existing text-only representation, including for
+                    // privacy checks that span multiple adjacent text parts.
+                    if blocks.iter().all(|block| block.as_text().is_some()) {
+                        vec![ContentBlock::Text(tool_result_text(&blocks))]
+                    } else {
+                        blocks
+                    }
+                }
+                Some(Value::String(value)) => vec![ContentBlock::text(value)],
+                Some(value) => vec![ContentBlock::text(value.to_string())],
+                None => vec![ContentBlock::text("")],
             };
             Ok(ContentBlock::ToolResult {
                 call_id: text(part.get("tool_use_id"))?,
@@ -281,6 +294,10 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             is_error,
             ..
         } => {
+            let content = match content.as_slice() {
+                [ContentBlock::Text(text)] => Value::String(text.clone()),
+                _ => Value::Array(content.iter().map(content_block_value).collect()),
+            };
             json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error})
         }
         ContentBlock::AnthropicThinking(value) => value.clone(),

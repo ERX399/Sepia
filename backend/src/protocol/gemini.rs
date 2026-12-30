@@ -372,7 +372,7 @@ pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
                 .get("name")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            content,
+            content: vec![ContentBlock::Text(content)],
             is_error: false,
         });
     }
@@ -432,7 +432,8 @@ fn request_contents(request: &ChatRequest) -> Result<Vec<Value>, String> {
                         (None, Some(name)) => name,
                         _ => return Err(UNRESOLVED_GEMINI_NAME.into()),
                     };
-                    parts.push(function_response_value(call_id, resolved, content));
+                    let content = tool_result_text(content);
+                    parts.push(function_response_value(call_id, resolved, &content));
                     continue;
                 }
                 _ => {}
@@ -491,12 +492,15 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             name,
             content,
             ..
-        } => match name {
-            Some(name) => function_response_value(call_id, name, content),
-            None => {
-                json!({"functionResponse":{"id":call_id,"response":function_response_body(content)}})
+        } => {
+            let content = tool_result_text(content);
+            match name {
+                Some(name) => function_response_value(call_id, name, &content),
+                None => {
+                    json!({"functionResponse":{"id":call_id,"response":function_response_body(&content)}})
+                }
             }
-        },
+        }
         ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }

@@ -492,7 +492,11 @@ pub fn estimate_tokens(system: Option<&str>, messages: &[crate::protocol::Messag
         bytes += message.text.len();
         for block in &message.content {
             if let crate::protocol::ContentBlock::ToolResult { content, .. } = block {
-                bytes += content.len();
+                bytes += content
+                    .iter()
+                    .filter_map(crate::protocol::ContentBlock::as_text)
+                    .map(str::len)
+                    .sum::<usize>();
             }
         }
     }

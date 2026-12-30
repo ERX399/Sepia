@@ -299,7 +299,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                content: content.iter().filter_map(ContentBlock::as_text).collect(),
+                content: vec![ContentBlock::Text(tool_result_text(&content))],
                 is_error: false,
             }];
         }
@@ -403,7 +403,9 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             name,
             arguments,
         } => json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}),
-        ContentBlock::ToolResult { content, .. } => json!({"type":"text","text":content}),
+        ContentBlock::ToolResult { content, .. } => {
+            json!({"type":"text","text":tool_result_text(content)})
+        }
         ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }
@@ -500,7 +502,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
             } = block
             {
                 flush_ordinary(&mut ordinary, &mut output);
-                output.push(json!({"role":"tool","tool_call_id":call_id,"content":content}));
+                output.push(json!({"role":"tool","tool_call_id":call_id,"content":tool_result_text(content)}));
             } else {
                 ordinary.push(block);
             }

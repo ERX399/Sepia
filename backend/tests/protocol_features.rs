@@ -322,6 +322,80 @@ fn gemini_stream_buffers_interleaved_tools_until_each_call_ends() {
 }
 
 #[test]
+fn anthropic_tool_result_media_stays_ordered_and_attached_to_its_call() {
+    let parts = json!([
+        {"type":"text","text":"Before"},
+        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}},
+        {"type":"text","text":"After"},
+        {"type":"image","source":{"type":"url","url":"https://example.test/screen.png"}}
+    ]);
+    let result =
+        json!({"type":"tool_result","tool_use_id":"screen","is_error":true,"content":parts});
+    let request = decode_request(
+        Protocol::Anthropic,
+        json!({"model":"alias","max_tokens":64,"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"screen","name":"capture","input":{}}]},
+            {"role":"user","content":[result,{"type":"text","text":"Explain"}]}
+        ]}),
+        None,
+    ).unwrap();
+    let native = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+    assert_eq!(native["messages"][1]["content"][0], result);
+    assert_eq!(native["messages"][1]["content"][1]["text"], "Explain");
+
+    let responses = encode_request(Protocol::OpenAIResponses, &request, "upstream").unwrap();
+    assert_eq!(
+        responses["input"][1],
+        json!({
+            "type":"function_call_output","call_id":"screen","output":[
+                {"type":"input_text","text":"Before"},
+                {"type":"input_image","image_url":"data:image/png;base64,aGVsbG8="},
+                {"type":"input_text","text":"After"},
+                {"type":"input_image","image_url":"https://example.test/screen.png"}
+            ]
+        })
+    );
+    assert_eq!(responses["input"][2]["content"][0]["text"], "Explain");
+    for target in [Protocol::OpenAI, Protocol::Gemini] {
+        let error = encode_request(target, &request, "upstream").unwrap_err();
+        assert!(
+            error.starts_with("unsupported_feature: tool_result media"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn anthropic_tool_result_image_only_and_invalid_parts_never_become_empty_text() {
+    let decode = |part: Value| {
+        decode_request(
+            Protocol::Anthropic,
+            json!({"model":"alias","max_tokens":64,"messages":[{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"screen","content":[part]}
+            ]}]}),
+            None,
+        )
+    };
+    let image = json!({"type":"image","source":{"type":"file","file_id":"file_1"}});
+    let request = decode(image.clone()).unwrap();
+    let native = encode_request(Protocol::Anthropic, &request, "upstream").unwrap();
+    assert_eq!(
+        native["messages"][0]["content"][0]["content"],
+        json!([image])
+    );
+    let responses = encode_request(Protocol::OpenAIResponses, &request, "upstream").unwrap();
+    assert_eq!(
+        responses["input"][0]["output"],
+        json!([{"type":"input_image","file_id":"file_1"}])
+    );
+    assert!(
+        decode(json!({"type":"image","source":{"type":"base64","media_type":"image/png"}}))
+            .is_err()
+    );
+    assert!(decode(json!({"type":"tool_result","content":[]})).is_err());
+}
+
+#[test]
 fn mixed_tool_results_preserve_intervening_user_content_in_order() {
     let request = decode_request(
         Protocol::Anthropic,

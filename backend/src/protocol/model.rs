@@ -61,7 +61,8 @@ pub enum ContentBlock {
     ToolResult {
         call_id: String,
         name: Option<String>,
-        content: String,
+        /// Ordered text and media, kept together under the originating call.
+        content: Vec<ContentBlock>,
         is_error: bool,
     },
     /// Opaque Anthropic thinking blocks are forwarded only to Anthropic peers.
@@ -80,6 +81,10 @@ impl ContentBlock {
             None
         }
     }
+}
+
+pub(super) fn tool_result_text(content: &[ContentBlock]) -> String {
+    content.iter().filter_map(ContentBlock::as_text).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
