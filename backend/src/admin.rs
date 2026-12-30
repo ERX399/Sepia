@@ -768,7 +768,7 @@ async fn site_pair(
     }
 }
 
-/// `PUT /api/v1/site/promote`: a replica stops mirroring and becomes a primary.
+/// `PUT /api/v1/site`: a replica stops mirroring and becomes a primary.
 async fn site_promote(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
