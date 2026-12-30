@@ -804,44 +804,33 @@ async fn site_sync(
             "only a replica can sync with a primary",
         );
     }
-    // The answered snapshot is taken before the sync task is spawned, so it
-    // always shows the job as it started.
-    let snapshot = match state.site_sync_jobs.running() {
-        Some(job) => job.snapshot(),
-        None => {
-            let job = state.site_sync_jobs.insert();
-            let answer = job.snapshot();
-            let task_state = state.clone();
-            let task_session = session.clone();
-            let task_job = job.clone();
-            tokio::spawn(async move {
-                let outcome =
-                    crate::replication::sync_once(&task_state, true, Some(&task_job)).await;
-                let ok = match &outcome {
-                    Ok(_) => true,
-                    Err(failure) => {
-                        crate::replication::record_failure(&task_state, *failure).await;
-                        false
-                    }
-                };
-                // The failure is recorded first, so the value's link carries
-                // the code the console translates.
-                let value = site_value(&task_state, &task_session)
-                    .await
-                    .ok()
-                    .map(|mut value| {
-                        value["ok"] = json!(ok);
-                        value
-                    });
-                task_job.end(
-                    if ok { "done" } else { "failed" },
-                    value,
-                    outcome.err().map(|failure| failure.code()),
-                );
-            });
-            answer
+    let snapshot = state.site_sync_jobs.start(|task_job| {
+        let task_state = state.clone();
+        async move {
+            let outcome = crate::replication::sync_once(&task_state, true, Some(&task_job)).await;
+            let ok = match &outcome {
+                Ok(_) => true,
+                Err(failure) => {
+                    crate::replication::record_failure(&task_state, *failure).await;
+                    false
+                }
+            };
+            // The failure is recorded first, so the value's link carries
+            // the code the console translates.
+            let value = site_value(&task_state, &session)
+                .await
+                .ok()
+                .map(|mut value| {
+                    value["ok"] = json!(ok);
+                    value
+                });
+            task_job.end(
+                if ok { "done" } else { "failed" },
+                value,
+                outcome.err().map(|failure| failure.code()),
+            );
         }
-    };
+    });
     (StatusCode::ACCEPTED, Json(snapshot)).into_response()
 }
 

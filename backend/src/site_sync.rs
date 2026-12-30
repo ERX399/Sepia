@@ -108,11 +108,27 @@ impl SiteSyncJobs {
         self.0.lock().unwrap().clone()
     }
 
-    /// Registers a fresh job as the newest one.
-    pub fn insert(&self) -> Arc<SiteSyncJob> {
+    /// Take the first response before dispatch, even if the worker finishes immediately.
+    pub(crate) fn start<F>(&self, run: impl FnOnce(Arc<SiteSyncJob>) -> F) -> SiteSyncSnapshot
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let (job, created) = self.claim();
+        let answer = job.snapshot();
+        if created {
+            tokio::spawn(run(job));
+        }
+        answer
+    }
+
+    fn claim(&self) -> (Arc<SiteSyncJob>, bool) {
         let job = SiteSyncJob::new();
-        *self.0.lock().unwrap() = Some(job.clone());
-        job
+        let mut slot = self.0.lock().unwrap();
+        if let Some(running) = slot.as_ref().filter(|known| known.is_running()) {
+            return (running.clone(), false);
+        }
+        *slot = Some(job.clone());
+        (job, true)
     }
 }
 
@@ -122,11 +138,62 @@ mod tests {
 
     use super::SiteSyncJobs;
 
+    #[tokio::test]
+    async fn manual_sync_one_owner() {
+        use crate::job_test::{bounded, race};
+        use std::sync::Arc;
+        use tokio::sync::{mpsc, oneshot};
+
+        let jobs = SiteSyncJobs::default();
+        let callers = jobs.clone();
+        let (started, mut runs) = mpsc::unbounded_channel();
+        let (recorded, mut failures) = mpsc::unbounded_channel();
+        let answers = race(move |_, barrier| {
+            let empty = callers.running().is_none();
+            barrier.wait();
+            assert!(empty);
+            callers.start(|job| {
+                let (release, resume) = oneshot::channel();
+                started.send((job.clone(), release)).unwrap();
+                let recorded = recorded.clone();
+                async move {
+                    resume.await.unwrap();
+                    recorded.send(()).unwrap();
+                    job.end("failed", Some(json!({"ok": false})), Some("offline".into()));
+                }
+            })
+        })
+        .await;
+
+        let (owner, release) = bounded(runs.recv()).await.unwrap();
+        assert!(bounded(runs.recv()).await.is_none());
+        assert!(Arc::ptr_eq(&owner, &jobs.get().unwrap()));
+        for answer in answers {
+            assert_eq!(answer.started_at, owner.snapshot().started_at);
+            assert_eq!(answer.phase, "backfill");
+        }
+        owner.set_phase("manifest");
+        let (joined, created) = jobs.claim();
+        assert!(!created && Arc::ptr_eq(&joined, &owner));
+        assert_eq!(jobs.get().unwrap().snapshot().phase, "manifest");
+        release.send(()).unwrap();
+        bounded(failures.recv()).await.unwrap();
+        assert!(bounded(failures.recv()).await.is_none());
+        let failed = jobs.get().unwrap().snapshot();
+        assert_eq!(failed.phase, "failed");
+        assert_eq!(failed.error.as_deref(), Some("offline"));
+
+        let next = jobs.start(|job| async move { job.end("done", None, None) });
+        assert_eq!(next.phase, "backfill");
+        assert!(!Arc::ptr_eq(&owner, &jobs.get().unwrap()));
+    }
+
     #[test]
     fn a_job_reports_its_phase_until_it_ends() {
         let jobs = SiteSyncJobs::default();
         assert!(jobs.running().is_none());
-        let job = jobs.insert();
+        let (job, created) = jobs.claim();
+        assert!(created);
         assert_eq!(job.snapshot().phase, "backfill");
         assert!(job.is_running());
 
@@ -146,7 +213,8 @@ mod tests {
         assert!(jobs.get().is_some());
 
         // A later job replaces the finished one and keeps its failure code.
-        let failed = jobs.insert();
+        let (failed, created) = jobs.claim();
+        assert!(created);
         assert!(jobs.running().is_some());
         failed.end(
             "failed",
