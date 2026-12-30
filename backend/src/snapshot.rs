@@ -1,4 +1,4 @@
-use crate::{Provider, Route, Store};
+use crate::{Provider, Route, Store, settings};
 use arc_swap::ArcSwap;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -12,6 +12,13 @@ pub struct ConfigSnapshot {
     pub provider_monitors: HashMap<i64, crate::store::ProviderMonitor>,
     /// Per-request attempt budget; 0 = unlimited (retry all candidates in rounds).
     pub max_attempts: usize,
+    /// Applied once when the listener starts, including upgraded connections.
+    pub inbound_max_connections: usize,
+    /// Per HTTP/1 request, sampled once per accepted socket.
+    pub inbound_header_timeout_seconds: u64,
+    pub realtime_idle_probe_seconds: u64,
+    pub realtime_pong_grace_seconds: u64,
+    pub realtime_write_timeout_seconds: u64,
     /// TCP connect timeout for the shared outbound client.
     pub connect_timeout_seconds: u64,
     /// How long an upstream may take to return response headers.
@@ -110,6 +117,11 @@ async fn snapshot(store: &Store) -> Result<ConfigSnapshot, String> {
             .map(|monitor| (monitor.provider_id, monitor))
             .collect(),
         max_attempts: bounded_attempts(&settings),
+        inbound_max_connections: settings::INBOUND_MAX_CONNECTIONS.read(&settings) as usize,
+        inbound_header_timeout_seconds: settings::INBOUND_HEADER_TIMEOUT.read(&settings),
+        realtime_idle_probe_seconds: settings::REALTIME_IDLE_PROBE.read(&settings),
+        realtime_pong_grace_seconds: settings::REALTIME_PONG_GRACE.read(&settings),
+        realtime_write_timeout_seconds: settings::REALTIME_WRITE_TIMEOUT.read(&settings),
         connect_timeout_seconds: bounded_seconds(&settings, "connect_timeout_seconds", 10, 60),
         first_byte_timeout_seconds: bounded_seconds(
             &settings,
@@ -164,7 +176,11 @@ impl Snapshots {
     pub async fn refresh(&self, store: &Store) -> Result<(), String> {
         // Serialize the whole read/publish interval. Inference reads remain lock-free.
         let _writer = self.refresh.lock().await;
-        self.current.store(Arc::new(snapshot(store).await?));
+        let next = snapshot(store).await?;
+        if next.inbound_max_connections != self.get().inbound_max_connections {
+            eprintln!("Changing inbound_max_connections requires a gateway restart");
+        }
+        self.current.store(Arc::new(next));
         Ok(())
     }
 }

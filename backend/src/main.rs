@@ -1,3 +1,5 @@
+mod inbound;
+
 use sepia_gateway::{
     KeyStore,
     db_settings::{self, TransitionPhase},
@@ -138,12 +140,8 @@ async fn main() -> Result<(), String> {
             .local_addr()
             .map_err(|_| "listen address unavailable")?
     );
-    axum::serve(
-        listener,
-        app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-    )
-    .await
-    .map_err(|_| "gateway listener failed".into())
+    let snapshots = state.snapshots.clone();
+    inbound::serve(listener, app(state), snapshots).await
 }
 
 fn frontend_directory() -> Result<PathBuf, String> {

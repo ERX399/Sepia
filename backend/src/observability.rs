@@ -244,11 +244,14 @@ impl Store {
     }
 
     pub async fn open_realtime_session(&self, id: &str) -> Result<(), String> {
-        sqlx::query("UPDATE realtime_sessions SET status = 'open' WHERE id = ?")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        // A timed-out open may still execute after the session was settled.
+        sqlx::query(
+            "UPDATE realtime_sessions SET status = 'open' WHERE id = ? AND ended_at IS NULL",
+        )
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
         Ok(())
     }
 

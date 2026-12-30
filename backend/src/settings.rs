@@ -4,6 +4,70 @@ use crate::rollup;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Utc};
 use serde_json::Value;
 use sqlx::Row;
+
+/// Admission and timeout limits share validation with snapshot loading.
+#[derive(Clone, Copy)]
+pub(crate) struct NetworkLimit {
+    name: &'static str,
+    min: u64,
+    default: u64,
+    max: u64,
+}
+
+pub(crate) const INBOUND_MAX_CONNECTIONS: NetworkLimit = NetworkLimit {
+    name: "inbound_max_connections",
+    min: 1,
+    default: 512,
+    max: 65_535,
+};
+pub(crate) const INBOUND_HEADER_TIMEOUT: NetworkLimit = NetworkLimit {
+    name: "inbound_header_timeout_seconds",
+    min: 5,
+    default: 30,
+    max: 120,
+};
+pub(crate) const REALTIME_IDLE_PROBE: NetworkLimit = NetworkLimit {
+    name: "realtime_idle_probe_seconds",
+    min: 15,
+    default: 60,
+    max: 600,
+};
+pub(crate) const REALTIME_PONG_GRACE: NetworkLimit = NetworkLimit {
+    name: "realtime_pong_grace_seconds",
+    min: 5,
+    default: 30,
+    max: 120,
+};
+pub(crate) const REALTIME_WRITE_TIMEOUT: NetworkLimit = NetworkLimit {
+    name: "realtime_write_timeout_seconds",
+    min: 10,
+    default: 120,
+    max: 600,
+};
+const NETWORK_LIMITS: &[NetworkLimit] = &[
+    INBOUND_MAX_CONNECTIONS,
+    INBOUND_HEADER_TIMEOUT,
+    REALTIME_IDLE_PROBE,
+    REALTIME_PONG_GRACE,
+    REALTIME_WRITE_TIMEOUT,
+];
+
+impl NetworkLimit {
+    fn parse(self, value: &Value) -> Option<u64> {
+        value.as_u64().filter(|n| (self.min..=self.max).contains(n))
+    }
+
+    pub(crate) fn read(self, settings: &std::collections::HashMap<String, Value>) -> u64 {
+        let Some(value) = settings.get(self.name) else {
+            return self.default;
+        };
+        self.parse(value).unwrap_or_else(|| {
+            eprintln!("Invalid {}, using default {}", self.name, self.default);
+            self.default
+        })
+    }
+}
+
 /// (key, inclusive maximum); minimum is always 1. `max_attempts` is validated
 /// separately because 0 is legal there (unlimited retries).
 const NUMERIC_SETTINGS: &[(&str, u64)] = &[
@@ -531,6 +595,14 @@ impl Store {
     /// Cross-key normalization is checked by `set_settings_batch` after taking
     /// the transaction's write lock and merging the final candidate set.
     fn validate_setting(key: &str, value: &Value) -> Result<(), String> {
+        if let Some(limit) = NETWORK_LIMITS.iter().find(|limit| limit.name == key) {
+            return limit.parse(value).map(|_| ()).ok_or_else(|| {
+                format!(
+                    "{key} must be an integer between {} and {}",
+                    limit.min, limit.max
+                )
+            });
+        }
         if ![
             "connect_timeout_seconds",
             "first_byte_timeout_seconds",
@@ -2175,5 +2247,40 @@ impl Store {
             "window": window_json(window),
             "series": series,
         }))
+    }
+}
+
+#[cfg(test)]
+mod network_limit_tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn network_limit_validation_and_snapshot_fallback_agree() {
+        for &limit in NETWORK_LIMITS {
+            let name = limit.name;
+            assert_eq!(limit.read(&HashMap::new()), limit.default);
+            for n in [limit.min, limit.default, limit.max] {
+                let value = json!(n);
+                Store::validate_setting(name, &value).unwrap();
+                assert_eq!(limit.read(&HashMap::from([(name.into(), value)])), n);
+            }
+            for value in [
+                json!(0),
+                json!(-1),
+                json!(limit.min - 1),
+                json!(limit.max + 1),
+                json!(1.5),
+                json!("30"),
+                Value::Null,
+            ] {
+                assert!(Store::validate_setting(name, &value).is_err());
+                assert_eq!(
+                    limit.read(&HashMap::from([(name.into(), value)])),
+                    limit.default
+                );
+            }
+        }
     }
 }
