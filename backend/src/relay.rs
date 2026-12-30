@@ -723,11 +723,42 @@ pub(crate) fn normalize_text_stream(
     })
 }
 
+// Preserve accounting data on local policy failures without retaining or
+// passing the unprocessed upstream payload through an error.
+pub(crate) struct ResponseUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cached: u64,
+    pub written: u64,
+}
+
+impl From<ChatResponse> for ResponseUsage {
+    fn from(reply: ChatResponse) -> Self {
+        Self {
+            input: reply.input_tokens,
+            output: reply.output_tokens,
+            cached: reply.cached_tokens,
+            written: reply.cache_write_tokens,
+        }
+    }
+}
+
+pub(crate) enum StreamPreparationError {
+    SubscriptionsUnavailable(&'static str, Option<ResponseUsage>),
+    Other(String),
+}
+
+impl From<String> for StreamPreparationError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
 pub(crate) async fn anthropic_replay(
     mut response: reqwest::Response,
     state: &crate::server::AppState,
     model: &str,
-) -> Result<StreamFeed, String> {
+) -> Result<StreamFeed, StreamPreparationError> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
@@ -735,13 +766,26 @@ pub(crate) async fn anthropic_replay(
         .map_err(|error| format!("upstream body error: {error}"))?
     {
         if bytes.len().saturating_add(chunk.len()) > crate::stream_capture::RESPONSE_LIMIT {
-            return Err("Anthropic fake-stream body exceeds 16 MiB".into());
+            return Err(StreamPreparationError::Other(
+                "Anthropic fake-stream body exceeds 16 MiB".into(),
+            ));
         }
         bytes.extend_from_slice(&chunk);
     }
     let value = serde_json::from_slice(&bytes)
         .map_err(|error| format!("invalid upstream JSON: {error}"))?;
-    let value = crate::plugin::rewrite_response(state, model, &value).await?;
+    let value = match crate::plugin::rewrite_response(state, model, &value).await {
+        Ok(value) => value,
+        Err(crate::plugin::HookError::SubscriptionsUnavailable(event)) => {
+            let usage = crate::protocol::decode_response(Protocol::Anthropic, value)
+                .ok()
+                .map(ResponseUsage::from);
+            return Err(StreamPreparationError::SubscriptionsUnavailable(
+                event, usage,
+            ));
+        }
+        Err(crate::plugin::HookError::Execution(message)) => return Err(message.into()),
+    };
     let decoded = crate::protocol::decode_response(Protocol::Anthropic, value)?;
     let mut events: Vec<_> = decoded
         .content
