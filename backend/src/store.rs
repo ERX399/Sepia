@@ -1773,6 +1773,9 @@ impl Store {
         if endpoints.is_empty() {
             return Err("at least one endpoint required".into());
         }
+        for endpoint in endpoints {
+            Self::validate_endpoint_userinfo(endpoint)?;
+        }
         let addresses: Vec<_> = endpoints
             .iter()
             .map(|endpoint| (None, endpoint.as_str()))
@@ -1900,7 +1903,46 @@ impl Store {
             }
         }
         self.check_provider_group(id, input.group).await?;
-        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        // Reserve the SQLite writer before checking the original addresses so
+        // a concurrent commit cannot invalidate the snapshot before UPDATE.
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        if let Some(entry) = endpoints.and_then(|entries| entries.first())
+            && entry.endpoint.trim().is_empty()
+        {
+            // Only a single plugin address may be blank. Check the original
+            // binding and the retained row before either is overwritten,
+            // even when the client omitted the editor's redaction flag.
+            let rows = sqlx::query(
+                "SELECT p.endpoint AS primary_endpoint, p.plugin_id, e.id AS endpoint_id, e.endpoint
+                 FROM providers p LEFT JOIN provider_endpoints e ON e.provider_id = p.id
+                 WHERE p.id = ? ORDER BY e.position, e.id",
+            )
+            .bind(id)
+            .fetch_all(&mut tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            let first = rows.first().ok_or("provider not found")?;
+            let plugin: Option<String> = first.get("plugin_id");
+            let retained = match entry.id {
+                Some(Some(id)) => rows
+                    .iter()
+                    .find(|row| row.get::<Option<i64>, _>("endpoint_id") == Some(id)),
+                Some(None) => None,
+                None => Some(first),
+            };
+            let primary: String = first.get("primary_endpoint");
+            let address = retained.and_then(|row| row.get::<Option<String>, _>("endpoint"));
+            for original in std::iter::once(primary).chain(address) {
+                if crate::updates::validate_provider_endpoint(&original, plugin.as_deref()).is_err()
+                {
+                    return Err("provider endpoint requires editing".into());
+                }
+            }
+        }
         Self::update_provider_tx(&mut tx, input).await?;
         for key_id in key_updates
             .iter()
@@ -2086,11 +2128,21 @@ impl Store {
         }
         Ok(())
     }
+    // Direct address writes lack plugin context. Leave scheme and empty
+    // address rules to the full configuration paths.
+    fn validate_endpoint_userinfo(endpoint: &str) -> Result<(), String> {
+        if let Ok(parsed) = url::Url::parse(endpoint.trim()) {
+            crate::updates::validate_http_userinfo(&parsed)?;
+        }
+        Ok(())
+    }
+
     pub async fn append_provider_endpoint(
         &self,
         provider_id: i64,
         endpoint: &str,
     ) -> Result<i64, String> {
+        Self::validate_endpoint_userinfo(endpoint)?;
         let position = sqlx::query(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM provider_endpoints WHERE provider_id = ?",
         )

@@ -1012,6 +1012,7 @@ export const translations = {
   addEndpoint: ['Add address', '添加地址', 'アドレスを追加'],
   removeEndpoint: ['Remove address {number}', '移除地址 {number}', 'アドレス {number} を削除'],
   endpointNumber: ['Address {number}', '地址 {number}', 'アドレス {number}'],
+  endpointRequiresEdit: ['A saved address was hidden because it is invalid. Re-enter it before saving.', '已隐藏无效的渠道地址，请重新填写后再保存。', '無効な保存済みアドレスを非表示にしました。保存する前に再入力してください。'],
   endpointRequired: ['Fill in every channel address before saving', '保存前请填写所有渠道地址', '保存前にすべてのチャネルアドレスを入力してください'],
   fetchModelsHint: ['Detects every key of the first address, then lets you search and pick models to add.', '自动检测第一个地址的全部 Key，随后可搜索并勾选要添加的模型。', '最初のアドレスの全キーを検出し、検索して追加するモデルを選択できます。'],
   allModels: ['All models', '全部模型', '全モデル'],

@@ -410,6 +410,7 @@ async fn discovery_plan(
     if provider.endpoint.trim().is_empty() && provider.plugin_id.is_none() {
         return Err("provider has no discovery endpoint".into());
     }
+    crate::updates::validate_provider_endpoint(&provider.endpoint, provider.plugin_id.as_deref())?;
     // The same secret saved twice is probed once, at its first position.
     let mut seen_keys = HashSet::new();
     let mut probes = Vec::new();

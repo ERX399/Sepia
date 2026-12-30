@@ -18,7 +18,7 @@ type WireRewrite = { headers?: HeaderRule[]; param_replace?: ParamReplaceRule[];
 export type ApiProviderMonitor = { provider_id: number; enabled: boolean; interval_seconds: number; timeout_seconds: number; failure_threshold: number; recovery_threshold: number; status: string; consecutive_failures: number; consecutive_successes: number; last_checked_at: string | null; last_success_at: string | null; last_error: string; last_latency_ms: number | null }
 export type ApiProviderMonitorCheck = { provider_id: number; checked_at: string; status: string; latency_ms: number | null; error: string }
 export type ApiProviderMonitorHistory = { checks: ApiProviderMonitorCheck[] }
-export type ApiProvider = { id: number; name: string; protocol: ProviderProtocol; endpoint: string; models: string[]; key_count: number; enabled: boolean; group_id: string; auto_sync_models?: boolean; model_sync_last_attempt_at?: string | null; model_sync_last_error?: string; model_sync_status?: ProviderModelSyncStatus | null; plugin_id?: string | null; proxy_pool_id?: number | null; mode?: 'single' | 'unified'; monitor?: ApiProviderMonitor; keys?: { id: number; models: string[] | null; endpoint_id?: number | null }[]; endpoints?: { id: number; endpoint: string; keys?: { id: number; models: string[] | null }[] }[] } & WireRewrite
+export type ApiProvider = { id: number; name: string; protocol: ProviderProtocol; endpoint: string; endpoint_requires_edit?: boolean; models: string[]; key_count: number; enabled: boolean; group_id: string; auto_sync_models?: boolean; model_sync_last_attempt_at?: string | null; model_sync_last_error?: string; model_sync_status?: ProviderModelSyncStatus | null; plugin_id?: string | null; proxy_pool_id?: number | null; mode?: 'single' | 'unified'; monitor?: ApiProviderMonitor; keys?: { id: number; models: string[] | null; endpoint_id?: number | null }[]; endpoints?: { id: number; endpoint: string; endpoint_requires_edit?: boolean; keys?: { id: number; models: string[] | null }[] }[] } & WireRewrite
 export type ApiRoute = { id: number; slug: string; name: string; description: string; patterns: string[]; is_default: boolean; list_members: boolean; enabled: boolean; candidates: [number, string][]; strategy?: string; weights?: number[]; max_attempts?: number | null } & WireRewrite
 export type ApiRequest = { id: string; protocol: string; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; user_agent?: string | null; reasoning_effort?: string | null; origin_site?: string; first_byte_ms?: number | null; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[]; privacy?: unknown }
 export type ApiRequestPage = { items: ApiRequest[]; total: null; has_more: boolean; page: number; page_size: number }
@@ -229,7 +229,7 @@ export function mapModelSyncJob(raw: ApiModelSyncJob): ModelSyncJob {
 }
 export function mapProvider(provider: ApiProvider): Provider {
   const monitor = provider.monitor
-  return { id: provider.id, name: provider.name, short: provider.name.charAt(0).toUpperCase(), type: provider.protocol, models: provider.models.length, latency: 0, success: '—', requests: '0', attempts: '0', color: color[provider.id % color.length], enabled: provider.enabled, endpoint: provider.endpoint, autoSyncModels: provider.auto_sync_models ?? false, modelSyncLastAttemptAt: provider.model_sync_last_attempt_at ?? null, modelSyncLastError: provider.model_sync_last_error ?? '', modelSyncStatus: modelSyncStatusOf(provider.model_sync_status), pluginId: provider.plugin_id ?? undefined, proxyPoolId: provider.proxy_pool_id ?? null, mode: provider.mode === 'unified' ? 'unified' : 'single', endpoints: (provider.endpoints || []).map((entry) => ({ id: entry.id, endpoint: entry.endpoint, keys: (entry.keys || []).map((key) => ({ id: key.id, models: key.models, endpointId: entry.id })) })), group: provider.group_id, modelsList: provider.models, keyCount: provider.key_count, keyScopes: provider.keys?.map((key) => ({ id: key.id, models: key.models, endpointId: key.endpoint_id ?? undefined })), headers: provider.headers || [], paramReplace: provider.param_replace || [], promptReplace: provider.prompt_replace || [], paramDefaults: provider.param_defaults || [], monitor: monitor ? { providerId: monitor.provider_id, enabled: monitor.enabled, intervalSeconds: monitor.interval_seconds, timeoutSeconds: monitor.timeout_seconds, failureThreshold: monitor.failure_threshold, recoveryThreshold: monitor.recovery_threshold, status: monitor.status, consecutiveFailures: monitor.consecutive_failures, consecutiveSuccesses: monitor.consecutive_successes, lastCheckedAt: monitor.last_checked_at, lastSuccessAt: monitor.last_success_at, lastError: monitor.last_error, lastLatencyMs: monitor.last_latency_ms } : undefined }
+  return { id: provider.id, name: provider.name, short: provider.name.charAt(0).toUpperCase(), type: provider.protocol, models: provider.models.length, latency: 0, success: '—', requests: '0', attempts: '0', color: color[provider.id % color.length], enabled: provider.enabled, endpoint: provider.endpoint, endpointRequiresEdit: provider.endpoint_requires_edit, autoSyncModels: provider.auto_sync_models ?? false, modelSyncLastAttemptAt: provider.model_sync_last_attempt_at ?? null, modelSyncLastError: provider.model_sync_last_error ?? '', modelSyncStatus: modelSyncStatusOf(provider.model_sync_status), pluginId: provider.plugin_id ?? undefined, proxyPoolId: provider.proxy_pool_id ?? null, mode: provider.mode === 'unified' ? 'unified' : 'single', endpoints: (provider.endpoints || []).map((entry) => ({ id: entry.id, endpoint: entry.endpoint, endpointRequiresEdit: entry.endpoint_requires_edit, keys: (entry.keys || []).map((key) => ({ id: key.id, models: key.models, endpointId: entry.id })) })), group: provider.group_id, modelsList: provider.models, keyCount: provider.key_count, keyScopes: provider.keys?.map((key) => ({ id: key.id, models: key.models, endpointId: key.endpoint_id ?? undefined })), headers: provider.headers || [], paramReplace: provider.param_replace || [], promptReplace: provider.prompt_replace || [], paramDefaults: provider.param_defaults || [], monitor: monitor ? { providerId: monitor.provider_id, enabled: monitor.enabled, intervalSeconds: monitor.interval_seconds, timeoutSeconds: monitor.timeout_seconds, failureThreshold: monitor.failure_threshold, recoveryThreshold: monitor.recovery_threshold, status: monitor.status, consecutiveFailures: monitor.consecutive_failures, consecutiveSuccesses: monitor.consecutive_successes, lastCheckedAt: monitor.last_checked_at, lastSuccessAt: monitor.last_success_at, lastError: monitor.last_error, lastLatencyMs: monitor.last_latency_ms } : undefined }
 }
 export function mapRoute(route: ApiRoute, providers: Provider[]): RouteRule {
   const candidates = route.candidates.map(([providerId, model], index) => ({
@@ -331,7 +331,13 @@ function rewriteWire(source: RewriteSource): WireRewrite {
     param_defaults: (source.paramDefaults || []).map(({ field, value }) => ({ field, value })),
   }
 }
+export function needsEndpointEdit(entry: { endpoint: string; endpointRequiresEdit?: boolean }) {
+  return entry.endpointRequiresEdit && !entry.endpoint.trim()
+}
 export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] = [], removedKeyIds?: number[]) {
+  if (needsEndpointEdit(provider) || provider.endpoints.some(needsEndpointEdit)) {
+    throw new Error(translate(translations, browserLanguage() ?? 'English', 'endpointRequiresEdit'))
+  }
   // Stored-key edits with a new value replace that row in place and travel
   // only through key_replacements: they never enter secrets/key_models or
   // removed_key_ids. Blank stored keys keep the existing row untouched.
@@ -372,11 +378,16 @@ export function providerInput(provider: Provider, keyDrafts: ProviderKeyDraft[] 
   const active = provider.mode === 'unified' ? provider.endpoints : provider.endpoints.slice(0, 1)
   const endpoints = active.map((entry) => {
     const enteredKeys = entered.filter((key) => key.endpointId === entry.id)
-    return { id: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint, secrets: enteredKeys.map((key) => key.value.trim()), key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })) }
+    return {
+      id: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint,
+      ...(entry.endpointRequiresEdit ? { endpoint_requires_edit: true } : {}),
+      secrets: enteredKeys.map((key) => key.value.trim()),
+      key_models: enteredKeys.filter((key) => key.models !== null).map((key) => ({ secret: key.value.trim(), models: key.models })),
+    }
   })
   // On PUT, top-level scopes apply to every address with a matching key.
   const keyModels = removedKeyIds !== undefined && endpoints.length > 1 ? [] : endpoints[0]?.key_models || []
-  return { ...base, endpoint: endpoints[0]?.endpoint || provider.endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: keyModels, endpoints }
+  return { ...base, endpoint: endpoints[0].endpoint, secret: endpoints[0]?.secrets[0] || '', secrets: endpoints[0]?.secrets || [], key_models: keyModels, endpoints }
 }
 // Scope edits of already-stored keys are matched by stored key id, never by
 // draft position: adding or removing keys shifts positions and would otherwise

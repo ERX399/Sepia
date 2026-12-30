@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Activity, AlertCircle, Check, ChevronDown, Copy, Play, Plus, RefreshCw, Search, Settings2, Trash2, X } from 'lucide-react'
 import { DialogActions, Field, InfoTip, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
-import { api, ApiError, mapModelSyncJob, modelSyncStatusOf, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
+import { api, ApiError, mapModelSyncJob, modelSyncStatusOf, needsEndpointEdit, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
 import { pollSyncJob } from '../sync-poll'
 import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint, type ProviderModelSyncStatus } from '../workspace'
 import { addSelectedModels, catalogProgress, clearKeyResults, createProbeSession, keyProgress, mergeDetectedModels, searchCatalog, type KeyDetection, type ProbeRun } from '../fetch-models'
@@ -17,7 +17,7 @@ export type { ProviderKeyDraft } from '../api'
 type KeyCheck = { ok: boolean; models: string[]; latency_ms: number; error: string | null }
 type KeyProbe = { ok: boolean; model: string; latency_ms: number; endpoint: string; error: string | null }
 type KeyDraft = ProviderKeyDraftState<KeyCheck, KeyProbe>
-type EndpointDraft = ProviderEndpointDraftState & { endpoint: string }
+type EndpointDraft = ProviderEndpointDraftState & { endpoint: string; endpointRequiresEdit?: boolean }
 let keyDraftId = 0
 let endpointDraftId = 0
 const createKeyDraft = (endpointId: number, configured = false, models: string[] | null = null, storedId: number | null = null): KeyDraft => ({ id: ++keyDraftId, value: '', configured, models, scopeError: null, check: null, probe: null, endpointId, storedId })
@@ -28,8 +28,11 @@ const initialDrafts = (provider?: Provider | null): { endpoints: EndpointDraft[]
   }
   const entries = provider.endpoints.length
     ? provider.endpoints
-    : [{ id: -1, endpoint: provider.endpoint, keys: (provider.keyScopes || []).map((scope) => ({ id: scope.id, models: scope.models })) }]
-  const endpoints: EndpointDraft[] = entries.map((entry) => ({ id: ++endpointDraftId, storedId: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint }))
+    : [{ id: -1, endpoint: provider.endpoint, endpointRequiresEdit: provider.endpointRequiresEdit, keys: (provider.keyScopes || []).map((scope) => ({ id: scope.id, models: scope.models })) }]
+  const endpoints: EndpointDraft[] = entries.map((entry, index) => ({
+    id: ++endpointDraftId, storedId: entry.id > 0 ? entry.id : null, endpoint: entry.endpoint,
+    endpointRequiresEdit: entry.endpointRequiresEdit || (index === 0 && provider.endpointRequiresEdit),
+  }))
   const keys = entries.flatMap((entry, index) => {
     const local = endpoints[index].id
     if (entry.keys.length) return entry.keys.map((scope) => createKeyDraft(local, true, scope.models, scope.id > 0 ? scope.id : null))
@@ -506,6 +509,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
     if (!name.trim()) { notify(t('channelNameRequired')); return }
     if (!provider && !visibleKeys.some((key) => key.value.trim())) { notify(t('apiKeyRequired')); return }
     if (!pluginId && !endpoint.trim()) { notify(t('endpointRequired')); return }
+    if (endpointDrafts.some(needsEndpointEdit)) { notify(t('endpointRequiresEdit')); return }
     if (mode === 'unified' && endpointDrafts.some((entry) => !entry.endpoint.trim())) { notify(t('endpointRequired')); return }
     if (!models.length) { notify(t('modelsRequired')); return }
     const rewriteIssues = validateRewrite(rewrite)
@@ -520,7 +524,10 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
         notify(t('apiKeyRequired'))
         return
       }
-      const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({ id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })) }))
+      const endpoints: ProviderEndpoint[] = activeDrafts.map((entry) => ({
+        id: entry.storedId ?? -entry.id, endpoint: entry.endpoint.trim(), endpointRequiresEdit: entry.endpointRequiresEdit,
+        keys: submitKeys.filter((key) => key.endpointId === entry.id).map((key) => ({ id: key.storedId ?? 0, models: key.models, endpointId: entry.storedId ?? -entry.id })),
+      }))
       const saved: Provider = { id: provider?.id || Date.now(), name: name.trim(), short: name.trim().charAt(0).toUpperCase(), type, group, models: models.length, latency: provider?.latency || 0, success: provider?.success || '—', requests: provider?.requests || '0', attempts: provider?.attempts || '0', color: provider?.color || '#c4f4aa', enabled, endpoint: endpoint.trim(), mode, endpoints, modelsList: models, autoSyncModels, modelSyncLastAttemptAt: provider?.modelSyncLastAttemptAt, modelSyncLastError: provider?.modelSyncLastError, keyCount: submitKeys.length, keyScopes: provider?.keyScopes, pluginId: pluginId || (provider?.pluginId ? null : undefined), proxyPoolId, monitor: { providerId: provider?.id || 0, enabled: monitorEnabled, intervalSeconds: provider?.monitor?.intervalSeconds ?? 60, timeoutSeconds: provider?.monitor?.timeoutSeconds ?? 10, failureThreshold: provider?.monitor?.failureThreshold ?? 1, recoveryThreshold: provider?.monitor?.recoveryThreshold ?? 1, status: provider?.monitor?.status || 'unknown', consecutiveFailures: provider?.monitor?.consecutiveFailures || 0, consecutiveSuccesses: provider?.monitor?.consecutiveSuccesses || 0, lastCheckedAt: provider?.monitor?.lastCheckedAt || null, lastSuccessAt: provider?.monitor?.lastSuccessAt || null, lastError: provider?.monitor?.lastError || '', lastLatencyMs: provider?.monitor?.lastLatencyMs || null }, ...rewrite }
       await onSave(saved, wireKeys, removed)
     } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
@@ -540,6 +547,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
   const selectPlugin = (nextId: string) => {
     setPluginId(nextId)
     setEndpointDrafts((current) => current.map((entry) => {
+      if (needsEndpointEdit(entry)) return entry
       if (entry.endpoint && entry.endpoint !== `plugin://${pluginId}`) return entry
       return { ...entry, endpoint: nextId ? `plugin://${nextId}` : '' }
     }))
@@ -711,7 +719,7 @@ export function ProviderDialog({ open, onClose, onSave, onDelete, onTest, provid
               <Field label={t('baseUrl')} type={pluginId ? 'text' : 'url'} value={entry.endpoint}
                 onChange={(value) => updateEndpoint(entry.id, value)}
                 placeholder={pluginId ? 'plugin://' + pluginId : 'https://api.example.com'}
-                hint={pluginId ? t('pluginProviderHint') : t('baseUrlHint')} />
+                hint={needsEndpointEdit(entry) ? t('endpointRequiresEdit') : pluginId ? t('pluginProviderHint') : t('baseUrlHint')} />
               <div className="key-manager">
                 <div className="key-manager-heading">
                   {keyLabel}

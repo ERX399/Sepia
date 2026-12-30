@@ -458,3 +458,37 @@ test('a metadata sync answer maps per-source progress, its outcome, and an older
   assert.deepEqual(legacy.result, summary)
   assert.deepEqual(legacy.warnings, ['litellm source skipped: boom'])
 })
+
+test('hidden provider addresses need a correction or explicit removal before saving', () => {
+  const plugin = { ...remoteProvider, plugin_id: 'adapter', endpoint: '' }
+  assert.equal(providerInput(mapProvider(plugin)).endpoint, '')
+  const primary = mapProvider({ ...plugin, endpoint_requires_edit: true })
+  assert.equal(primary.endpointRequiresEdit, true)
+  assert.throws(() => providerInput(primary), /saved address was hidden/)
+  primary.endpoint = 'plugin://adapter'
+  assert.equal(providerInput(primary).endpoint, primary.endpoint)
+
+  const single = mapProvider({ ...plugin, endpoint: primary.endpoint, endpoints: [
+    { id: 21, endpoint: '', endpoint_requires_edit: true },
+  ] })
+  const retained = single.endpoints[0]
+  retained.endpoint = primary.endpoint
+  assert.equal(providerInput(single).endpoints[0].endpoint_requires_edit, true)
+  retained.endpoint = '  '
+  assert.throws(() => providerInput(single), /saved address was hidden/)
+
+  const provider = mapProvider({ ...remoteProvider, mode: 'unified', endpoints: [
+    { id: 21, endpoint: remoteProvider.endpoint },
+    { id: 23, endpoint: '', endpoint_requires_edit: true },
+  ] })
+  assert.equal(provider.endpoints[1].endpointRequiresEdit, true)
+  assert.throws(() => providerInput(provider), /saved address was hidden/)
+  provider.mode = 'single'
+  assert.throws(() => providerInput(provider), /saved address was hidden/)
+  provider.mode = 'unified'
+  provider.endpoints[1].endpoint = 'https://example.org/v1'
+  assert.deepEqual(providerInput(provider).endpoints.map((row) => row.id), [21, 23])
+  provider.endpoints[1].endpoint = ''
+  provider.endpoints.pop()
+  assert.deepEqual(providerInput(provider).endpoints.map((row) => row.id), [21])
+})
