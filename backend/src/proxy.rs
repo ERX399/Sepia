@@ -1453,7 +1453,7 @@ impl ProxyEntry {
             (None, None) => incoming.is_empty(),
             (Some(nonce), Some(ciphertext)) if !incoming.is_empty() => keys
                 .decrypt(nonce, ciphertext)
-                .is_ok_and(|current| &*current == incoming),
+                .is_ok_and(|current| *current == incoming),
             _ => false,
         }
     }
