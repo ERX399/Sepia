@@ -4429,12 +4429,16 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if path == "/models/metadata/sync" {
         return None;
     }
-    // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe`,
-    // `/routes/{id}/test` and subscription refreshes only probe upstreams.
-    if path.ends_with("/test")
-        || path.ends_with("/probe")
-        || path.ends_with("/refresh")
-        || path.ends_with("/fingerprint")
+    // A single group ID can also be the name of a probe or refresh action.
+    let group_write = (method == axum::http::Method::PUT || method == axum::http::Method::DELETE)
+        && path
+            .strip_prefix("/groups/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+    if !group_write
+        && (path.ends_with("/test")
+            || path.ends_with("/probe")
+            || path.ends_with("/refresh")
+            || path.ends_with("/fingerprint"))
     {
         return None;
     }
@@ -5336,5 +5340,42 @@ mod login_limit_tests {
         )
         .await;
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+}
+
+#[cfg(test)]
+mod mutation_domain_tests {
+    use super::mutation_domains;
+    use axum::http::Method;
+
+    #[test]
+    fn group_ids_can_match_action_names() {
+        let groups = Some(["groups"].as_slice());
+        assert_eq!(mutation_domains("/groups", &Method::POST), groups);
+        for method in [Method::PUT, Method::DELETE] {
+            for id in ["test", "probe", "refresh", "fingerprint", "custom"] {
+                assert_eq!(mutation_domains(&format!("/groups/{id}"), &method), groups);
+            }
+            assert_eq!(mutation_domains("/groups/x/test", &method), None);
+        }
+        assert_eq!(mutation_domains("/groups/test", &Method::POST), None);
+    }
+
+    #[test]
+    fn probe_and_refresh_actions_stay_silent() {
+        for path in [
+            "/providers/test",
+            "/providers/7/test",
+            "/providers/7/probe",
+            "/providers/7/fingerprint",
+            "/routes/7/test",
+            "/proxy-pools/7/subscriptions/8/refresh",
+        ] {
+            assert_eq!(mutation_domains(path, &Method::POST), None, "{path}");
+        }
+        assert_eq!(
+            mutation_domains("/proxy-pools/7/subscriptions/8/refresh", &Method::DELETE),
+            None
+        );
     }
 }

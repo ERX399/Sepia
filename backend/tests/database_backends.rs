@@ -15,6 +15,9 @@
 //! the environment variable the remote test reports an explicit SKIPPED line
 //! and leaves the backend unexercised, which is visible in `--nocapture` logs.
 
+#[path = "support/group_events.rs"]
+mod group_events;
+
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
     database::{DatabaseKind, install_drivers},
@@ -753,6 +756,12 @@ async fn backend_contract(backend: Backend) {
         state.store.provider(provider.id).await.unwrap().name,
         "Contract"
     );
+    group_events::channel_group_action_names_publish_after_commit(
+        &state,
+        &format!("sepia_session={session}"),
+        provider.id,
+    )
+    .await;
     assert_model_sync_toggle(state.clone(), &session, provider.id).await;
     assert_enable_endpoints_reject_a_missing_resource(
         state.clone(),

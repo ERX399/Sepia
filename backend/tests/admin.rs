@@ -1,3 +1,6 @@
+#[path = "support/group_events.rs"]
+mod group_events;
+
 use axum::Json;
 use sepia_gateway::{
     KeyStore, Store, UpsertClientKey,
@@ -2898,6 +2901,8 @@ async fn channel_groups_rename_and_delete_protect_builtin_and_references() {
     let provider_id = provider.json::<Value>().await.unwrap()["id"]
         .as_i64()
         .unwrap();
+    group_events::channel_group_action_names_publish_after_commit(&state, &cookie, provider_id)
+        .await;
     let key = store
         .create_client_key(UpsertClientKey {
             name: "policy-key".into(),
