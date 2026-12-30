@@ -800,6 +800,7 @@ export const translations = {
   pluginInstallPhaseMigrating: ['Migrating the plugin…', '正在迁移插件…', 'プラグインを移行しています…'],
   pluginInstallPhaseStoring: ['Storing the plugin…', '正在写入插件…', 'プラグインを保存しています…'],
   pluginInstallPhaseReloading: ['Reloading the plugin runtime…', '正在重载插件运行时…', 'プラグインランタイムを再読み込みしています…'],
+  pluginInstalledRefreshFailed: ['Plugin installed, but the list could not be updated. Refresh the page.', '插件已安装，但列表更新失败。请刷新页面。', 'プラグインをインストールしましたが、一覧を更新できませんでした。ページを再読み込みしてください。'],
   pluginInstallStatusUnknown: ['Could not confirm this installation. Check the plugin list.', '无法确认本次安装结果，请查看插件列表。', '今回のインストール結果を確認できません。プラグイン一覧をご確認ください。'],
   pluginInstallFailed: ['Plugin installation failed: {message}', '插件安装失败：{message}', 'プラグインのインストールに失敗しました：{message}'],
   pluginInstallPreviousKept: ['The installed version is unchanged.', '已安装的版本保持不变。', 'インストール済みのバージョンは変更されません。'],

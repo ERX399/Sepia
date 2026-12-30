@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   Blocks,
   Download,
@@ -14,6 +14,7 @@ import type { TranslationKey } from '../i18n'
 import { ApiError, api } from '../api'
 import { pluginConfigRequest, type ConfigSchema } from '../plugin-config'
 import { nextInstallPoll, type InstallJob } from '../plugin-install'
+import { createTaskStatusReader } from '../task-status'
 import { pluginRpcPath } from '../plugin-rpc'
 import { createPluginEditors, type PluginEditor } from '../plugin-editor'
 import { DialogActions, Field, Modal, SectionHeading, StatusText, Toggle } from '../components/UI'
@@ -43,6 +44,28 @@ function parseInstallJob(raw: unknown): InstallJob | null {
     phase: job.phase,
     error: typeof job.error === 'string' ? job.error : '',
   }
+}
+
+async function followInstall(first: InstallJob, signal: AbortSignal, showPhase: (phase: TranslationKey) => void) {
+  // Keep polling the original plugin even when another installation starts.
+  const path = first.pluginId
+    ? `/api/v1/plugins/install?plugin_id=${encodeURIComponent(first.pluginId)}`
+    : '/api/v1/plugins/install'
+  const read = createTaskStatusReader(signal, INSTALL_POLL_MS, request =>
+    api<unknown>(path, { cache: 'no-store', signal: request }),
+  )
+  let job = first
+  let emptyPolls = 0
+  while (job.phase !== 'done' && job.phase !== 'failed') {
+    showPhase(installPhaseKeys[job.phase] ?? 'installing')
+    const snapshot = await read()
+    if (!snapshot || signal.aborted) return null
+    const poll = nextInstallPoll(job, parseInstallJob(snapshot.value), emptyPolls)
+    if (!poll) return null
+    job = poll.job
+    emptyPolls = poll.emptyPolls
+  }
+  return job
 }
 
 function ConfigEditor({ editor, onClose }: { editor: PluginEditor; onClose: () => void }) {
@@ -217,17 +240,20 @@ export function PluginsView() {
   const [uninstallTarget, setUninstallTarget] = useState<Plugin | null>(null)
   const [busyId, setBusyId] = useState('')
   const fileInput = useRef<HTMLInputElement>(null)
-  // The install poll ends with the view; an install already running is not
-  // stacked with a second one.
-  const alive = useRef(true)
-  const polling = useRef(false)
-  useEffect(() => {
-    alive.current = true
-    return () => {
-      alive.current = false
-      configEditors.close()
+  const installation = useRef<AbortController | null>(null)
+  useEffect(() => () => configEditors.close(), [configEditors])
+  useLayoutEffect(() => {
+    if (!canManage) {
+      setInstalling(false)
+      setInstallOpen(false)
+      setPackageFile(null)
+      setInstallFailure('')
     }
-  }, [configEditors])
+    return () => {
+      installation.current?.abort()
+      installation.current = null
+    }
+  }, [canManage])
 
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -245,52 +271,43 @@ export function PluginsView() {
       notify(t('pluginChoosePackage'))
       return
     }
-    if (polling.current) return
-    polling.current = true
+    if (!canManage || installation.current) return
+    const request = new AbortController()
+    installation.current = request
     setInstalling(true)
     setInstallPhase('')
     setInstallFailure('')
     try {
       const form = new FormData()
       form.append('package', packageFile)
-      let job = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { method: 'POST', body: form }))
-      let emptyPolls = 0
-      // The gateway validates, migrates, stores and reloads the plugin as a
-      // job; follow it to its end.
-      while (job && job.phase !== 'done' && job.phase !== 'failed') {
-        setInstallPhase(installPhaseKeys[job.phase] ?? 'installing')
-        await new Promise((resume) => setTimeout(resume, INSTALL_POLL_MS))
-        if (!alive.current) return
-        // The gateway keeps a job per plugin, so another plugin installing
-        // meanwhile does not hide this one.
-        const next = parseInstallJob(
-          await api<unknown>(
-            job.pluginId
-              ? `/api/v1/plugins/install?plugin_id=${encodeURIComponent(job.pluginId)}`
-              : '/api/v1/plugins/install',
-            { cache: 'no-store' },
-          ),
-        )
-        if (!alive.current) return
-        const poll = nextInstallPoll(job, next, emptyPolls)
-        if (!poll) {
-          await refresh(undefined, ['plugins'])
+      const first = parseInstallJob(await api<unknown>('/api/v1/plugins/install', { method: 'POST', body: form }))
+      if (request.signal.aborted) return
+      if (first) {
+        const job = await followInstall(first, request.signal, setInstallPhase)
+        if (request.signal.aborted) return
+        if (!job) {
+          // Losing the job says nothing about whether installation succeeded.
           notify(t('pluginInstallStatusUnknown'))
+          void refresh(undefined, ['plugins'], { background: true }).catch(() => {})
           return
         }
-        job = poll.job
-        emptyPolls = poll.emptyPolls
+        if (job.phase === 'failed') {
+          setInstallFailure(`${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`)
+          return
+        }
       }
-      if (job?.phase === 'failed') {
-        // A failed migration stored nothing: the installed version is unchanged.
-        setInstallFailure(`${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`)
-        return
+      let message: TranslationKey = 'pluginInstalled'
+      try {
+        await refresh(undefined, ['plugins'], { background: true })
+      } catch {
+        message = 'pluginInstalledRefreshFailed'
       }
-      await refresh(undefined, ['plugins'])
-      notify(t('pluginInstalled'))
+      if (request.signal.aborted) return
+      notify(t(message))
       setInstallOpen(false)
       setPackageFile(null)
     } catch (cause) {
+      if (request.signal.aborted) return
       // The gateway installs one version of a plugin at a time and refuses
       // a second package of it while the first is still running.
       notify(
@@ -301,10 +318,12 @@ export function PluginsView() {
             : String(cause),
       )
     } finally {
-      polling.current = false
-      setInstalling(false)
+      if (installation.current === request) {
+        installation.current = null
+        setInstalling(false)
+      }
     }
-  }, [packageFile, notify, refresh, t])
+  }, [canManage, packageFile, notify, refresh, t])
 
   const toggle = useCallback(
     async (plugin: Plugin) => {
@@ -480,11 +499,13 @@ export function PluginsView() {
             type="file"
             accept=".zip"
             className="plugin-file-input"
+            disabled={installing}
             onChange={(event) => setPackageFile(event.target.files?.[0] || null)}
           />
           <button
             type="button"
             className="button secondary plugin-choose"
+            disabled={installing}
             onClick={() => fileInput.current?.click()}
           >
             <Download size={15} />
