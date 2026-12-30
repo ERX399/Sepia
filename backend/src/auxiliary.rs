@@ -839,7 +839,7 @@ fn build_request(
 ) -> reqwest::RequestBuilder {
     let url = upstream_url(provider, prepared);
     let http = client.clone();
-    let mut builder = if prepared.get {
+    let builder = if prepared.get {
         http.get(url)
     } else {
         let builder = http.post(url);
@@ -893,9 +893,12 @@ fn build_request(
     };
     // Configured static headers apply to auxiliary forwarding too; auth is
     // added last so credential headers always win.
-    for (name, value) in crate::rewrite::header_pairs(rewrite) {
-        builder = builder.header(name.as_str(), value.as_str());
+    let mut headers = crate::rewrite::header_pairs(rewrite);
+    if matches!(prepared.payload, Payload::Parts(_)) {
+        // Multipart's generated boundary must match the encoded body.
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
     }
+    let builder = crate::relay::apply_request_headers(builder, &headers);
     crate::relay::authorize(builder, crate::protocol::Protocol::OpenAI, secret)
         // Auxiliary tasks (image/video generation) legitimately run far longer
         // than inference first-byte budgets; keep their own total budget.
@@ -1922,6 +1925,45 @@ mod tests {
         };
         assert_eq!(value, json!({"ids":["remote"]}));
         assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), value);
+    }
+
+    #[test]
+    fn static_content_type_replaces_json_once_and_preserves_multipart_boundary() {
+        let custom = "application/json; charset=utf-8";
+        let rewrite = crate::rewrite::RewriteConfig {
+            headers: vec![crate::rewrite::HeaderRule {
+                name: "content-TYPE".into(),
+                value: custom.into(),
+            }],
+            ..Default::default()
+        };
+        let body = Bytes::from_static(b"{}");
+        let value = serde_json::from_slice(&body).unwrap();
+        let mut prepared = json_prepared("embeddings", None, body, value);
+        for suno in [false, true] {
+            prepared.suno = suno;
+            let request = built_request(&prepared, &rewrite);
+            let types = request.headers().get_all(header::CONTENT_TYPE);
+            assert_eq!(types.iter().count(), 1);
+            assert_eq!(request.headers()[header::CONTENT_TYPE], custom);
+        }
+
+        prepared.suno = false;
+        prepared.payload = Payload::Parts(vec![Part {
+            name: "model".into(),
+            file_name: None,
+            content_type: None,
+            bytes: b"input".to_vec(),
+        }]);
+        let request = built_request(&prepared, &rewrite);
+        let types = request.headers().get_all(header::CONTENT_TYPE);
+        assert_eq!(types.iter().count(), 1);
+        assert!(
+            request.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("multipart/form-data; boundary=")
+        );
     }
 
     #[test]

@@ -253,6 +253,27 @@ pub struct Overrides {
     pub body: Option<serde_json::Value>,
     pub headers: Vec<(String, String)>,
 }
+
+/// Replace body defaults (especially Content-Type) instead of appending a
+/// second value via RequestBuilder::header.
+pub(crate) fn apply_request_headers(
+    request: reqwest::RequestBuilder,
+    headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    let mut overrides = HeaderMap::new();
+    for (name, value) in headers {
+        let (Ok(key), Ok(val)) = (
+            name.parse::<header::HeaderName>(),
+            value.parse::<header::HeaderValue>(),
+        ) else {
+            // Let reqwest report the invalid header as a builder error.
+            return request.header(name.as_str(), value.as_str());
+        };
+        overrides.insert(key, val);
+    }
+    request.headers(overrides)
+}
+
 /// A relay leg failure with its proxy attribution. `proxy_fault` is true ONLY
 /// for connection-level transport errors (the proxy or upstream could not be
 /// reached); a first-byte timeout or an encode error means the proxy already
@@ -320,12 +341,10 @@ pub async fn call_with_overrides(
         Some(value) => value.clone(),
         None => encode_request(protocol, request, model).map_err(RelayError::upstream)?,
     };
-    let mut outgoing = client
+    let outgoing = client
         .post(upstream_url(protocol, provider, model, request.stream))
         .json(&body);
-    for (name, value) in &overrides.headers {
-        outgoing = outgoing.header(name.as_str(), value.as_str());
-    }
+    let outgoing = apply_request_headers(outgoing, &overrides.headers);
     let outgoing = authorize(outgoing, protocol, secret);
     let sent = if request.stream {
         // A reqwest total timeout would also bound the SSE body and cut long
@@ -1201,6 +1220,28 @@ mod tests {
             proxy_pool_id: None,
             rewrite: Default::default(),
         }
+    }
+
+    #[test]
+    fn request_headers_replace_the_json_content_type_once() {
+        let client = reqwest::Client::new();
+        let request = || client.post("https://example.invalid").json(&json!({}));
+        let default = apply_request_headers(request(), &[]).build().unwrap();
+        assert_eq!(default.headers()[header::CONTENT_TYPE], "application/json");
+
+        let custom = "application/json; charset=utf-8";
+        let overridden =
+            apply_request_headers(request(), &[("content-TYPE".into(), custom.into())])
+                .build()
+                .unwrap();
+        let types = overridden.headers().get_all(header::CONTENT_TYPE);
+        assert_eq!(types.iter().count(), 1);
+        assert_eq!(overridden.headers()[header::CONTENT_TYPE], custom);
+        assert!(
+            apply_request_headers(request(), &[("X-Test".into(), "bad\nvalue".into())])
+                .build()
+                .is_err()
+        );
     }
 
     #[test]
