@@ -1026,12 +1026,13 @@ impl Destination {
 
     /// Copies the archive `source` to the destination as `{id}.sepia`,
     /// counting in `sent` every byte read for the copy.
-    pub(super) async fn store(
+    async fn store(
         &self,
         id: &str,
         source: &Path,
         expected: u64,
         sent: &Arc<AtomicU64>,
+        publishing: &mut Option<LocalPublication>,
     ) -> Result<(), RemoteFailure> {
         let deadline = Instant::now() + TRANSFER_TIMEOUT;
         match self {
@@ -1040,7 +1041,10 @@ impl Destination {
             }
             Self::Webdav(dest) => transfer_until(deadline, dest.store(id, source, sent)).await,
             Self::Sftp(dest) => dest.store_until(id, source, sent, deadline).await,
-            Self::Local(dest) => dest.store_until(id, source, sent, deadline).await,
+            Self::Local(dest) => {
+                dest.store_until(id, source, sent, deadline, publishing)
+                    .await
+            }
         }
     }
 
@@ -1073,8 +1077,7 @@ impl Destination {
 
 /// Uploads one archive to one destination, retrying transient failures up to
 /// three times (1 s, then 2 s), and reports the outcome for the backup record.
-/// `sent` counts the bytes read for the current attempt; it restarts at 0
-/// with every retry.
+/// `sent` restarts at 0 only when beginning a new copy.
 pub(super) async fn replicate(
     stored: &RemoteStored,
     keys: &KeyStore,
@@ -1102,10 +1105,17 @@ pub(super) async fn replicate(
             return result;
         }
     };
+    // A late publication belongs only to this archive and destination.
+    let mut publishing = None;
     for attempt in 1..=3u8 {
         result.attempts = attempt;
-        sent.store(0, Ordering::Relaxed);
-        match destination.store(id, source, expected, sent).await {
+        if publishing.is_none() {
+            sent.store(0, Ordering::Relaxed);
+        }
+        match destination
+            .store(id, source, expected, sent, &mut publishing)
+            .await
+        {
             Ok(()) => {
                 result.remote = "uploaded".into();
                 result.code.clear();
@@ -1693,6 +1703,27 @@ fn local_copy_failure() -> RemoteFailure {
     RemoteFailure::new(RemoteFailureCode::LocalUnavailable, "local copy failed")
 }
 
+type LocalPublication = tokio::task::JoinHandle<(TempGuard, Result<(), RemoteFailure>)>;
+
+// A timeout cannot stop a running linkat. Keep its exact result across
+// attempts, so a retry never races it or mistakes a foreign file for success.
+async fn publish_local_until(
+    publishing: &mut Option<LocalPublication>,
+    deadline: Instant,
+    start: impl Future<Output = Result<LocalPublication, RemoteFailure>>,
+) -> Result<(), RemoteFailure> {
+    let task = match publishing {
+        Some(task) => task,
+        None => publishing.insert(start.await?),
+    };
+    let result = timeout_at(deadline, task)
+        .await
+        .map_err(|_| transfer_timeout())?;
+    *publishing = None;
+    let (guard, outcome) = result.map_err(|_| local_copy_failure())?;
+    guard.complete(outcome).await
+}
+
 pub(super) struct LocalDest {
     destination_id: String,
     directory: PathBuf,
@@ -1709,7 +1740,23 @@ impl LocalDest {
         source: &Path,
         sent: &Arc<AtomicU64>,
         deadline: Instant,
+        publishing: &mut Option<LocalPublication>,
     ) -> Result<(), RemoteFailure> {
+        publish_local_until(
+            publishing,
+            deadline,
+            self.start_store(id, source, sent, deadline),
+        )
+        .await
+    }
+
+    async fn start_store(
+        &self,
+        id: &str,
+        source: &Path,
+        sent: &Arc<AtomicU64>,
+        deadline: Instant,
+    ) -> Result<LocalPublication, RemoteFailure> {
         // Restoring settings can move the archive directory, and symlinks
         // can change since setup. Use the checked directory for both paths.
         let destination = transfer_until(deadline, async {
@@ -1733,19 +1780,19 @@ impl LocalDest {
         })
         .await?;
         destination
-            .publish_until(id, temporary_name(id), deadline, |output| {
+            .start_publish(id, temporary_name(id), deadline, |output| {
                 copy_counting(source, output, sent)
             })
             .await
     }
 
-    async fn publish_until<F: Future<Output = io::Result<()>>>(
+    async fn start_publish<F: Future<Output = io::Result<()>>>(
         &self,
         id: &str,
         name: String,
         deadline: Instant,
         write: impl FnOnce(tokio::fs::File) -> F,
-    ) -> Result<(), RemoteFailure> {
+    ) -> Result<LocalPublication, RemoteFailure> {
         let directory = self.directory.clone();
         let destination_id = self.destination_id.clone();
         // Install ownership in the blocking operation itself. If the caller
@@ -1791,13 +1838,14 @@ impl LocalDest {
                 .map_err(|_| local_copy_failure())
         })
         .await;
-        if written.is_err() {
-            return guard.complete(written).await;
+        if let Err(failure) = written {
+            guard.cleanup().await;
+            return Err(failure);
         }
         // A blocking publication can outlive the caller. Move the guard into that
         // operation so cancellation cannot run cleanup against it concurrently.
         let target = format!("{id}.sepia");
-        let publishing = tokio::task::spawn_blocking(move || {
+        Ok(tokio::task::spawn_blocking(move || {
             let outcome = temporary
                 .finish(Some(&target))
                 .map_err(|_| local_copy_failure());
@@ -1805,12 +1853,7 @@ impl LocalDest {
                 guard.cleanup = None;
             }
             (guard, outcome)
-        });
-        let (guard, outcome) = timeout_at(deadline, publishing)
-            .await
-            .map_err(|_| transfer_timeout())?
-            .map_err(|_| local_copy_failure())?;
-        guard.complete(outcome).await
+        }))
     }
 
     async fn fetch(&self, id: &str, limit: u64, staging: &Path) -> Result<(), RemoteFailure> {
@@ -2370,6 +2413,23 @@ mod temporary_tests {
         }
     }
 
+    impl LocalDest {
+        async fn publish_until<F: Future<Output = io::Result<()>>>(
+            &self,
+            id: &str,
+            name: String,
+            deadline: Instant,
+            write: impl FnOnce(tokio::fs::File) -> F,
+        ) -> Result<(), RemoteFailure> {
+            publish_local_until(
+                &mut None,
+                deadline,
+                self.start_publish(id, name, deadline, write),
+            )
+            .await
+        }
+    }
+
     #[tokio::test]
     async fn local_timeout_removes_only_owned_temp() {
         let directory = tempfile::tempdir().unwrap();
@@ -2452,14 +2512,14 @@ mod temporary_tests {
         let source = source_dir.path().join("archive");
         let sent = Arc::new(AtomicU64::new(0));
         let error = dest
-            .store_until("item", &source, &sent, deadline)
+            .store_until("item", &source, &sent, deadline, &mut None)
             .await
             .unwrap_err();
         assert!(error.code == RemoteFailureCode::LocalUnavailable);
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
         fs::write(&source, b"data").unwrap();
         assert!(
-            dest.store_until("item", &source, &sent, deadline)
+            dest.store_until("item", &source, &sent, deadline, &mut None)
                 .await
                 .is_ok()
         );
@@ -2551,6 +2611,56 @@ mod temporary_tests {
             }
             assert_eq!(fs::read(&path).unwrap(), b"replacement");
             assert_eq!(fs::read(&previous).unwrap(), b"previous");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn local_retry_uses_the_timed_out_publication_result() {
+        for collision in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let dest = LocalDest {
+                destination_id: "local".into(),
+                directory: directory.path().into(),
+            };
+            let source_dir = tempfile::tempdir().unwrap();
+            let source = source_dir.path().join("archive");
+            fs::write(&source, b"uploaded").unwrap();
+            let target = dest.copy_path("item");
+            if collision {
+                fs::write(&target, b"previous").unwrap();
+            }
+            let sent = Arc::new(AtomicU64::new(0));
+            let deadline = Instant::now() + WATCHDOG;
+            let task = dest
+                .start_store("item", &source, &sent, deadline)
+                .await
+                .unwrap_or_else(|e| panic!("{}", e.detail));
+            // Hold the real publication result past the first deadline.
+            let (release, blocked) = tokio::sync::oneshot::channel();
+            let delayed = tokio::spawn(async move {
+                let result = task.await.unwrap();
+                blocked.await.unwrap();
+                result
+            });
+            let mut publishing = None;
+            let first =
+                publish_local_until(&mut publishing, Instant::now(), async { Ok(delayed) }).await;
+            assert!(first.unwrap_err().code == RemoteFailureCode::Timeout);
+            fs::remove_file(&source).unwrap();
+            release.send(()).unwrap();
+            let retry = dest
+                .store_until("item", &source, &sent, deadline, &mut publishing)
+                .await;
+            assert!(publishing.is_none());
+            assert_eq!(sent.load(Ordering::Relaxed), 8);
+            if collision {
+                assert!(retry.unwrap_err().code == RemoteFailureCode::LocalUnavailable);
+                assert_eq!(fs::read(target).unwrap(), b"previous");
+            } else {
+                assert!(retry.is_ok());
+                assert_eq!(fs::read(target).unwrap(), b"uploaded");
+            }
         }
     }
 
