@@ -1,11 +1,49 @@
 use super::model::*;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 fn remove_shared_generation_fields(config: &mut Map<String, Value>) {
     for key in ["maxOutputTokens", "temperature", "topP", "stopSequences"] {
         config.remove(key);
     }
+}
+
+const INVALID_AUTO: &str = "invalid AUTO allowedFunctionNames";
+
+fn auto_alias<'a>(
+    parent: Option<&'a Value>,
+    camel: &str,
+    snake: &str,
+) -> Result<Option<&'a Value>, String> {
+    let first = parent.and_then(|value| value.get(camel));
+    let second = parent.and_then(|value| value.get(snake));
+    if let (Some(a), Some(b)) = (first, second)
+        && a != b
+    {
+        return Err(INVALID_AUTO.into());
+    }
+    Ok(first.or(second))
+}
+
+fn auto_allowed_names(config: Option<&Value>, tools: &[Tool]) -> Result<Vec<String>, String> {
+    let names = auto_alias(config, "allowedFunctionNames", "allowed_function_names")?;
+    let Some(names) = names.filter(|value| !value.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let names = names.as_array().ok_or(INVALID_AUTO)?;
+    let mut seen = HashSet::new();
+    let mut allowed = Vec::new();
+    for item in names {
+        let name = item.as_str().ok_or(INVALID_AUTO)?;
+        if !seen.insert(name) {
+            continue;
+        }
+        if name.trim().is_empty() || tools.iter().filter(|tool| tool.name == name).count() != 1 {
+            return Err(INVALID_AUTO.into());
+        }
+        allowed.push(name.to_owned());
+    }
+    Ok(allowed)
 }
 
 pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequest, String> {
@@ -127,7 +165,11 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
         .and_then(|config| config.get("mode"))
         .and_then(Value::as_str)
     {
-        None | Some("AUTO" | "MODE_UNSPECIFIED") => (ToolChoice::Auto, Vec::new()),
+        None | Some("AUTO" | "MODE_UNSPECIFIED") => {
+            let outer = auto_alias(Some(&value), "toolConfig", "tool_config")?;
+            let config = auto_alias(outer, "functionCallingConfig", "function_calling_config")?;
+            (ToolChoice::Auto, auto_allowed_names(config, &tools)?)
+        }
         Some("NONE") => (ToolChoice::None, Vec::new()),
         Some("ANY") => (ToolChoice::Required, allowed_names()),
         Some("VALIDATED") => (ToolChoice::Validated, allowed_names()),
@@ -428,7 +470,14 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         value["systemInstruction"] = json!({"parts":[{"text":text}]});
     }
     if !request.tools.is_empty() {
-        value["tools"] = json!([{"functionDeclarations":request.tools.iter().map(|tool| json!({"name":tool.name,"description":tool.description,"parameters":tool.parameters})).collect::<Vec<_>>()}]);
+        let restricted = request.restricted_gemini_auto();
+        let declarations = request
+            .tools
+            .iter()
+            .filter(|tool| !restricted || request.allowed_tools.contains(&tool.name))
+            .map(|tool| json!({"name":tool.name,"description":tool.description,"parameters":tool.parameters}))
+            .collect::<Vec<_>>();
+        value["tools"] = json!([{"functionDeclarations":declarations}]);
     }
     if request.tool_choice != ToolChoice::Auto || !request.allowed_tools.is_empty() {
         let mode = match request.tool_choice {

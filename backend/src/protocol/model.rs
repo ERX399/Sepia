@@ -190,31 +190,41 @@ pub fn thinking_level(level: Option<&Value>, budget: Option<&Value>) -> Option<S
 
 impl ChatRequest {
     pub(crate) fn needs_native_plugin_body(&self, target: Protocol) -> bool {
-        target == Protocol::Gemini
-            && ((self.source_protocol == Protocol::Gemini && !self.gemini_generation_extra.is_empty())
-                || self.messages.iter().any(|message| {
-                    message.responses_reasoning.is_none()
-                        && message
-                            .content
-                            .iter()
-                            .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
-                }))
+        if self.restricted_gemini_auto() {
+            return true;
+        }
+        if target != Protocol::Gemini {
+            return false;
+        }
+        (self.source_protocol == Protocol::Gemini && !self.gemini_generation_extra.is_empty())
+            || self.messages.iter().any(|message| {
+                message.responses_reasoning.is_none()
+                    && message
+                        .content
+                        .iter()
+                        .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            })
     }
 
-    /// Other protocols can keep VALIDATED calls optional by exposing only
-    /// the allowed functions, without forcing a particular tool.
+    pub(super) fn restricted_gemini_auto(&self) -> bool {
+        self.source_protocol == Protocol::Gemini
+            && self.tool_choice == ToolChoice::Auto
+            && !self.allowed_tools.is_empty()
+    }
+
+    /// Keep optional Gemini calls optional by exposing only the allowed functions.
     pub(super) fn non_gemini_tools(&self) -> impl Iterator<Item = &Tool> {
-        self.tools.iter().filter(|tool| {
-            self.tool_choice != ToolChoice::Validated
-                || self.allowed_tools.is_empty()
-                || self.allowed_tools.contains(&tool.name)
-        })
+        let restricted = self.restricted_gemini_auto()
+            || (self.tool_choice == ToolChoice::Validated && !self.allowed_tools.is_empty());
+        self.tools
+            .iter()
+            .filter(move |tool| !restricted || self.allowed_tools.contains(&tool.name))
     }
 
     pub(super) fn non_gemini_tool_mode(&self, required: &'static str) -> Option<&'static str> {
         match self.tool_choice {
             ToolChoice::Validated => None,
-            ToolChoice::Auto if self.allowed_tools.is_empty() => None,
+            ToolChoice::Auto if self.allowed_tools.is_empty() || self.restricted_gemini_auto() => None,
             ToolChoice::Auto => Some("auto"),
             ToolChoice::None => Some("none"),
             ToolChoice::Required => Some(required),

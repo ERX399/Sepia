@@ -7,7 +7,7 @@ use axum::{
 };
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey, probe,
-    protocol::{ChatRequest, Protocol, decode_request, encode_request},
+    protocol::{ChatRequest, Protocol, StreamEvent, ToolChoice, decode_request, decode_sse, encode_request},
     rewrite::{ParamDefaultRule, ParamReplaceRule, RewriteConfig, apply_params, effective_model_for},
     server::{AppState, app},
     store::PluginRecord,
@@ -723,4 +723,202 @@ async fn cancellation_after_local_conversion_still_wins() {
     assert_eq!(response.status(), 409);
     assert!(gateway.hits().is_empty());
     gateway.assert_settled("cancelled", 0, 0).await;
+}
+
+const INVALID_AUTO: &str = "invalid AUTO allowedFunctionNames";
+
+fn with_tools(config: Value) -> Value {
+    let mut input = prompt();
+    input["tools"] = json!([{"functionDeclarations":[{"name":"a"},{"name":"b"},{"name":"c"}]}]);
+    input["toolConfig"] = json!({"functionCallingConfig":config});
+    input
+}
+
+fn auto(names: Value) -> Value {
+    with_tools(json!({"mode":"AUTO","allowedFunctionNames":names}))
+}
+
+fn declared(wire: &Value, protocol: Protocol) -> Vec<&str> {
+    let (declarations, pointer) = match protocol {
+        Protocol::Gemini => (&wire["tools"][0]["functionDeclarations"], "/name"),
+        Protocol::OpenAI => (&wire["tools"], "/function/name"),
+        _ => (&wire["tools"], "/name"),
+    };
+    declarations.as_array().unwrap().iter()
+        .map(|tool| tool.pointer(pointer).unwrap().as_str().unwrap())
+        .collect()
+}
+
+fn assert_optional(request: &ChatRequest, expected: &[&str]) {
+    for protocol in OTHER_PROTOCOLS {
+        let wire = encode_request(protocol, request, CANDIDATE).unwrap();
+        assert_eq!(declared(&wire, protocol), expected);
+        assert!(wire.get("tool_choice").is_none());
+        assert!(wire.get("toolConfig").is_none());
+    }
+}
+
+#[test]
+fn auto_allowlist_native_and_cross_protocol() {
+    for (names, expected) in [(json!(["c","a"]), vec!["a","c"]), (json!(["b"]), vec!["b"])] {
+        let request = native(auto(names.clone())).unwrap();
+        let wire = gemini(&request);
+        assert_eq!(declared(&wire, Protocol::Gemini), expected);
+        assert_eq!(wire["toolConfig"]["functionCallingConfig"], json!({
+            "mode":"AUTO","allowedFunctionNames":names
+        }));
+        assert_optional(&request, &expected);
+        assert_eq!(gemini(&native(wire.clone()).unwrap()), wire);
+    }
+    let mut request = native(auto(json!(["b"]))).unwrap();
+    request.source_protocol = Protocol::OpenAI;
+    let wire = encode_request(Protocol::OpenAI, &request, CANDIDATE).unwrap();
+    assert_eq!(declared(&wire, Protocol::OpenAI), ["a", "b", "c"]);
+    assert_eq!(wire["tool_choice"]["function"]["name"], "b");
+}
+
+#[test]
+fn auto_aliases_and_invalid_names() {
+    for mode in [None, Some("AUTO"), Some("MODE_UNSPECIFIED")] {
+        for outer in ["toolConfig", "tool_config"] {
+            for inner in ["functionCallingConfig", "function_calling_config"] {
+                for list in ["allowedFunctionNames", "allowed_function_names"] {
+                    let mut input = with_tools(json!({}));
+                    input.as_object_mut().unwrap().remove("toolConfig");
+                    let mut config = json!({list:["c","a","c"]});
+                    if let Some(mode) = mode {
+                        config["mode"] = json!(mode);
+                    }
+                    input[outer] = json!({inner:config});
+                    let request = native(input).unwrap();
+                    assert_eq!(request.allowed_tools, ["c", "a"]);
+                    assert_optional(&request, &["a", "c"]);
+                }
+            }
+        }
+    }
+    let mut equal = auto(json!(["b"]));
+    equal["toolConfig"]["functionCallingConfig"]["allowed_function_names"] = json!(["b"]);
+    equal["toolConfig"]["function_calling_config"] = equal["toolConfig"]["functionCallingConfig"].clone();
+    equal["tool_config"] = equal["toolConfig"].clone();
+    assert_eq!(native(equal).unwrap().allowed_tools, ["b"]);
+    for input in [auto(Value::Null), auto(json!([])), with_tools(json!({"mode":"AUTO"}))] {
+        let wire = gemini(&native(input).unwrap());
+        assert!(wire.get("toolConfig").is_none());
+        assert_eq!(declared(&wire, Protocol::Gemini), ["a", "b", "c"]);
+    }
+    for invalid in [json!("a"), json!({}), json!([1]), json!(["a",null]), json!([" "]),
+        json!([""]), json!(["unknown"]), json!([" a"])] {
+        assert_eq!(native(auto(invalid)).unwrap_err(), INVALID_AUTO);
+    }
+    let mut duplicate = auto(json!(["a"]));
+    duplicate["tools"][0]["functionDeclarations"][1]["name"] = json!("a");
+    assert_eq!(native(duplicate).unwrap_err(), INVALID_AUTO);
+    let mut outer = auto(json!(["a"]));
+    outer["tool_config"] = json!({});
+    let mut inner = auto(json!(["a"]));
+    inner["toolConfig"]["function_calling_config"] = json!({"allowedFunctionNames":["b"]});
+    let mut list = auto(json!(["a"]));
+    list["toolConfig"]["functionCallingConfig"]["allowed_function_names"] = Value::Null;
+    for conflict in [outer, inner, list] {
+        assert_eq!(native(conflict).unwrap_err(), INVALID_AUTO);
+    }
+}
+
+#[test]
+fn validated_and_other_gemini_modes_keep_their_contract() {
+    for (mode, choice, chat, anthropic) in [
+        ("AUTO", ToolChoice::Auto, None, None),
+        ("NONE", ToolChoice::None, Some("none"), Some("none")),
+        ("ANY", ToolChoice::Required, Some("required"), Some("any")),
+        ("VALIDATED", ToolChoice::Validated, None, None),
+    ] {
+        let request = native(with_tools(json!({"mode":mode}))).unwrap();
+        assert_eq!(request.tool_choice, choice);
+        let wire = gemini(&request);
+        if mode == "AUTO" {
+            assert!(wire.get("toolConfig").is_none());
+        } else {
+            assert_eq!(wire["toolConfig"]["functionCallingConfig"]["mode"], mode);
+        }
+        for protocol in OTHER_PROTOCOLS {
+            let wire = encode_request(protocol, &request, CANDIDATE).unwrap();
+            let expected = if protocol == Protocol::Anthropic {
+                anthropic.map(|name| json!({"type":name}))
+            } else {
+                chat.map(Value::from)
+            };
+            assert_eq!(wire.get("tool_choice").cloned(), expected);
+        }
+    }
+    let request = native(json!({
+        "contents":[{"parts":[{"text":"hello"}]}],
+        "tools":[{"function_declarations":[{"name":"a"},{"name":"b"}]}],
+        "tool_config":{"function_calling_config":{"mode":"VALIDATED","allowed_function_names":["b"]}}
+    })).unwrap();
+    let wire = gemini(&request);
+    assert_eq!(declared(&wire, Protocol::Gemini), ["a", "b"]);
+    assert_eq!(wire["toolConfig"]["functionCallingConfig"], json!({
+        "mode":"VALIDATED","allowedFunctionNames":["b"]
+    }));
+    assert_optional(&request, &["b"]);
+}
+
+async fn assert_inbound_error(body: Value, expected: &str) {
+    let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
+    let response = gateway.post(GENERATE).json(&body).send().await.unwrap();
+    assert_eq!(response.status(), 400);
+    assert_eq!(response.json::<Value>().await.unwrap()["error"]["message"], expected);
+    assert!(gateway.hits().is_empty());
+    gateway.assert_settled("invalid", 0, 0).await;
+    let store = &gateway.state.store;
+    let records = store.requests().await.unwrap();
+    assert!(store.attempts(&records[0].id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn auto_http_validation_and_plugin_projection() {
+    assert_inbound_error(auto(json!(["missing"])), INVALID_AUTO).await;
+    let wire = plugin_fallback(GENERATE, auto(json!(["b"]))).await;
+    assert_eq!(declared(&wire, Protocol::Gemini), ["b"]);
+    assert_eq!(wire["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
+}
+
+#[tokio::test]
+async fn auto_text_tool_normalization_respects_names() {
+    let gateway = Gateway::new(&[Target::Gemini], 1, Default::default()).await;
+    let store = &gateway.state.store;
+    store.set_setting("normalize_text_tool_calls", &json!(true)).await.unwrap();
+    gateway.state.snapshots.refresh(store).await.unwrap();
+    let body = auto(json!(["b"]));
+    for name in ["a", "b"] {
+        let text = format!(r#"<tool_call>{{"name":"{name}","arguments":{{}}}}</tool_call>"#);
+        let reply = answer(&text);
+        gateway.reply(Json(reply.clone()));
+        let response = gateway.post(GENERATE).json(&body).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let wire = response.json::<Value>().await.unwrap();
+        let part = &wire["candidates"][0]["content"]["parts"][0];
+        if name == "b" {
+            assert_eq!(part["functionCall"]["name"], name);
+        } else {
+            assert_eq!(part["text"], text);
+            assert!(part.get("functionCall").is_none());
+        }
+        gateway.reply(([("content-type", "text/event-stream")], format!("data: {reply}\n\n")));
+        let response = gateway.post(STREAM).json(&body).send().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let events = decode_sse(Protocol::Gemini, &response.text().await.unwrap()).unwrap();
+        let calls = events.iter().filter_map(|event| match event {
+            StreamEvent::ToolCallStart { name, .. } => Some(name.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>();
+        if name == "b" {
+            assert_eq!(calls, ["b"]);
+        } else {
+            assert!(calls.is_empty());
+            assert!(events.contains(&StreamEvent::Delta(text)));
+        }
+    }
+    assert_eq!(gateway.hits().len(), 4);
 }
