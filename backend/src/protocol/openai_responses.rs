@@ -519,13 +519,17 @@ pub fn decode_sse(
             });
         }
         Some("response.output_item.added") | Some("response.output_item.done") => {
+            let value = root.get("item");
+            let is_message = value.is_some_and(|item| item["type"] == "message");
+            if is_message && state.finished {
+                return Ok(output);
+            }
             let output_index = event_index(root, "output_index")?;
-            let value = root.get("item").ok_or("missing output item")?;
+            let value = value.ok_or("missing output item")?;
             let item = object(value)?;
             let done = root["type"] == "response.output_item.done";
-            if !state.finished
+            if is_message
                 && done
-                && item.get("type").and_then(Value::as_str) == Some("message")
                 && let Some(content) = item.get("content")
             {
                 let parts = content

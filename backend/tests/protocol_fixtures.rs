@@ -1059,6 +1059,56 @@ fn responses_text_output_index_is_checked_before_deduplication() {
 }
 
 #[test]
+fn responses_text_rejects_invalid_output_index_only_before_terminal() {
+    use sepia_gateway::protocol::SseDecoder;
+
+    let message = json!({"type":"message","content":[{"type":"output_text","text":"全文"}]});
+    let frames = [
+        json!({"type":"response.output_text.delta","output_index":"1","delta":"全文"}),
+        json!({"type":"response.output_text.done","output_index":"1","text":"全文"}),
+        json!({"type":"response.output_item.done","output_index":"1","item":message}),
+        json!({"type":"response.output_item.added","output_index":"1","item":message}),
+    ]
+    .map(response_frame);
+    for frame in &frames {
+        assert!(
+            decode_sse(Protocol::OpenAIResponses, frame)
+                .unwrap_err()
+                .contains("output_index"),
+            "{frame}"
+        );
+    }
+
+    let delta = response_frame(json!({"type":"response.output_text.delta","delta":"全文"}));
+    for (terminal, reason) in [
+        (
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+            FinishReason::Stop,
+        ),
+        (
+            json!({"type":"response.incomplete","response":{"status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"}}}),
+            FinishReason::Length,
+        ),
+    ] {
+        let mut decoder = SseDecoder::new(Protocol::OpenAIResponses);
+        let terminal = response_frame(terminal);
+        assert_eq!(
+            decoder.decode(&delta).unwrap(),
+            [StreamEvent::Delta("全文".into())]
+        );
+        assert_eq!(
+            decoder.decode(&terminal).unwrap(),
+            [StreamEvent::Stop(reason)]
+        );
+        for frame in &frames {
+            assert_eq!(decoder.decode(frame), Ok(Vec::new()), "{terminal} {frame}");
+        }
+        assert!(decoder.decode(&terminal).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn responses_text_snapshots_reject_bad_parts_and_conflicting_prefixes() {
     let prefix = response_frame(json!({"type":"response.output_text.delta","delta":"abc"}));
     for bad in [
