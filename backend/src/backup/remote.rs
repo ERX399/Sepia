@@ -2047,15 +2047,36 @@ impl SftpConnection {
                     .await?;
                 // From exclusive OPEN through CLOSE this task owns the handle.
                 // Even a cancelled or failed write must take the same CLOSE path.
-                let written = tokio::select! {
+                let mut written = tokio::select! {
                     biased;
                     _ = cancel_copy.changed() => Err(transfer_timeout()),
                     result = Self::write(&mut file, &source, &sent) => result,
                 };
+                // russh-sftp 4 pops one failed WRITE per flush. Drain at most
+                // the session's entire window, including after cancellation.
+                // Otherwise close() can return a WRITE error without sending
+                // the tracked CLOSE. Never retry CLOSE itself.
+                for _ in 0..russh_sftp::client::Config::default().max_concurrent_writes {
+                    let Err(error) = file.flush().await else {
+                        break;
+                    };
+                    // WRITE refusals are plain I/O errors. A protocol status
+                    // here is an fsync refusal after the queue was drained.
+                    let sync_refused = matches!(
+                        error.get_ref().and_then(|e| e.downcast_ref()),
+                        Some(russh_sftp::client::error::Error::Status(_))
+                    );
+                    if written.is_ok() {
+                        written = Err(sftp_io_failure(error));
+                    }
+                    if sync_refused {
+                        break;
+                    }
+                }
                 if let Err(error) = file.close().await {
                     let failure = sftp_io_failure(error);
                     cleanup_unconfirmed(&destination_id, &name, failure.code);
-                    return Err(failure);
+                    return written.and(Err(failure));
                 }
                 // Only now can NotFound mean that the temporary is gone.
                 // A late result dropped by the caller still runs this guard.
@@ -2162,7 +2183,7 @@ impl SftpConnection {
                 .await
                 .map_err(sftp_io_failure)?;
         }
-        file.flush().await.map_err(sftp_io_failure)
+        Ok(())
     }
 
     async fn publish(&self, id: &str, temporary: &str) -> Result<(), RemoteFailure> {
@@ -2675,6 +2696,58 @@ mod temporary_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sftp_consecutive_write_refusals_keep_first_error_and_wait_for_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("archive");
+        // One local read queues multiple SFTP packets before the first flush.
+        fs::write(&source, vec![0; TRANSFER_CHUNK]).unwrap();
+        let gate = Arc::new(RequestPause::default());
+        let final_path = "/copies/item.sepia";
+        let mut initial = SftpStore {
+            write_errors: ["first refusal", "second refusal"].into(),
+            pause_close: Some(gate.clone()),
+            ..Default::default()
+        };
+        initial
+            .files
+            .insert(final_path.into(), b"previous".to_vec());
+        let store: Store = Arc::new(initial.into());
+        let before = UNCONFIRMED.get();
+        let connection = connect_memory(store.clone())
+            .await
+            .unwrap_or_else(|e| panic!("{}", e.detail));
+        let sent = Arc::new(AtomicU64::new(0));
+        let upload = connection.publish_until(
+            "sftp",
+            "item",
+            &source,
+            &sent,
+            Instant::now() + WATCHDOG,
+            connect_memory(store.clone()),
+        );
+        tokio::pin!(upload);
+        tokio::select! {
+            _ = gate.entered.notified() => {}
+            _ = &mut upload => panic!("upload returned before CLOSE was acknowledged"),
+        }
+        {
+            let state = store.lock().await;
+            assert!(state.write_errors.is_empty());
+            assert!(state.removes.is_empty());
+        }
+        gate.release.notify_one();
+        let failure = upload.await.unwrap_err();
+        assert!(failure.code == RemoteFailureCode::RemoteError);
+        assert_eq!(failure.detail, "SFTP: first refusal");
+        let state = store.lock().await;
+        assert_eq!(state.removes.len(), 1);
+        assert!(state.removes[0].starts_with("/copies/.item.sepia."));
+        assert_eq!(state.files.len(), 1);
+        assert_eq!(state.files[final_path], b"previous");
+        assert_eq!(UNCONFIRMED.get(), before);
     }
 
     #[tokio::test]

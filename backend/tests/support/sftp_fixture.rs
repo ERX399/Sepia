@@ -3,7 +3,7 @@ use russh_sftp::protocol::{
     StatusCode as SftpCode, Version,
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 use tokio::sync::{Mutex, Notify};
@@ -16,6 +16,7 @@ pub struct SftpStore {
     pub removed: Arc<Notify>,
     pub plain_rename: bool,
     pub collide: bool,
+    pub write_errors: VecDeque<&'static str>,
     pub pause: Option<Arc<RequestPause>>,
     pub pause_open: Option<Arc<RequestPause>>,
     pub pause_close: Option<Arc<RequestPause>>,
@@ -226,6 +227,13 @@ impl russh_sftp::server::Handler for MemorySftp {
         else {
             return Err(SftpCode::Failure);
         };
+        if let Some(message) = self.store.lock().await.write_errors.pop_front() {
+            return Ok(Status {
+                status_code: SftpCode::Failure,
+                error_message: message.into(),
+                ..ok(id)
+            });
+        }
         let end = offset as usize + data.len();
         if buffer.len() < end {
             buffer.resize(end, 0);
