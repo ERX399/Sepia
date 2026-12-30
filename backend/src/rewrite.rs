@@ -5,7 +5,7 @@
 //! (header name / parameter field / prompt pattern) at relay time. The `model`
 //! rewrite only affects the outbound body field and the Gemini URL path — key
 //! scopes, request logs, strategy stats and quotas keep the original model.
-use crate::protocol::{ChatRequest, ContentBlock, Role};
+use crate::protocol::{ChatRequest, ContentBlock, Protocol, Role};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -285,12 +285,16 @@ pub fn apply_prompt(request: &mut ChatRequest, rules: &[PromptReplaceRule]) {
     }
 }
 
-/// Apply top-level parameter regex replacement and only-if-absent defaults to
-/// an encoded outbound body. Replacement only touches existing string fields;
-/// defaults only fill missing fields. Gemini keeps generation parameters inside
-/// `generationConfig`, so those are resolved there too (and lifted to the top
-/// level only to detect an explicit client value).
-pub fn apply_params(body: &mut Value, config: &RewriteConfig, protocol: crate::protocol::Protocol) {
+fn top_level_param_field(protocol: Protocol, field: &str) -> &str {
+    match (protocol, field) {
+        (Protocol::OpenAIResponses, "max_tokens") => "max_output_tokens",
+        _ => field,
+    }
+}
+
+/// Apply rules to the encoded field names. Replacement only touches existing
+/// strings. Defaults fill missing fields, including Gemini generationConfig.
+pub fn apply_params(body: &mut Value, config: &RewriteConfig, protocol: Protocol) {
     let Some(map) = body.as_object_mut() else {
         return;
     };
@@ -298,18 +302,18 @@ pub fn apply_params(body: &mut Value, config: &RewriteConfig, protocol: crate::p
         let Ok(re) = compile(&rule.pattern) else {
             continue;
         };
-        if let Some(Value::String(current)) = map.get(&rule.field) {
-            let replaced = re
+        let field = top_level_param_field(protocol, &rule.field);
+        if let Some(Value::String(current)) = map.get_mut(field) {
+            *current = re
                 .replace_all(current, rule.replacement.as_str())
                 .into_owned();
-            map.insert(rule.field.clone(), Value::String(replaced));
         }
     }
-    if protocol == crate::protocol::Protocol::Gemini {
+    if protocol == Protocol::Gemini {
         apply_gemini_defaults(map, &config.param_defaults);
     } else {
         for rule in &config.param_defaults {
-            map.entry(rule.field.clone())
+            map.entry(top_level_param_field(protocol, &rule.field))
                 .or_insert_with(|| rule.value.clone());
         }
     }
@@ -647,6 +651,47 @@ mod tests {
         apply_params(&mut gemini, &config, crate::protocol::Protocol::Gemini);
         assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 8192);
         assert_eq!(gemini["generationConfig"]["temperature"], 0.9);
+    }
+
+    #[test]
+    fn responses_defaults_use_max_output_tokens_and_preserve_encoded_limits() {
+        let config = RewriteConfig {
+            param_defaults: vec![ParamDefaultRule {
+                field: "max_tokens".into(),
+                value: json!(512),
+            }],
+            ..Default::default()
+        };
+        let protocol = Protocol::OpenAIResponses;
+        for limit in [None, Some(128)] {
+            let request = ChatRequest {
+                max_tokens: limit,
+                ..Default::default()
+            };
+            let mut body = crate::protocol::encode_request(protocol, &request, "model").unwrap();
+            apply_params(&mut body, &config, protocol);
+            assert_eq!(body["max_output_tokens"], limit.unwrap_or(512));
+            assert!(body.get("max_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn responses_replacements_target_the_same_wire_field_as_defaults() {
+        let config = RewriteConfig {
+            param_replace: vec![ParamReplaceRule {
+                field: "max_tokens".into(),
+                pattern: "^128$".into(),
+                replacement: "256".into(),
+            }],
+            ..Default::default()
+        };
+        let mut body = json!({"max_output_tokens": "128"});
+        apply_params(&mut body, &config, Protocol::OpenAIResponses);
+        assert_eq!(body, json!({"max_output_tokens": "256"}));
+
+        let mut chat = json!({"max_tokens": "128"});
+        apply_params(&mut chat, &config, Protocol::OpenAI);
+        assert_eq!(chat, json!({"max_tokens": "256"}));
     }
 
     #[test]
