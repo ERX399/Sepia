@@ -2234,6 +2234,9 @@ fn mask_header_values(headers: &mut Value) {
 /// the persisted state. The underlying error is logged, never returned: store
 /// errors can carry configuration values that must not cross the MCP boundary.
 pub async fn publish(state: &AppState, domains: &[&'static str]) -> Result<(), String> {
+    // MCP writes commit outside the HTTP mutation middleware. Notify replicas
+    // before refreshing the local snapshot, even if that refresh later fails.
+    state.store.notify_replicas().await;
     let refreshed = state.snapshots.refresh(&state.store).await;
     state.events.publish(domains);
     refreshed.map_err(|message| {

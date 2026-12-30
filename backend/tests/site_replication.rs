@@ -805,6 +805,91 @@ async fn linked_pair(label: &str) -> (Gateway, Gateway, Value) {
     (primary, replica, key)
 }
 
+#[tokio::test]
+async fn a_price_only_update_notifies_the_console_and_replicates_without_force() {
+    let (primary, replica, _) = linked_pair("price-only").await;
+    let provider_id = primary.store.providers().await.unwrap()[0].id;
+    let mut events = primary.state.events.subscribe();
+    let version = primary.store.config_version().await.unwrap();
+    let initial = primary.store.synced_counts().await.unwrap();
+    let pricing = |model: &str| {
+        json!({
+            "provider_id": provider_id,
+            "model": model,
+            "input_price_micros": 123,
+            "output_price_micros": 456
+        })
+    };
+    let path = "/api/v1/models/pricing";
+    let (status, _) = primary
+        .request(reqwest::Method::POST, path, pricing("missing"))
+        .await;
+    assert_eq!(status, 400);
+    assert_eq!(primary.store.config_version().await.unwrap(), version);
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+
+    // Change only prices; the second edit commits but its subsequent local
+    // snapshot refresh fails. Restore the table before pulling the manifest.
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        primary._directory.path().join("site.db").display()
+    ))
+    .await
+    .unwrap();
+    for (price, expected_status) in [(123, 200), (321, 500)] {
+        let before = primary.store.config_version().await.unwrap();
+        let mut body = pricing("gpt-a");
+        body["input_price_micros"] = json!(price);
+        if expected_status == 500 {
+            sqlx::query("ALTER TABLE model_metadata RENAME TO held_metadata")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+        let (status, result) = primary.request(reqwest::Method::POST, path, body).await;
+        if expected_status == 500 {
+            sqlx::query("ALTER TABLE held_metadata RENAME TO model_metadata")
+                .execute(&db)
+                .await
+                .unwrap();
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("configuration saved; runtime snapshot refresh failed")
+            );
+        }
+        assert_eq!(status, expected_status, "{result}");
+        assert_eq!(primary.store.synced_counts().await.unwrap(), initial);
+        assert_eq!(primary.store.config_version().await.unwrap(), before + 1);
+        let domains = events.try_recv().unwrap();
+        assert!(domains.contains(&"providers") && domains.contains(&"routes"));
+        assert!(events.is_empty(), "one refresh per committed price change");
+        sepia_gateway::replication::sync_once(&replica.state, false, None)
+            .await
+            .unwrap()
+            .expect("a price-only change must invalidate the replica manifest");
+        assert_eq!(
+            replica
+                .state
+                .snapshots
+                .get()
+                .prices
+                .get(&(provider_id, "gpt-a".into())),
+            Some(&(price, 456))
+        );
+        assert!(
+            sepia_gateway::replication::sync_once(&replica.state, false, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
 /// A request that runs long does not hold back the finished requests behind
 /// it: the upload cursor keeps moving and the running request is uploaded
 /// once it ends.

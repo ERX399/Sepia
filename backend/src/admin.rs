@@ -771,7 +771,7 @@ async fn site_pair(
     }
 }
 
-/// `PUT /api/v1/site/promote`: a replica stops mirroring and becomes a primary.
+/// `PUT /api/v1/site`: a replica stops mirroring and becomes a primary.
 async fn site_promote(
     State(state): State<AppState>,
     Extension(session): Extension<AdminSession>,
@@ -1954,6 +1954,9 @@ pub(crate) async fn sync_model_metadata_value(
         Ok(filled) => filled,
         Err(message) => return Err((StatusCode::INTERNAL_SERVER_ERROR, message)),
     };
+    // Both the console job and MCP bypass the HTTP mutation middleware.
+    // The catalog is committed; the callers already publish the console hints.
+    state.store.notify_replicas().await;
     #[cfg(test)]
     if let Some(job) = job {
         job.committed.wait().await;
@@ -2438,6 +2441,9 @@ async fn refresh_runtime_after_write(
 ) -> Option<Response> {
     if let Err(message) = state.snapshots.refresh(&state.store).await {
         eprintln!("management: runtime snapshot refresh failed: {message}");
+        // This write committed. The 500 below bypasses publish_mutation's
+        // success path, but a replica still needs to fetch the saved change.
+        state.store.notify_replicas().await;
         state.events.publish(domains);
         return Some(error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -4633,10 +4639,15 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if path.starts_with("/keys/") && path.ends_with("/copy") {
         return None;
     }
-    // The metadata sync job publishes providers+routes itself, once, when it
-    // has applied a catalog: starting, reading or cancelling it changes
-    // nothing an open console re-reads. A package preview only parses the archive.
-    if path == "/models/metadata/sync" || path == "/plugins/install/preview" {
+    // Catalog jobs announce the committed change themselves, once, when they
+    // have applied a catalog: starting, reading, joining or cancelling one
+    // changes nothing an open console re-reads. The separate
+    // /providers/{id}/model-sync setting still uses this middleware. A package
+    // preview only parses the archive.
+    if path == "/models/metadata/sync"
+        || path == "/plugins/install/preview"
+        || (path.starts_with("/providers/") && path.ends_with("/models/sync"))
+    {
         return None;
     }
     // `/providers/test`, `/providers/{id}/test`, `/providers/{id}/probe`,
@@ -4672,10 +4683,7 @@ async fn publish_mutation(
         && response.status().is_success()
         && let Some(domains) = mutation_domains(path, &method)
     {
-        // The write committed: announce a newer configuration to replicas.
-        if let Err(error) = state.store.bump_config_version().await {
-            eprintln!("config version bump failed: {error}");
-        }
+        state.store.notify_replicas().await;
         // An entry with no console domain (the AI service pool) changes
         // nothing an open console re-reads; an empty list would mean
         // "refresh everything".
