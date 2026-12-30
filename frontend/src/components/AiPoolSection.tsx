@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Bot, LoaderCircle, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { api } from '../api'
+import { api, ApiError } from '../api'
 import { useWorkspace, useTranslation } from '../workspace'
 import { DialogActions, Field, Modal, Toggle } from './UI'
 import { Dropdown } from './Dropdown'
@@ -76,22 +76,62 @@ function ServiceForm({ service, onClose, onSaved }: { service: AiPoolService | n
   </form>
 }
 
+type ServiceRow = AiPoolService & { needsRefresh?: boolean }
+
 export function AiPoolSection() {
   const { notify, providers } = useWorkspace()
   const t = useTranslation()
-  const [services, setServices] = useState<AiPoolService[]>([])
+  const [services, setServices] = useState<ServiceRow[]>([])
   const [editing, setEditing] = useState<AiPoolService | null>(null)
   const [formOpen, setFormOpen] = useState(false)
+  const lifetime = useRef<AbortController | null>(null)
+  const latestRead = useRef(0)
+  const pending = useRef(new Set<number>())
+  const [toggling, setToggling] = useState(new Set<number>())
   const load = async () => {
-    try { setServices((await api<{ services: ApiAiPoolService[] }>('/api/v1/ai/pool')).services.map(mapAiPoolService)) }
-    catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
-  }
-  useEffect(() => { void load() }, [])
-  const toggle = async (service: AiPoolService) => {
+    const signal = lifetime.current?.signal
+    if (!signal || signal.aborted) return
+    const read = ++latestRead.current
     try {
-      await api(`/api/v1/ai/pool/${service.id}`, { method: 'PUT', body: JSON.stringify(aiServiceInput({ ...serviceDraftFrom(service), enabled: !service.enabled })) })
+      const result = await api<{ services: ApiAiPoolService[] }>('/api/v1/ai/pool', { signal, cache: 'no-store' })
+      if (!signal.aborted && read === latestRead.current) setServices(result.services.map(mapAiPoolService))
+    } catch (cause) {
+      if (!signal.aborted && read === latestRead.current) notify(cause instanceof Error ? cause.message : String(cause))
+    }
+  }
+  useEffect(() => {
+    const current = new AbortController()
+    lifetime.current = current
+    void load()
+    return () => current.abort()
+  }, [])
+  const toggle = async (service: ServiceRow) => {
+    const signal = lifetime.current?.signal
+    const { id } = service
+    if (!signal || signal.aborted || service.needsRefresh || pending.current.has(id)) return
+    // Claim the row before React commits disabled, and keep it through readback.
+    pending.current.add(id)
+    setToggling(new Set(pending.current))
+    try {
+      const updated = await api<ApiAiPoolService>(`/api/v1/ai/pool/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify(aiServiceInput({ ...serviceDraftFrom(service), enabled: !service.enabled })),
+      })
+      if (signal.aborted) return
+      const saved = updated?.id === id ? mapAiPoolService(updated) : { ...service, needsRefresh: true }
+      setServices(current => current.map(row => row.id === id ? saved : row))
       await load()
-    } catch (cause) { notify(cause instanceof Error ? cause.message : String(cause)) }
+    } catch (cause) {
+      if (signal.aborted) return
+      notify(cause instanceof Error ? cause.message : String(cause))
+      if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408) return
+      // A lost reply can hide a committed change. Require a fresh snapshot.
+      setServices(current => current.map(row => row.id === id ? { ...row, needsRefresh: true } : row))
+      await load()
+    } finally {
+      pending.current.delete(id)
+      if (!signal.aborted) setToggling(new Set(pending.current))
+    }
   }
   const remove = async (service: AiPoolService) => {
     try { await api(`/api/v1/ai/pool/${service.id}`, { method: 'DELETE' }); await load(); notify(t('aiServiceRemoved')) }
@@ -102,7 +142,15 @@ export function AiPoolSection() {
     {services.map((service) => <div className="api-key-row" key={service.id}>
       <span className="key-icon"><Bot size={17} /></span>
       <div><strong>{service.name}</strong><span>{service.model} · {service.providerId !== null ? t('aiServiceFromProvider', { name: providers.find((provider) => provider.id === service.providerId)?.name || String(service.providerId) }) : service.endpoint} · {t('aiServiceLimits', { timeout: service.timeoutSeconds, concurrency: service.concurrency })}</span></div>
-      <Toggle checked={service.enabled} onChange={() => void toggle(service)} label={t('toggleNamed', { name: service.name })} />
+      <Toggle
+        checked={service.enabled}
+        disabled={toggling.has(service.id) || !!service.needsRefresh}
+        onChange={() => void toggle(service)}
+        label={t('toggleNamed', { name: service.name })}
+      />
+      {service.needsRefresh && !toggling.has(service.id) && (
+        <button type="button" className="icon-button" onClick={() => void load()} aria-label={t('refresh')}><RefreshCw size={15} /></button>
+      )}
       <button type="button" className="icon-button" onClick={() => { setEditing(service); setFormOpen(true) }} aria-label={t('editNamed', { name: service.name })}><Pencil size={15} /></button>
       <button type="button" className="icon-button danger-icon" onClick={() => void remove(service)} aria-label={t('deleteNamed', { name: service.name })}><Trash2 size={15} /></button>
     </div>)}
