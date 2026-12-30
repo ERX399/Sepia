@@ -4217,18 +4217,23 @@ async fn preview_plugin(multipart: axum::extract::Multipart) -> Response {
     Json(value).into_response()
 }
 
-// Existing API clients may omit both fields. A console review always binds
-// the version and the digest of the entire archive, including its manifest.
+// Legacy clients may omit the entire review. With a reviewed candidate,
+// omitting both installed fields means the console saw a fresh install.
 #[derive(Deserialize)]
 struct PluginReview {
     reviewed_version: Option<String>,
     reviewed_sha256: Option<String>,
+    reviewed_installed_sha256: Option<String>,
+    reviewed_installed_enabled: Option<bool>,
 }
 
 impl PluginReview {
     fn matches(&self, version: &str, sha256: &str) -> bool {
         match (&self.reviewed_version, &self.reviewed_sha256) {
-            (None, None) => true,
+            (None, None) => {
+                self.reviewed_installed_sha256.is_none()
+                    && self.reviewed_installed_enabled.is_none()
+            }
             (Some(v), Some(hash)) => v == version && hash == sha256,
             _ => false,
         }
@@ -4239,7 +4244,7 @@ fn stale_plugin_review() -> Response {
     coded_error(
         StatusCode::CONFLICT,
         "plugin_review_changed",
-        "plugin package changed since review",
+        "plugin package or installed state changed since review",
     )
 }
 
@@ -4255,11 +4260,22 @@ async fn install_plugin(
     if !review.matches(&parsed.manifest.version, &parsed.sha256) {
         return stale_plugin_review();
     }
+    use crate::plugin_install::InstalledReview;
+    let installed = match (
+        review.reviewed_installed_sha256,
+        review.reviewed_installed_enabled,
+    ) {
+        (None, None) if review.reviewed_sha256.is_none() => InstalledReview::Unreviewed,
+        (None, None) => InstalledReview::Absent,
+        (Some(sha256), Some(enabled)) => InstalledReview::Present { sha256, enabled },
+        _ => return stale_plugin_review(),
+    };
     // Compiling the module, a `plugin.migrate` hook and the runtime reload
     // take as long as the WASM does; they run as a job (no cancellation, see
     // `plugin_install.rs`) the console follows through `plugin_install_status`.
-    let job = match crate::plugin_install::start_install(&state, parsed).await {
+    let job = match crate::plugin_install::start_install(&state, parsed, installed).await {
         Ok(job) => job,
+        Err(crate::plugin_install::InstallRefusal::ReviewChanged) => return stale_plugin_review(),
         Err(crate::plugin_install::InstallRefusal::Busy) => {
             return coded_error(
                 StatusCode::CONFLICT,

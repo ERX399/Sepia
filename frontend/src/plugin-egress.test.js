@@ -137,8 +137,55 @@ test('preview and cancel an enabled upgrade without installing, then confirm onl
   assert.ok(calls[3].options.body.get('package') === other)
   assert.equal(calls[3].url.searchParams.get('reviewed_version'), next.version)
   assert.ok(calls[3].url.searchParams.get('reviewed_sha256') === next.sha256)
+  assert.equal(calls[3].url.searchParams.get('reviewed_installed_sha256'), installed.sha256)
+  assert.equal(calls[3].url.searchParams.get('reviewed_installed_enabled'), 'true')
   await act(async () => calls[3].resolve({ phase: 'done' }))
   assert.equal(modal(), undefined)
+})
+
+test('an enable in another console requires a new upgrade preview with the migration warning', async t => {
+  const { workspace, open, select, confirm, calls, modal } = await setup(t)
+  workspace.refresh = async (_, domains) => {
+    assert.deepEqual(domains, ['plugins'])
+    workspace.plugins = [mapPlugin({ ...installed, enabled: true })]
+  }
+  await open()
+  await select(file)
+  await act(() => { confirm() })
+  await act(async () => calls[0].resolve(candidate))
+  assert.ok(!text(modal().children).includes(translations.pluginUpgradeEnabled[0]))
+  await act(() => { confirm() })
+  assert.equal(calls[1].url.searchParams.get('reviewed_installed_sha256'), installed.sha256)
+  assert.equal(calls[1].url.searchParams.get('reviewed_installed_enabled'), 'false')
+  await act(async () => calls[1].reject(new ApiError('', 409, 'plugin_review_changed')))
+  assert.ok(text(modal().children).includes(translations.pluginReviewChanged[0]))
+  await act(() => { confirm() })
+  assert.equal(calls[2].url.pathname, '/api/v1/plugins/install/preview')
+  await act(async () => calls[2].resolve(candidate))
+  assert.ok(text(modal().children).includes(translations.pluginUpgradeEnabled[0]))
+  await act(() => { confirm() })
+  assert.equal(calls[3].url.searchParams.get('reviewed_installed_enabled'), 'true')
+  await act(async () => calls[3].resolve({ phase: 'failed', error: 'plugin changed before migration' }))
+  await act(() => { confirm() })
+  assert.equal(calls[4].url.pathname, '/api/v1/plugins/install/preview')
+})
+
+test('a list refresh cannot retarget an open upgrade confirmation', async t => {
+  const { workspace, open, select, confirm, calls, modal, render, all } = await setup(t)
+  await open()
+  await select(file)
+  for (const next of [{ ...installed, enabled: true }, { ...candidate, enabled: true }, null, installed]) {
+    await act(() => { confirm() })
+    const preview = calls.at(-1)
+    assert.equal(preview.url.pathname, '/api/v1/plugins/install/preview')
+    await act(async () => preview.resolve(candidate))
+    const stale = all('form', modal().children)[0]
+    workspace.plugins = next ? [mapPlugin(next)] : []
+    await render()
+    assert.ok(text(modal().children).includes(translations.pluginReviewChanged[0]))
+    await act(() => { submit(stale) })
+    assert.equal(calls.at(-1), preview)
+  }
 })
 
 test('preview failure or missing fields never falls back to direct installation', async t => {
@@ -192,6 +239,8 @@ test('a package mismatch at install requires a new preview', async t => {
   await act(async () => calls[0].resolve(candidate))
   assert.ok(text(modal().children).includes('new.example'))
   await act(() => { confirm() })
+  assert.ok(!calls[1].url.searchParams.has('reviewed_installed_sha256'))
+  assert.ok(!calls[1].url.searchParams.has('reviewed_installed_enabled'))
   await act(async () => calls[1].reject(new ApiError('', 409, 'plugin_review_changed')))
   assert.ok(text(modal().children).includes(translations.pluginReviewChanged[0]))
   await act(() => { confirm() })

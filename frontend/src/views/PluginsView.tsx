@@ -198,11 +198,16 @@ function PluginUi({ plugin, onClose }: { plugin: Plugin; onClose: () => void }) 
 
 type Preview = ReturnType<typeof mapPluginPreview>
 type Review =
-  | { action: 'install'; file: File; preview?: Preview }
+  | { action: 'install'; file: File; preview?: Preview & { current?: Plugin } }
   | { action: 'enable'; plugin: Plugin }
 
-function reviewQuery(plugin: Pick<Plugin, 'version' | 'sha256'>) {
-  return new URLSearchParams({ reviewed_version: plugin.version, reviewed_sha256: plugin.sha256 }).toString()
+function reviewQuery(plugin: Pick<Plugin, 'version' | 'sha256'>, current?: Plugin) {
+  const query = new URLSearchParams({ reviewed_version: plugin.version, reviewed_sha256: plugin.sha256 })
+  if (current) {
+    query.set('reviewed_installed_sha256', current.sha256)
+    query.set('reviewed_installed_enabled', String(current.enabled))
+  }
+  return query.toString()
 }
 
 export function PluginsView() {
@@ -219,7 +224,7 @@ export function PluginsView() {
   }, [])
   const selection = review?.action === 'install' ? review : null
   const preview = selection?.preview
-  const current = preview && plugins.find(plugin => plugin.id === preview.id)
+  const current = preview?.current
   const enableTarget = review?.action === 'enable' ? review.plugin : null
   const enableChanged = enableTarget && !plugins.some(plugin => plugin.id === enableTarget.id &&
     !plugin.enabled && plugin.version === enableTarget.version && plugin.sha256 === enableTarget.sha256)
@@ -258,6 +263,15 @@ export function PluginsView() {
     setInstallFailure('')
   }, [canManage, changeReview])
 
+  // A list refresh must not silently change what the open dialog authorizes.
+  useEffect(() => {
+    if (!selection || !preview || installing || activeReview.current !== selection) return
+    const latest = plugins.find(plugin => plugin.id === preview.id)
+    if (latest?.sha256 === current?.sha256 && latest?.enabled === current?.enabled) return
+    changeReview({ action: 'install', file: selection.file })
+    setInstallFailure(t('pluginReviewChanged'))
+  }, [selection, preview, current, installing, plugins, changeReview, t])
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase()
     return plugins.filter(
@@ -285,6 +299,13 @@ export function PluginsView() {
     setInstalling(true)
     setInstallPhase('')
     setInstallFailure('')
+    const requireNewPreview = async (message: string) => {
+      if (activeReview.current !== selection) return
+      changeReview({ action: 'install', file: selection.file })
+      setInstallFailure(message)
+      await refresh(undefined, ['plugins'], { background: true }).catch(cause =>
+        notify(cause instanceof Error ? cause.message : String(cause)))
+    }
     try {
       const form = new FormData()
       form.append('package', selection.file)
@@ -293,15 +314,17 @@ export function PluginsView() {
         const raw = await api<ApiPluginPreview>('/api/v1/plugins/install/preview', { method: 'POST', body: form })
         if (!alive.current || activeReview.current !== selection) return
         const next = mapPluginPreview(raw)
+        const installed = plugins.find(plugin => plugin.id === next.id)
         if (![next.id, next.name, next.version, next.sha256].every(value => typeof value === 'string' && value) ||
+            (installed && (!installed.sha256 || typeof installed.enabled !== 'boolean')) ||
             !next.httpOrigins || !Array.isArray(next.permissions) || !next.permissions.every(value => typeof value === 'string')) {
           setInstallFailure(t('pluginPreviewFailed'))
           return
         }
-        changeReview({ ...selection, preview: next })
+        changeReview({ ...selection, preview: { ...next, current: installed } })
         return
       }
-      let job = parseInstallJob(await api<unknown>(`/api/v1/plugins/install?${reviewQuery(preview)}`, { method: 'POST', body: form }))
+      let job = parseInstallJob(await api<unknown>(`/api/v1/plugins/install?${reviewQuery(preview, current)}`, { method: 'POST', body: form }))
       let emptyPolls = 0
       // The gateway validates, migrates, stores and reloads the plugin as a
       // job; follow it to its end.
@@ -330,8 +353,10 @@ export function PluginsView() {
         emptyPolls = poll.emptyPolls
       }
       if (job?.phase === 'failed') {
-        // A failed migration stored nothing: the installed version is unchanged.
-        setInstallFailure(`${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`)
+        // An accepted upgrade can still fail if the installed state changes during validation.
+        const message = `${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`
+        if (current) await requireNewPreview(message)
+        else setInstallFailure(message)
         return
       }
       await refresh(undefined, ['plugins'])
@@ -344,9 +369,7 @@ export function PluginsView() {
         return
       }
       if (cause instanceof ApiError && cause.code === 'plugin_review_changed') {
-        if (activeReview.current !== selection) return
-        changeReview({ action: 'install', file: selection.file })
-        setInstallFailure(t('pluginReviewChanged'))
+        await requireNewPreview(t('pluginReviewChanged'))
         return
       }
       // The gateway installs one version of a plugin at a time and refuses
@@ -362,7 +385,7 @@ export function PluginsView() {
       polling.current = false
       setInstalling(false)
     }
-  }, [canManage, installOpen, selection, preview, current, changeReview, notify, refresh, t])
+  }, [canManage, installOpen, selection, preview, current, plugins, changeReview, notify, refresh, t])
 
   const toggle = useCallback(
     async (plugin: Plugin) => {
