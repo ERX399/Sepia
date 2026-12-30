@@ -1801,7 +1801,7 @@ mod subscription_merge_tests {
             scheme: "http".into(),
             host: "127.0.0.1".into(),
             port: 8001,
-            username: "example".into(),
+            username: format!("column{}", sub.id),
             password: String::new(),
             tunnel: None,
         };

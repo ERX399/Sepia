@@ -644,7 +644,13 @@ mod proxy_sweep_tests {
             if replica {
                 let label = format!("sample {}", address.port());
                 store
-                    .bootstrap_with_role("example", &label, &label, &label, Some(SiteRole::Replica))
+                    .bootstrap_with_role(
+                        &format!("column{}", address.port()),
+                        &label,
+                        &label,
+                        &label,
+                        Some(SiteRole::Replica),
+                    )
                     .await
                     .unwrap();
             }

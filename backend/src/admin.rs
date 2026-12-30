@@ -5353,7 +5353,16 @@ mod mutation_domain_tests {
         let groups = Some(["groups"].as_slice());
         assert_eq!(mutation_domains("/groups", &Method::POST), groups);
         for method in [Method::PUT, Method::DELETE] {
-            for id in ["test", "probe", "refresh", "fingerprint", "custom"] {
+            for id in [
+                "test",
+                "probe",
+                "refresh",
+                "fingerprint",
+                "delete",
+                "update",
+                "create",
+                "custom",
+            ] {
                 assert_eq!(mutation_domains(&format!("/groups/{id}"), &method), groups);
             }
             assert_eq!(mutation_domains("/groups/x/test", &method), None);
@@ -5369,13 +5378,17 @@ mod mutation_domain_tests {
             "/providers/7/probe",
             "/providers/7/fingerprint",
             "/routes/7/test",
+            "/keys/7/copy",
+            "/models/metadata/sync",
             "/proxy-pools/7/subscriptions/8/refresh",
         ] {
             assert_eq!(mutation_domains(path, &Method::POST), None, "{path}");
         }
-        assert_eq!(
-            mutation_domains("/proxy-pools/7/subscriptions/8/refresh", &Method::DELETE),
-            None
-        );
+        for path in [
+            "/models/metadata/sync",
+            "/proxy-pools/7/subscriptions/8/refresh",
+        ] {
+            assert_eq!(mutation_domains(path, &Method::DELETE), None, "{path}");
+        }
     }
 }

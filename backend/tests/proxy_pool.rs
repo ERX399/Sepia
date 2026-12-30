@@ -2801,7 +2801,7 @@ async fn scheduled_merge_rolls_back_on_update_failure_and_repairs_unreadable_val
         assert_eq!(status.last_error.is_empty(), expected.is_some());
         let after = store.config_version().await.unwrap();
         if expected == Some(true) {
-            assert!(after > before);
+            assert_eq!(after, before + 1);
             assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
         } else {
             assert_eq!(after, before);
@@ -2942,7 +2942,7 @@ async fn scheduled_tunnel_reencryption_keeps_health_and_spec_changes_publish() {
     let entries = store.proxy_entries(pool.id).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_ne!(entries[0].id, original.id);
-    assert!(store.config_version().await.unwrap() > before);
+    assert_eq!(store.config_version().await.unwrap(), before + 1);
     assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
     assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
 }

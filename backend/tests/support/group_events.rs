@@ -46,7 +46,7 @@ pub async fn channel_group_action_names_publish_after_commit(
         );
         let after = store.config_version().await.unwrap();
         if status == 200 && method != Method::GET {
-            assert!(after > before, "{method} {id}");
+            assert_eq!(after, before + 1, "{method} {id}");
             assert_eq!(events.try_recv().unwrap(), ["groups"]);
         } else {
             assert_eq!(after, before, "{method} {id}");
@@ -54,7 +54,15 @@ pub async fn channel_group_action_names_publish_after_commit(
         assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
     };
 
-    let ids = ["test", "probe", "refresh", "fingerprint"];
+    let ids = [
+        "test",
+        "probe",
+        "refresh",
+        "fingerprint",
+        "delete",
+        "update",
+        "create",
+    ];
     for id in ids {
         check(Method::POST, id, id, 200, Some(id)).await;
     }

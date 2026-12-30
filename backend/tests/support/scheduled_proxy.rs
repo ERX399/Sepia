@@ -4,8 +4,12 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{Notify, broadcast::error::TryRecvError};
 
 pub fn plain_node(revision: u32) -> String {
+    node_for(1, revision)
+}
+
+fn node_for(column: u32, revision: u32) -> String {
     let mut node = url::Url::parse("http://127.0.0.1:8001").unwrap();
-    node.set_username("example").unwrap();
+    node.set_username(&format!("column{column}")).unwrap();
     if revision != 0 {
         node.set_password(Some(&format!("row{revision}"))).unwrap();
     }
@@ -32,7 +36,7 @@ pub async fn assert_scheduled_merges(state: &AppState) {
             get(move || async move {
                 arrived.notify_one();
                 resume.notified().await;
-                plain_node(4)
+                node_for(3, 5)
             }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -57,12 +61,24 @@ pub async fn assert_scheduled_merges(state: &AppState) {
         .unwrap();
 
     let refresh = || refresh_scheduled_subscription(state, sub.id, &client);
-    let check = async |input: String, expected: bool| {
+    let observe = async |input: String, expected: bool| {
         *body.lock().unwrap() = input;
         let mut events = state.events.subscribe();
         let before = store.config_version().await.unwrap();
         assert_eq!(refresh().await.unwrap(), expected);
         let entries = store.proxy_entries(pool.id).await.unwrap();
+        let after = store.config_version().await.unwrap();
+        if expected {
+            assert_eq!(after, before + 1);
+            assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+        } else {
+            assert_eq!(after, before);
+        }
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        entries
+    };
+    let check = async |input: String, expected: bool| {
+        let entries = observe(input, expected).await;
         let entry = entries.iter().find(|entry| entry.id == initial.id).unwrap();
         assert_eq!(entry.position, initial.position);
         assert!(!entry.enabled);
@@ -70,14 +86,6 @@ pub async fn assert_scheduled_merges(state: &AppState) {
             store.proxy_health(pool.id).await.unwrap()[&initial.id].consecutive_failures,
             1
         );
-        let after = store.config_version().await.unwrap();
-        if expected {
-            assert!(after > before);
-            assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
-        } else {
-            assert_eq!(after, before);
-        }
-        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
         entry.has_secret
     };
 
@@ -108,9 +116,28 @@ pub async fn assert_scheduled_merges(state: &AppState) {
     let entries = store.proxy_entries(pool.id).await.unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].id, initial.id);
-    assert!(store.config_version().await.unwrap() > before);
+    assert_eq!(store.config_version().await.unwrap(), before + 1);
     assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
     assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+
+    // Starting at (1, 4), change only the username, then both fields.
+    // Each new identity replaces one node and must be stable on replay.
+    let mut previous = initial.id;
+    for (column, revision) in [(2, 4), (3, 5)] {
+        let input = node_for(column, revision);
+        let replaced = observe(input.clone(), true).await;
+        assert_eq!(replaced.len(), 1);
+        let entry = &replaced[0];
+        assert_ne!(entry.id, previous);
+        assert!(entry.username == format!("column{column}"));
+        assert!(entry.has_secret);
+        assert_eq!(entry.subscription_id, Some(sub.id));
+        let replay = observe(input, false).await;
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].id, entry.id);
+        assert_eq!(replay[0].position, entry.position);
+        previous = entry.id;
+    }
 
     // A different subscription commits to the same pool during our download.
     let fixed = store
@@ -133,6 +160,7 @@ pub async fn assert_scheduled_merges(state: &AppState) {
         .await
         .unwrap();
     *body.lock().unwrap() = "http://127.0.0.1:8004".into();
+    let mut events = state.events.subscribe();
     let before = store.config_version().await.unwrap();
     let (result, ()) = tokio::join!(refresh(), async {
         tokio::time::timeout(std::time::Duration::from_secs(5), started.notified())
