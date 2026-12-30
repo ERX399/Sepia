@@ -8,7 +8,7 @@ use std::{
         fs::{MetadataExt, OpenOptionsExt},
         io::{AsRawHandle, FromRawHandle},
     },
-    ptr::{addr_of, null, null_mut},
+    ptr::{addr_of, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree},
