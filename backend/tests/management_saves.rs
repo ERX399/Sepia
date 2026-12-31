@@ -753,3 +753,148 @@ async fn route_creation_waits_for_an_inflight_attempt_writer_and_auto_grants_ato
         1
     );
 }
+
+#[tokio::test]
+async fn default_route_is_exclusive_across_create_update_and_patch() {
+    use sepia_gateway::updates::RoutePatch;
+
+    let gateway = Gateway::start().await;
+    let provider = gateway.create_provider().await;
+    let route = |slug: &str, is_default: bool| {
+        json!({
+            "slug":slug, "name":slug, "description":"", "patterns":[],
+            "candidates":[[provider,"m"]], "enabled":false, "is_default":is_default
+        })
+    };
+    let create = |slug: &str, is_default| {
+        gateway
+            .request(Method::POST, "/api/v1/routes")
+            .json(&route(slug, is_default))
+            .send()
+    };
+    let (left, right) = tokio::join!(create("left", true), create("right", true));
+    let mut statuses = [
+        left.unwrap().status().as_u16(),
+        right.unwrap().status().as_u16(),
+    ];
+    statuses.sort();
+    assert_eq!(statuses, [200, 409]);
+    let first = gateway.store.routes().await.unwrap().pop().unwrap();
+    assert!(first.is_default && !first.enabled);
+    let update = |id, slug: &str| {
+        gateway
+            .request(Method::PUT, &format!("/api/v1/routes/{id}"))
+            .json(&route(slug, true))
+            .send()
+    };
+    assert_eq!(update(first.id, &first.slug).await.unwrap().status(), 200);
+    let second = create("second", false)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(update(second, "changed").await.unwrap().status(), 409);
+
+    let patch = |id, is_default| {
+        gateway.store.patch_route(
+            id,
+            RoutePatch {
+                is_default,
+                name: Some("changed"),
+                ..Default::default()
+            },
+        )
+    };
+    assert!(patch(second, Some(true)).await.is_err());
+    let unchanged = gateway.store.route_by_id(second).await.unwrap().unwrap();
+    assert_eq!(unchanged.slug, "second");
+    assert_eq!(unchanged.name, "second");
+    assert!(!unchanged.is_default);
+    patch(first.id, None).await.unwrap();
+    assert!(
+        gateway
+            .store
+            .route_by_id(first.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_default
+    );
+    patch(first.id, Some(false)).await.unwrap();
+    let (left, right) = tokio::join!(patch(first.id, Some(true)), patch(second, Some(true)));
+    assert_ne!(left.is_ok(), right.is_ok());
+    assert_eq!(
+        gateway
+            .store
+            .routes()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.is_default)
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn enabled_endpoints_require_explicit_booleans_before_any_side_effects() {
+    let gateway = Gateway::start().await;
+    let provider = gateway.create_provider().await;
+    let path = format!("/api/v1/providers/{provider}/enabled");
+    let snapshot = gateway.state.snapshots.get();
+    let mut events = gateway.state.events.subscribe();
+    for endpoint in [
+        path.as_str(),
+        "/api/v1/routes/1/enabled",
+        "/api/v1/keys/1/enabled",
+        "/api/v1/plugins/absent/enabled",
+        "/api/v1/proxy-pools/1/enabled",
+    ] {
+        for body in [
+            json!({}),
+            json!({"enabled":null}),
+            json!({"enabled":"false"}),
+            json!({"enabled":0}),
+            json!({"enabled":[]}),
+            json!({"enabled":{}}),
+            json!([true]),
+        ] {
+            let response = gateway
+                .request(Method::POST, endpoint)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 400, "{endpoint}");
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["error"]["message"],
+                "enabled must be a boolean"
+            );
+        }
+    }
+    assert!(gateway.store.provider(provider).await.unwrap().enabled);
+    assert!(std::sync::Arc::ptr_eq(
+        &snapshot,
+        &gateway.state.snapshots.get()
+    ));
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    for enabled in [false, true] {
+        let response = gateway
+            .request(Method::POST, &path)
+            .json(&json!({"enabled":enabled}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            gateway.store.provider(provider).await.unwrap().enabled,
+            enabled
+        );
+    }
+}

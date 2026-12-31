@@ -81,6 +81,11 @@ pub fn endpoint_label(protocol: Protocol) -> &'static str {
         Protocol::OpenAIResponses => "responses",
     }
 }
+/// Try another key in this leg, but never start a new round for this failure.
+pub(crate) fn is_key_rejection(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
 pub fn authorize(
     request: reqwest::RequestBuilder,
     protocol: Protocol,

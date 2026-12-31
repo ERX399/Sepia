@@ -4,7 +4,7 @@ use crate::{NewProvider, NewRoute, UpsertClientKey, server::AppState};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Extension, Path, Query, State},
+    extract::{Extension, FromRequest, Path, Query, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -2453,6 +2453,14 @@ async fn refresh_runtime_after_write(
     None
 }
 
+fn route_write_error(cause: crate::store::RouteWriteError) -> Response {
+    let status = match cause {
+        crate::store::RouteWriteError::DefaultConflict => StatusCode::CONFLICT,
+        crate::store::RouteWriteError::Other(_) => StatusCode::BAD_REQUEST,
+    };
+    error(status, cause.to_string())
+}
+
 async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInput>) -> Response {
     let rewrite = crate::rewrite::RewriteConfig {
         headers: input.headers,
@@ -2494,7 +2502,7 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
     }
     let result = state
         .store
-        .create_route_with_options(
+        .insert_route(
             NewRoute {
                 slug: input.slug,
                 name: input.name,
@@ -2507,12 +2515,12 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
                 candidates: input.candidates,
                 rewrite,
             },
-            crate::store::RouteCreateOptions {
+            Some(crate::store::RouteCreateOptions {
                 enabled: input.enabled,
                 strategy,
                 weights: &weights,
                 max_attempts: input.max_attempts.flatten(),
-            },
+            }),
         )
         .await;
     match result {
@@ -2530,7 +2538,7 @@ async fn create_route(State(state): State<AppState>, Json(input): Json<RouteInpu
             }
             Json(json!({"id":route.id})).into_response()
         }
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        Err(cause) => route_write_error(cause),
     }
 }
 async fn update_provider(
@@ -2719,7 +2727,7 @@ async fn update_route(
     }
     match state
         .store
-        .update_route_with_max_attempts(
+        .update_route_checked(
             id,
             crate::updates::RouteUpdate {
                 slug: &input.slug,
@@ -2744,7 +2752,7 @@ async fn update_route(
             }
             StatusCode::OK.into_response()
         }
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
+        Err(cause) => route_write_error(cause),
     }
 }
 async fn keys(State(state): State<AppState>) -> Response {
@@ -4058,15 +4066,31 @@ async fn delete_group(State(state): State<AppState>, Path(id): Path<String>) -> 
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
+struct Enabled(bool);
+
+impl FromRequest<AppState> for Enabled {
+    type Rejection = Response;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let Json(input) = Json::<Value>::from_request(request, state)
+            .await
+            .map_err(IntoResponse::into_response)?;
+        input
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .map(Self)
+            .ok_or_else(|| error(StatusCode::BAD_REQUEST, "enabled must be a boolean"))
+    }
+}
+
 async fn provider_enabled(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Json(input): Json<serde_json::Value>,
+    Enabled(enabled): Enabled,
 ) -> Response {
-    let enabled = input
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     match state.store.set_provider_enabled(id, enabled).await {
         Ok(()) => {
             if let Some(response) =
@@ -4083,12 +4107,8 @@ async fn provider_enabled(
 async fn route_enabled(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Json(input): Json<serde_json::Value>,
+    Enabled(enabled): Enabled,
 ) -> Response {
-    let enabled = input
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     match state.store.set_route_enabled(id, enabled).await {
         Ok(()) => {
             if let Some(response) = refresh_runtime_after_write(&state, &["routes"]).await {
@@ -4125,12 +4145,8 @@ async fn delete_all_routes(State(state): State<AppState>) -> Response {
 async fn client_key_enabled(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Json(input): Json<serde_json::Value>,
+    Enabled(enabled): Enabled,
 ) -> Response {
-    let enabled = input
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     match state.store.set_client_key_enabled(id, enabled).await {
         Ok(()) => StatusCode::OK.into_response(),
         Err(message) if message.contains("not found") => error(StatusCode::NOT_FOUND, message),
@@ -4400,12 +4416,8 @@ async fn set_plugin_enabled(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(review): Query<PluginReview>,
-    Json(input): Json<serde_json::Value>,
+    Enabled(enabled): Enabled,
 ) -> Response {
-    let enabled = input
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     let Some(record) = state.store.plugin(&id).await.ok().flatten() else {
         return error(StatusCode::NOT_FOUND, "plugin not found");
     };
@@ -5039,12 +5051,8 @@ async fn delete_proxy_pool(State(state): State<AppState>, Path(id): Path<i64>) -
 async fn set_proxy_pool_enabled(
     State(state): State<AppState>,
     Path(id): Path<i64>,
-    Json(input): Json<serde_json::Value>,
+    Enabled(enabled): Enabled,
 ) -> Response {
-    let enabled = input
-        .get("enabled")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
     match state.store.set_proxy_pool_enabled(id, enabled).await {
         Ok(()) => Json(json!({"id":id,"enabled":enabled})).into_response(),
         Err(message) => error(StatusCode::BAD_REQUEST, message),

@@ -468,6 +468,20 @@ fn public_model_ids(
     models.dedup();
     models
 }
+pub(crate) async fn lookup_client(
+    store: &Store,
+    token: &str,
+) -> Result<crate::ClientKey, (StatusCode, &'static str)> {
+    match store.authenticate_client(token).await {
+        Ok(Some(client)) => Ok(client),
+        Ok(None) => Err((StatusCode::UNAUTHORIZED, "invalid API key")),
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "client authentication unavailable",
+        )),
+    }
+}
+
 async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let gemini = headers.contains_key("x-goog-api-key");
     let anthropic = !gemini && headers.contains_key("x-api-key");
@@ -487,8 +501,9 @@ async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     {
         return error(status, "unsupported anthropic-version");
     }
-    let Ok(Some(client)) = state.store.authenticate_client(&token).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
+    let client = match lookup_client(&state.store, &token).await {
+        Ok(client) => client,
+        Err((status, message)) => return error(status, message),
     };
     let data = public_model_ids(&client, &state.snapshots.get())
         .into_iter()
@@ -525,8 +540,9 @@ async fn gemini_models(
         Ok(token) => token,
         Err(status) => return error(status, "missing API key"),
     };
-    let Ok(Some(client)) = state.store.authenticate_client(&token).await else {
-        return error(StatusCode::UNAUTHORIZED, "invalid API key");
+    let client = match lookup_client(&state.store, &token).await {
+        Ok(client) => client,
+        Err((status, message)) => return error(status, message),
     };
     let models = public_model_ids(&client, &state.snapshots.get()).into_iter().map(|model| json!({"name":format!("models/{model}"),"displayName":model,"supportedGenerationMethods":["generateContent","streamGenerateContent"]})).collect::<Vec<_>>();
     Json(json!({"models":models})).into_response()
@@ -643,9 +659,9 @@ pub async fn relay(
         Ok(token) => token,
         Err(status) => return error(status, "invalid or missing API credentials"),
     };
-    let client = match state.store.authenticate_client(&token).await {
-        Ok(Some(client)) => client,
-        _ => return error(StatusCode::UNAUTHORIZED, "invalid API key"),
+    let client = match lookup_client(&state.store, &token).await {
+        Ok(client) => client,
+        Err((status, message)) => return error(status, message),
     };
     let policy = match state.store.client_policy(client.id).await {
         Ok(policy) => policy,
@@ -961,6 +977,9 @@ pub async fn relay(
     let mut conversion: Option<&'static str> = None;
     let mut other_local_failure = false;
     let mut quota_error = None;
+    // A transient failure elsewhere can start another round. Remember only
+    // this request's rejected keys for the same provider, address, model and path.
+    let mut rejected_keys = std::collections::HashMap::<_, Vec<i64>>::new();
     // Some(remaining) only when the attempt-budget check itself stopped the
     // walk: attempts_used/max_attempts explain why those candidates were never
     // contacted, so the failure is not reported as an unhealthy channel set.
@@ -1027,7 +1046,8 @@ pub async fn relay(
                     let endpoint = crate::relay::endpoint_label(*protocol);
                     // Each leg tries each eligible key ID at most once. Counting
                     // positions would repeat a key when earlier rows are cooling.
-                    let mut attempted_keys = Vec::new();
+                    let scope = (provider.id, address.id, model.as_str(), endpoint);
+                    let mut attempted_keys = rejected_keys.get(&scope).cloned().unwrap_or_default();
                     loop {
                         if let Some(lifecycle) = &response_state
                             && state
@@ -1445,14 +1465,13 @@ pub async fn relay(
                             // 529 is the upstream "site is overloaded" status: it
                             // describes the moment, not the candidate, so it earns
                             // another round like the 5xx family.
+                            let rejected = crate::relay::is_key_rejection(status);
                             let retry = status == StatusCode::TOO_MANY_REQUESTS
                                 || status == StatusCode::REQUEST_TIMEOUT
                                 || status.as_u16() == 529
                                 || (selection.entry_id.is_some()
                                     && status == StatusCode::PROXY_AUTHENTICATION_REQUIRED)
-                                || matches!(status.as_u16(), 500 | 502 | 503 | 504)
-                                || status == StatusCode::UNAUTHORIZED
-                                || status == StatusCode::FORBIDDEN;
+                                || matches!(status.as_u16(), 500 | 502 | 503 | 504);
                             let endpoint_unsupported = matches!(status.as_u16(), 404 | 405 | 501);
                             let delay = response
                                 .headers()
@@ -1480,6 +1499,7 @@ pub async fn relay(
                                     provider_key_id: Some(key_id),
                                     model,
                                     status: if retry
+                                        || rejected
                                         || !last_leg
                                         || !last_address
                                         || !last_candidate
@@ -1496,6 +1516,10 @@ pub async fn relay(
                                 },
                             )
                             .await;
+                            if rejected {
+                                rejected_keys.entry(scope).or_default().push(key_id);
+                                continue;
+                            }
                             if retry {
                                 retryable_failure = true;
                                 if status == StatusCode::TOO_MANY_REQUESTS {
@@ -1507,11 +1531,6 @@ pub async fn relay(
                                         tokio::time::sleep(std::time::Duration::from_secs(delay))
                                             .await;
                                     }
-                                }
-                                if status == StatusCode::UNAUTHORIZED
-                                    || status == StatusCode::FORBIDDEN
-                                {
-                                    continue;
                                 }
                                 if !last_leg {
                                     continue 'legs;
