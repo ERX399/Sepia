@@ -1304,7 +1304,7 @@ pub async fn relay(
                         let (mut out_body, plugin_headers) = match crate::plugin::rewrite_upstream(
                             &state,
                             &target,
-                            model,
+                            &effective_model,
                             &encoded_body,
                             &[],
                         )

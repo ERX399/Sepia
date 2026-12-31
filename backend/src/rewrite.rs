@@ -5,10 +5,11 @@
 //! (header name / parameter field / prompt pattern) at relay time. The `model`
 //! rewrite only affects the outbound body field and the Gemini URL path — key
 //! scopes, request logs, strategy stats and quotas keep the original model.
-use crate::protocol::{ChatRequest, ContentBlock, Role};
+use crate::protocol::{ChatRequest, ContentBlock, Protocol, Role};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 /// One static outbound header. Names are matched case-insensitively; sensitive
 /// headers (auth/cookie/host/protocol-version/transport) are rejected at save.
@@ -150,6 +151,7 @@ pub fn is_sensitive_header(name: &str) -> bool {
 /// no sensitive headers, and every regex pattern compiles under the `regex`
 /// crate (so lookaround/backreferences are rejected up front, not at relay).
 pub fn validate(config: &RewriteConfig) -> Result<(), String> {
+    let mut names = HashSet::new();
     for header in &config.headers {
         let name = header.name.trim();
         if name.is_empty() {
@@ -158,8 +160,10 @@ pub fn validate(config: &RewriteConfig) -> Result<(), String> {
         if name != header.name {
             return Err("header name must not have leading or trailing spaces".into());
         }
-        if http::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
-            return Err(format!("header '{name}' is not a valid HTTP header name"));
+        let parsed = http::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| format!("header '{name}' is not a valid HTTP header name"))?;
+        if !names.insert(parsed) {
+            return Err(format!("duplicate header '{name}'"));
         }
         if is_sensitive_header(name) {
             return Err(format!("header '{name}' is managed by the gateway"));
@@ -192,16 +196,30 @@ fn compile(pattern: &str) -> Result<Regex, String> {
     Regex::new(pattern).map_err(|error| format!("invalid regex: {error}"))
 }
 
+/// Keep the last occurrence of each name in its original position, including
+/// for stored configurations that predate duplicate validation.
+fn unique_headers<T>(
+    headers: impl DoubleEndedIterator<Item = T>,
+    name: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let mut seen = HashSet::new();
+    let mut result: Vec<_> = headers
+        .rev()
+        .filter(|header| seen.insert(name(header).to_ascii_lowercase()))
+        .collect();
+    result.reverse();
+    result
+}
+
 /// Merge provider rules under route rules. Later (route) entries win by key:
 /// header name (case-insensitive), parameter field, prompt pattern. The result
 /// preserves provider order for keys the route does not override, then appends
 /// route-only keys, so ordering stays stable and predictable.
 pub fn merge(provider: &RewriteConfig, route: &RewriteConfig) -> RewriteConfig {
-    let mut headers = provider.headers.clone();
-    for rule in &route.headers {
-        headers.retain(|existing| !existing.name.eq_ignore_ascii_case(&rule.name));
-        headers.push(rule.clone());
-    }
+    let headers = unique_headers(
+        provider.headers.iter().chain(&route.headers).cloned(),
+        |rule| &rule.name,
+    );
     let mut param_replace = provider.param_replace.clone();
     for rule in &route.param_replace {
         param_replace.retain(|existing| existing.field != rule.field);
@@ -267,12 +285,16 @@ pub fn apply_prompt(request: &mut ChatRequest, rules: &[PromptReplaceRule]) {
     }
 }
 
-/// Apply top-level parameter regex replacement and only-if-absent defaults to
-/// an encoded outbound body. Replacement only touches existing string fields;
-/// defaults only fill missing fields. Gemini keeps generation parameters inside
-/// `generationConfig`, so those are resolved there too (and lifted to the top
-/// level only to detect an explicit client value).
-pub fn apply_params(body: &mut Value, config: &RewriteConfig, protocol: crate::protocol::Protocol) {
+fn top_level_param_field(protocol: Protocol, field: &str) -> &str {
+    match (protocol, field) {
+        (Protocol::OpenAIResponses, "max_tokens") => "max_output_tokens",
+        _ => field,
+    }
+}
+
+/// Apply rules to the encoded field names. Replacement only touches existing
+/// strings. Defaults fill missing fields, including Gemini generationConfig.
+pub fn apply_params(body: &mut Value, config: &RewriteConfig, protocol: Protocol) {
     let Some(map) = body.as_object_mut() else {
         return;
     };
@@ -280,18 +302,18 @@ pub fn apply_params(body: &mut Value, config: &RewriteConfig, protocol: crate::p
         let Ok(re) = compile(&rule.pattern) else {
             continue;
         };
-        if let Some(Value::String(current)) = map.get(&rule.field) {
-            let replaced = re
+        let field = top_level_param_field(protocol, &rule.field);
+        if let Some(Value::String(current)) = map.get_mut(field) {
+            *current = re
                 .replace_all(current, rule.replacement.as_str())
                 .into_owned();
-            map.insert(rule.field.clone(), Value::String(replaced));
         }
     }
-    if protocol == crate::protocol::Protocol::Gemini {
+    if protocol == Protocol::Gemini {
         apply_gemini_defaults(map, &config.param_defaults);
     } else {
         for rule in &config.param_defaults {
-            map.entry(rule.field.clone())
+            map.entry(top_level_param_field(protocol, &rule.field))
                 .or_insert_with(|| rule.value.clone());
         }
     }
@@ -451,12 +473,12 @@ pub fn apply_shared_params(request: &mut ChatRequest, config: &RewriteConfig) {
 /// Outbound static headers as ordered name/value pairs, skipping sensitive
 /// names as a defense-in-depth measure (validation already rejects them).
 pub fn header_pairs(config: &RewriteConfig) -> Vec<(String, String)> {
-    config
+    let pairs = config
         .headers
         .iter()
         .filter(|rule| !is_sensitive_header(&rule.name))
-        .map(|rule| (rule.name.clone(), rule.value.clone()))
-        .collect()
+        .map(|rule| (rule.name.clone(), rule.value.clone()));
+    unique_headers(pairs, |(name, _)| name)
 }
 
 /// Merge two header lists by name (case-insensitive); `overlay` wins.
@@ -464,12 +486,7 @@ pub fn merge_headers(
     base: Vec<(String, String)>,
     overlay: Vec<(String, String)>,
 ) -> Vec<(String, String)> {
-    let mut merged = base;
-    for (name, value) in overlay {
-        merged.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
-        merged.push((name, value));
-    }
-    merged
+    unique_headers(base.into_iter().chain(overlay), |(name, _)| name)
 }
 
 #[cfg(test)]
@@ -527,6 +544,44 @@ mod tests {
         assert_eq!(merged.param_replace[0].pattern, "^claude");
         assert_eq!(merged.prompt_replace[0].replacement, "baz");
         assert_eq!(merged.param_defaults[0].value, json!(2048));
+    }
+
+    #[test]
+    fn duplicate_headers_are_rejected_on_save_and_last_wins_at_runtime() {
+        let provider = RewriteConfig {
+            headers: vec![
+                header("X-Trace", "first"),
+                header("X-Keep", "yes"),
+                header("x-trace", "last"),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            validate(&provider)
+                .unwrap_err()
+                .contains("duplicate header")
+        );
+        assert_eq!(
+            merge(&provider, &RewriteConfig::default()).headers,
+            vec![header("X-Keep", "yes"), header("x-trace", "last")]
+        );
+        let pair = |name: &str, value: &str| (name.to_owned(), value.to_owned());
+        assert_eq!(
+            header_pairs(&provider),
+            vec![pair("X-Keep", "yes"), pair("x-trace", "last")]
+        );
+        let merged = merge_headers(
+            vec![
+                pair("X-Trace", "old"),
+                pair("x-trace", "new"),
+                pair("X-Mode", "static"),
+            ],
+            vec![pair("x-mode", "first"), pair("X-MODE", "plugin")],
+        );
+        assert_eq!(
+            merged,
+            vec![pair("x-trace", "new"), pair("X-MODE", "plugin")]
+        );
     }
 
     #[test]
@@ -596,6 +651,47 @@ mod tests {
         apply_params(&mut gemini, &config, crate::protocol::Protocol::Gemini);
         assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 8192);
         assert_eq!(gemini["generationConfig"]["temperature"], 0.9);
+    }
+
+    #[test]
+    fn responses_defaults_use_max_output_tokens_and_preserve_encoded_limits() {
+        let config = RewriteConfig {
+            param_defaults: vec![ParamDefaultRule {
+                field: "max_tokens".into(),
+                value: json!(512),
+            }],
+            ..Default::default()
+        };
+        let protocol = Protocol::OpenAIResponses;
+        for limit in [None, Some(128)] {
+            let request = ChatRequest {
+                max_tokens: limit,
+                ..Default::default()
+            };
+            let mut body = crate::protocol::encode_request(protocol, &request, "model").unwrap();
+            apply_params(&mut body, &config, protocol);
+            assert_eq!(body["max_output_tokens"], limit.unwrap_or(512));
+            assert!(body.get("max_tokens").is_none());
+        }
+    }
+
+    #[test]
+    fn responses_replacements_target_the_same_wire_field_as_defaults() {
+        let config = RewriteConfig {
+            param_replace: vec![ParamReplaceRule {
+                field: "max_tokens".into(),
+                pattern: "^128$".into(),
+                replacement: "256".into(),
+            }],
+            ..Default::default()
+        };
+        let mut body = json!({"max_output_tokens": "128"});
+        apply_params(&mut body, &config, Protocol::OpenAIResponses);
+        assert_eq!(body, json!({"max_output_tokens": "256"}));
+
+        let mut chat = json!({"max_tokens": "128"});
+        apply_params(&mut chat, &config, Protocol::OpenAI);
+        assert_eq!(chat, json!({"max_tokens": "256"}));
     }
 
     #[test]

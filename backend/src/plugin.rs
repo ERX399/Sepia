@@ -2859,12 +2859,32 @@ pub async fn filter_candidates(
     Ok(current)
 }
 
+fn upstream_hook_payload(
+    provider: &crate::Provider,
+    effective_model: &str,
+    body: &Value,
+    headers: &[(String, String)],
+) -> Value {
+    let visible_headers: Vec<Value> = headers
+        .iter()
+        .filter(|(name, _)| !is_sensitive_header(name))
+        .map(|(name, value)| json!({"name": name, "value": value}))
+        .collect();
+    // Earlier hooks can change the body model. Gemini keeps it in the path.
+    json!({
+        "provider": {"id": provider.id, "name": provider.name, "protocol": provider.protocol.as_str()},
+        "model": crate::rewrite::effective_model(body, effective_model),
+        "body": body,
+        "headers": visible_headers,
+    })
+}
+
 /// Upstream rewrite hooks adjust outbound headers/body. Sensitive headers are
 /// never exposed to plugins nor writable by them.
 pub async fn rewrite_upstream(
     state: &crate::server::AppState,
     provider: &crate::Provider,
-    model: &str,
+    effective_model: &str,
     body: &Value,
     headers: &[(String, String)],
 ) -> Result<(Value, Vec<(String, String)>), HookError> {
@@ -2877,23 +2897,13 @@ pub async fn rewrite_upstream(
     let runtime = state.plugins.read().await;
     let selection = host_http_client(state).await;
     for record in records {
-        let visible_headers: Vec<Value> = current_headers
-            .iter()
-            .filter(|(name, _)| !is_sensitive_header(name))
-            .map(|(name, value)| json!({"name": name, "value": value}))
-            .collect();
         let output = invoke_with_selection(
             state,
             &runtime,
             &selection,
             &record,
             "relay.request.before_upstream",
-            json!({
-                "provider": {"id": provider.id, "name": provider.name, "protocol": provider.protocol.as_str()},
-                "model": model,
-                "body": current_body,
-                "headers": visible_headers,
-            }),
+            upstream_hook_payload(provider, effective_model, &current_body, &current_headers),
             None,
         )
         .await
@@ -3974,9 +3984,9 @@ mod tests {
         }
         server.abort();
     }
-    #[test]
-    fn provider_fetch_payload_applies_builtin_rewrite_host_side() {
-        let provider = crate::Provider {
+
+    fn plugin_provider() -> crate::Provider {
+        crate::Provider {
             id: 7,
             name: "plug".into(),
             protocol: crate::ProviderProtocol::OpenAI,
@@ -3988,7 +3998,38 @@ mod tests {
             plugin_id: Some("echo".into()),
             proxy_pool_id: None,
             rewrite: Default::default(),
+        }
+    }
+
+    #[test]
+    fn upstream_hook_model_tracks_rewrites_and_falls_back_to_the_path_model() {
+        let provider = plugin_provider();
+        let rewrite = crate::rewrite::RewriteConfig {
+            param_replace: vec![crate::rewrite::ParamReplaceRule {
+                field: "model".into(),
+                pattern: "^original$".into(),
+                replacement: "upstream".into(),
+            }],
+            ..Default::default()
         };
+        let mut body = json!({"model": "original"});
+        crate::rewrite::apply_params(&mut body, &rewrite, crate::protocol::Protocol::OpenAI);
+        let payload = upstream_hook_payload(&provider, "original", &body, &[]);
+        assert_eq!(payload["model"], "upstream");
+        assert_eq!(payload["model"], payload["body"]["model"]);
+
+        body["model"] = json!("from-first-hook");
+        let next = upstream_hook_payload(&provider, "upstream", &body, &[]);
+        assert_eq!(next["model"], "from-first-hook");
+
+        let path_model = crate::rewrite::effective_model_for("original", &rewrite);
+        let gemini = upstream_hook_payload(&provider, &path_model, &json!({"contents": []}), &[]);
+        assert_eq!(gemini["model"], "upstream");
+    }
+
+    #[test]
+    fn provider_fetch_payload_applies_builtin_rewrite_host_side() {
+        let provider = plugin_provider();
         let rewrite = crate::rewrite::RewriteConfig {
             headers: vec![
                 crate::rewrite::HeaderRule {
