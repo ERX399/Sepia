@@ -1281,6 +1281,13 @@ async fn retention_sweep_stops_when_retention_is_turned_off_mid_run() {
         .set_setting("body_retention_days", &json!(30))
         .await
         .unwrap();
+    // The rollup is already on the current dimension set: this test isolates
+    // the retention behavior from the one-time dims-version upgrade, which
+    // would otherwise clear the manually seeded kept_hour row mid-sweep.
+    sqlx::query("INSERT INTO usage_rollup_meta (key, value) VALUES ('dims_version', '2')")
+        .execute(&pool)
+        .await
+        .unwrap();
     let key = store
         .create_client_key(UpsertClientKey {
             name: "sweep".into(),
