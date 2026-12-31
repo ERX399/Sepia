@@ -7,7 +7,7 @@ import { isActiveStatus } from './status'
 import { ProviderDialog } from './components/Provider'
 import { Modal } from './components/UI'
 import { CommandPalette, Logo, Sidebar, Topbar } from './components/AppShell'
-import { canOpenPage, resolveHashPage, type Page } from './nav'
+import { resolveHashPage as resolvePage, type Page } from './nav'
 import { formatVersion } from './self-update'
 import { OverviewView } from './views/OverviewView'
 import { ProvidersView } from './views/ProvidersView'
@@ -25,13 +25,13 @@ import SettingsView, { type ThemeSwitch } from './components/SettingsView'
 import { HelpDialog, WorkspaceDialog } from './components/ShellDialogs'
 import { RequestDetails } from './components/RequestDetails'
 
+const resolveHashPage = (): Page => resolvePage(window.location.hash)
+
 function App() {
-  const { settings, providers, requests, notify, run, version, session, sessionEpoch } = useWorkspace()
+  const { settings, providers, requests, notify, run, version, session } = useWorkspace()
   const t = useTranslation()
 
-  const isAdmin = session?.role === 'admin'
-  const [requestedPage, setPage] = useState<Page>(() => resolveHashPage(window.location.hash, isAdmin))
-  const page = canOpenPage(requestedPage, isAdmin) ? requestedPage : 'Overview'
+  const [page, setPage] = useState<Page>(resolveHashPage)
   const [mobileNav, setMobileNav] = useState(false)
   const canEdit = Boolean(session?.can_edit)
   const addProvider = useProviderEditor(canEdit, async ({ provider, keys }, isCurrent) => {
@@ -62,7 +62,6 @@ function App() {
   // `query` seeds a destination view (`#Insights?group=client` from the routing
   // map's client cards); every other navigation writes the bare page hash.
   const navigate = (next: Page, query?: string) => {
-    if (!canOpenPage(next, isAdmin)) return
     setPage(next)
     window.location.hash = query ? `${next}?${query}` : next
     setMobileNav(false)
@@ -70,15 +69,10 @@ function App() {
   }
 
   useEffect(() => {
-    const onHashChange = () => {
-      const target = resolveHashPage(window.location.hash, isAdmin)
-      if (target !== resolveHashPage(window.location.hash)) window.location.replace('#' + target)
-      setPage(target)
-    }
-    onHashChange()
+    const onHashChange = () => setPage(resolveHashPage())
     window.addEventListener('hashchange', onHashChange)
     return () => window.removeEventListener('hashchange', onHashChange)
-  }, [isAdmin])
+  }, [])
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -130,13 +124,7 @@ function App() {
           {page === 'Keys' && <KeysView />}
           {page === 'Audit' && <AuditView />}
           {page === 'System' && <SystemView />}
-          {page === 'Settings' && (
-            <SettingsView
-              key={sessionEpoch}
-              themeSwitch={themeSwitch}
-              setThemeSwitch={setThemeSwitch}
-            />
-          )}
+          {page === 'Settings' && <SettingsView themeSwitch={themeSwitch} setThemeSwitch={setThemeSwitch} />}
 
           <footer className="page-footer">
             <span>

@@ -329,7 +329,7 @@ export function OverviewView({
 
   const quotaRevision = useMemo(() => ({ clientKeys, requests, reloadTick }), [clientKeys, requests, reloadTick])
   const { data: quotas, failed: keyUsageFailed } = useLiveRead<KeyUsageResponse>(
-    session?.role === 'admin' ? '/api/v1/keys/usage?period=30%20days' : null, quotaRevision,
+    '/api/v1/keys/usage?period=30%20days', quotaRevision,
   )
   const keyUsage = useMemo(() => {
     if (!quotas) return null
@@ -676,7 +676,6 @@ export function OverviewView({
           />
         )
       case 'credential_quota':
-        if (session?.role !== 'admin') return null
         return (
           <OverviewKeyQuotas
             board={quota}

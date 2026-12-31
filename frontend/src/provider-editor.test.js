@@ -6,7 +6,6 @@ import * as models from './fetch-models.ts'
 import * as drafts from './key-drafts.ts'
 import * as rewrite from './rewrite.ts'
 import * as management from './management-list.ts'
-import * as nav from './nav.ts'
 import { completeWorkspaceMutation } from './workspace-data.ts'
 import { componentTest } from './component-test.js'
 
@@ -34,7 +33,7 @@ async function mount(t, { overview = false, create = false } = {}) {
   const ui = componentTest(t, workspace, {
     api: { api, ApiError, needsEndpointEdit, providerInput: () => ({}) },
     'fetch-models': models, 'key-drafts': drafts, rewrite, 'management-list': management,
-    'use-live-read': { useLiveRead: () => ({}) }, nav,
+    'use-live-read': { useLiveRead: () => ({}) }, nav: { resolveHashPage: () => 'Overview' },
     'self-update': { formatVersion: () => '' },
   })
   ui.imports['use-provider-editor'] = ui.load('use-provider-editor.ts')

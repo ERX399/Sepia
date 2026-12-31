@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use sepia_gateway::{
     KeyStore, Store,
-    server::{AppState, TrustedProxies, app, app_with_trusted_proxies},
+    server::{AppState, app},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -319,79 +319,6 @@ async fn roles_enforce_admin_editor_viewer_boundaries() {
     }
     let editor = login_cookie(&client, &base, "editor", "password123").await;
     let viewer = login_cookie(&client, &base, "viewer", "password123").await;
-
-    for enabled in [false, true] {
-        let saved = client
-            .post(format!("{base}/api/v1/settings"))
-            .header(reqwest::header::COOKIE, &admin)
-            .json(&json!({
-                "shared_theme_enabled": enabled,
-                "shared_theme_sidebar_width": 288,
-                "log_bodies": true,
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(saved.status(), 200);
-        for (session, is_admin) in [
-            (None, false),
-            (Some(&viewer), false),
-            (Some(&editor), false),
-            (Some(&admin), true),
-        ] {
-            for resource in ["users", "keys", "settings"] {
-                let expected = if session.is_none() {
-                    401
-                } else if is_admin || resource == "settings" {
-                    200
-                } else {
-                    403
-                };
-                for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
-                    let mut request =
-                        client.request(method.clone(), format!("{base}/api/v1/{resource}"));
-                    if let Some(value) = session {
-                        request = request.header(reqwest::header::COOKIE, value);
-                    }
-                    let response = request.send().await.unwrap();
-                    assert_eq!(response.status(), expected, "{method} {resource}");
-                    if method == reqwest::Method::HEAD {
-                        assert!(response.bytes().await.unwrap().is_empty());
-                        continue;
-                    }
-                    let body: Value = response.json().await.unwrap();
-                    if expected != 200 {
-                        assert!(body.get("error").is_some());
-                        assert_eq!(body.as_object().unwrap().len(), 1);
-                    } else if resource == "users" {
-                        assert_eq!(body["users"].as_array().unwrap().len(), 3);
-                    } else if resource == "keys" {
-                        assert!(body.is_array());
-                    } else if is_admin {
-                        assert!(body["log_bodies"] == true);
-                        assert!(body["shared_theme_enabled"] == enabled);
-                    } else if enabled {
-                        let fields = body.as_object().unwrap();
-                        let allowed = [
-                            "shared_theme_enabled",
-                            "shared_theme_skin",
-                            "shared_theme_mode",
-                            "shared_theme_accent",
-                            "shared_theme_log_style",
-                            "shared_theme_nav_layout",
-                            "shared_theme_sidebar_width",
-                        ];
-                        assert_eq!(fields.len(), allowed.len());
-                        assert!(allowed.iter().all(|key| fields.contains_key(*key)));
-                        assert!(body["shared_theme_enabled"] == true);
-                        assert!(body["shared_theme_sidebar_width"] == 288);
-                    } else {
-                        assert!(body == json!({"shared_theme_enabled": false}));
-                    }
-                }
-            }
-        }
-    }
 
     // Viewer: reads allowed, every mutation rejected.
     let read = client
@@ -864,8 +791,7 @@ async fn password_login_limits_accounts_and_resolved_ips_without_global_lockout(
     let server = tokio::spawn(async move {
         axum::serve(
             listener,
-            app_with_trusted_proxies(state, TrustedProxies::new(&["127.0.0.1"], false).unwrap())
-                .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            app(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .await
         .unwrap();

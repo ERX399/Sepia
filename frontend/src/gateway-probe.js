@@ -60,6 +60,6 @@ export function createGateway() {
     './key-login': { readStoredKey: () => null },
     './display-format.ts': { syncDisplayPrefs() {} }, './read-cache.ts': { readCache: { clear() {} } },
     './components/WorkspaceToast': { useWorkspaceToast: () => ({}) },
-  }, { document, EventSource, fetch, window: Object.assign(new EventTarget(), { matchMedia: () => ({ matches: false }) }) })
+  }, { document, EventSource, fetch, window: { matchMedia: () => ({ matches: false }) } })
   return { useGatewayWorkspace, sources, document, listeners, reads, gateway }
 }

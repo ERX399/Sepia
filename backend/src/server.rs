@@ -1,4 +1,3 @@
-pub use crate::client_ip::{TransportPeer, TrustedProxies};
 use crate::{
     KeyStore, ProviderProtocol, Store,
     maintenance::DrainWatch,
@@ -44,7 +43,8 @@ pub struct AppState {
     pub key_login_limiter: std::sync::Arc<crate::key_login::KeyLoginLimiter>,
     pub key_health: std::sync::Arc<tokio::sync::Mutex<KeyHealth>>,
     pub secure_cookie: bool,
-    /// Master switch. Forwarded headers also require an explicitly trusted peer.
+    /// Deployment sits behind a trusted reverse proxy/port mapping, so
+    /// `X-Forwarded-For`/`X-Real-IP` are authoritative for the client address.
     pub trusted_proxy: bool,
     pub metadata_source: String,
     /// Optional LiteLLM price table used to fill price/context gaps; empty
@@ -234,15 +234,6 @@ fn body_limit_bytes() -> usize {
 }
 
 pub fn app(state: AppState) -> Router {
-    app_with_trusted_proxies(state, TrustedProxies::default())
-}
-
-pub fn app_with_trusted_proxies(state: AppState, policy: TrustedProxies) -> Router {
-    let policy = if state.trusted_proxy {
-        policy
-    } else {
-        TrustedProxies::default()
-    };
     Router::new()
         .route(
             "/plugins/{plugin}/connect",
@@ -274,10 +265,6 @@ pub fn app_with_trusted_proxies(state: AppState, policy: TrustedProxies) -> Rout
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::maintenance::gate,
-        ))
-        .layer(axum::middleware::from_fn_with_state(
-            policy,
-            crate::client_ip::ingress,
         ))
         .with_state(state)
 }

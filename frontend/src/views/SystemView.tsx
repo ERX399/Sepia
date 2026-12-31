@@ -289,24 +289,20 @@ export function SystemView() {
             </div>
           </div>
           <dl className="system-facts">
-            {isAdmin && (
-              <>
-                <div>
-                  <dt>{t('workspaceName')}</dt>
-                  <dd>{settings.workspace}</dd>
-                </div>
-                <div>
-                  <dt>{t('gatewayAddress')}</dt>
-                  <dd className="mono">
-                    {settings.protocol}://{settings.host}:{settings.port}
-                  </dd>
-                </div>
-                <div>
-                  <dt>{t('deployment')}</dt>
-                  <dd>{settings.deployment === 'cloud' ? t('cloud') : t('local')}</dd>
-                </div>
-              </>
-            )}
+            <div>
+              <dt>{t('workspaceName')}</dt>
+              <dd>{settings.workspace}</dd>
+            </div>
+            <div>
+              <dt>{t('gatewayAddress')}</dt>
+              <dd className="mono">
+                {settings.protocol}://{settings.host}:{settings.port}
+              </dd>
+            </div>
+            <div>
+              <dt>{t('deployment')}</dt>
+              <dd>{settings.deployment === 'cloud' ? t('cloud') : t('local')}</dd>
+            </div>
             <div>
               <dt>{t('providers')}</dt>
               <dd className="tabular">{providers.length}</dd>
@@ -315,26 +311,22 @@ export function SystemView() {
               <dt>{t('routing')}</dt>
               <dd className="tabular">{routes.length}</dd>
             </div>
-            {isAdmin && (
-              <div>
-                <dt>{t('keys')}</dt>
-                <dd className="tabular">{clientKeys.length}</dd>
-              </div>
-            )}
+            <div>
+              <dt>{t('keys')}</dt>
+              <dd className="tabular">{clientKeys.length}</dd>
+            </div>
             <div>
               <dt>{t('plugins')}</dt>
               <dd className="tabular">{plugins.length}</dd>
             </div>
-            {isAdmin && (
-              <div>
-                <dt>{t('bodyLogging')}</dt>
-                <dd>
-                  <StatusText tone={settings.logBodies ? 'warning' : 'neutral'}>
-                    {settings.logBodies ? t('enabled') : t('disabled')}
-                  </StatusText>
-                </dd>
-              </div>
-            )}
+            <div>
+              <dt>{t('bodyLogging')}</dt>
+              <dd>
+                <StatusText tone={settings.logBodies ? 'warning' : 'neutral'}>
+                  {settings.logBodies ? t('enabled') : t('disabled')}
+                </StatusText>
+              </dd>
+            </div>
           </dl>
           <div className="settings-inline-note">
             <Check size={14} />

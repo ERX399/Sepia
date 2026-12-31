@@ -33,7 +33,7 @@ import ModelNormalizeEditor from './ModelNormalizeEditor'
 import { SiteSection } from './SiteSection'
 import { validateNormalizeRules } from '../model-normalize'
 import type { TranslationKey } from '../i18n'
-import { canOpenPage, defaultNavPrefs, lockedPages, movePageInGroup, navGroups, navPages, orderedGroupPages, readNavPrefs, setNavLayout, setPageHidden, setSidebarWidth, sidebarWidths, toggleGroupFolded, writeNavPrefs, type NavLayout, type NavPrefs } from '../nav'
+import { defaultNavPrefs, lockedPages, movePageInGroup, navGroups, navPages, orderedGroupPages, readNavPrefs, setNavLayout, setPageHidden, setSidebarWidth, sidebarWidths, toggleGroupFolded, writeNavPrefs, type NavLayout, type NavPrefs } from '../nav'
 import { ArrowDown, ArrowUp, ChevronDown, PanelLeft } from 'lucide-react'
 import { PasskeySection, TotpSection, UserManagementSection } from './UserSecurity'
 import { AiPoolSection } from './AiPoolSection'
@@ -1447,9 +1447,7 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
               <h3>{t('navCustomize')}</h3>
               {navGroups.map((group) => {
                 const folded = navPrefs.folded.includes(group.id)
-                const ordered = orderedGroupPages(navPrefs, group.id)
-                const pages = ordered.filter(page => canOpenPage(page, isAdmin))
-                if (!pages.length) return null
+                const pages = orderedGroupPages(navPrefs, group.id)
                 return (
                   <div className="nav-editor-group" key={group.id}>
                     <div className="nav-editor-head">
@@ -1468,10 +1466,6 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
                     {pages.map((page, index) => {
                       const hidden = navPrefs.hidden.includes(page)
                       const locked = lockedPages.includes(page)
-                      const move = (target: number) => {
-                        const delta = ordered.indexOf(pages[target]) - ordered.indexOf(page)
-                        persistNav(movePageInGroup(navPrefs, page, delta))
-                      }
                       return (
                         <div className="nav-editor-row" key={page}>
                           <span>{t(navPages[page].labelKey)}</span>
@@ -1481,7 +1475,7 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
                               type="button"
                               disabled={index === 0}
                               aria-label={t('navMoveUp')}
-                              onClick={() => move(index - 1)}
+                              onClick={() => persistNav(movePageInGroup(navPrefs, page, -1))}
                             >
                               <ArrowUp size={14} />
                             </button>
@@ -1490,7 +1484,7 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
                               type="button"
                               disabled={index === pages.length - 1}
                               aria-label={t('navMoveDown')}
-                              onClick={() => move(index + 1)}
+                              onClick={() => persistNav(movePageInGroup(navPrefs, page, 1))}
                             >
                               <ArrowDown size={14} />
                             </button>
@@ -1534,7 +1528,7 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
               : <p className="setting-note">{t('settingsAdminOnly')}</p>
           )}
 
-          {tab === 'Privacy' && (isAdmin ? <PrivacySection isAdmin={!isReplica} /> : <p>{t('settingsAdminOnly')}</p>)}
+          {tab === 'Privacy' && <PrivacySection isAdmin={isAdmin && !isReplica} />}
           {tab === 'Site' && <SiteSection isAdmin={isAdmin} />}
 
           {tab === 'Security' && (

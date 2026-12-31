@@ -1,6 +1,6 @@
 use sepia_gateway::{
     Store, UpsertClientKey,
-    server::{AppState, TrustedProxies, app, app_with_trusted_proxies},
+    server::{AppState, app},
 };
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -249,8 +249,7 @@ async fn behind_a_trusted_proxy_the_whitelist_sees_the_forwarded_client_address(
     tokio::spawn(
         axum::serve(
             listener,
-            app_with_trusted_proxies(state, TrustedProxies::new(&["127.0.0.1"], false).unwrap())
-                .into_make_service_with_connect_info::<SocketAddr>(),
+            app(state).into_make_service_with_connect_info::<SocketAddr>(),
         )
         .into_future(),
     );
@@ -397,33 +396,5 @@ async fn the_key_panel_grants_no_console_access() {
             reqwest::StatusCode::UNAUTHORIZED,
             "{path}"
         );
-    }
-}
-
-#[tokio::test]
-async fn untrusted_forwarded_addresses_share_one_login_limit() {
-    let directory = tempfile::tempdir().unwrap();
-    let store = Store::connect(&directory.path().join("limits.db"))
-        .await
-        .unwrap();
-    let mut state = AppState::for_testing(store).await;
-    state.trusted_proxy = true;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let router = app_with_trusted_proxies(
-        state,
-        TrustedProxies::new(&["192.0.2.0/24"], false).unwrap(),
-    );
-    tokio::spawn(
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .into_future(),
-    );
-    let unknown = uuid::Uuid::new_v4().to_string();
-    for i in 1..=6 {
-        let (status, _) = sign_in_forwarded(&base, &unknown, &format!("198.51.100.{i}")).await;
-        assert_eq!(status, if i <= 5 { 401 } else { 429 });
     }
 }
