@@ -298,27 +298,31 @@ async fn run(
         .await
         .validate_module(&record.manifest, wasm)
         .await?;
-    // The migration runs the NEW module against the installed record before
-    // anything is stored: when it fails, the previous version stays active.
-    if replace && record.enabled {
+    // Migration always runs against the replacement, but preserves the
+    // installed enabled state when the new record is stored.
+    if replace {
         let runtime = state.plugins.read().await;
         let selection = crate::plugin::host_http_client(state).await;
-        // Validation can take long enough for another administrator to disable the plugin.
         if let Some(sha256) = reviewed_sha256
             && !state
                 .store
-                .reviewed_plugin_is_enabled(&record.id, sha256)
+                .reviewed_plugin_matches(&record.id, sha256, record.enabled)
                 .await?
         {
-            return Err("plugin changed before migration, review it again".into());
+            return Err(
+                "plugin changed during installation before migration, review it again".into(),
+            );
         }
+        let mut migration_record = record.clone();
+        migration_record.enabled = true;
+        migration_record.status = "enabled".into();
         job.set_phase("migrating");
         runtime
             .invoke_module(
                 &state.store,
                 &state.keys,
                 &selection.client,
-                record,
+                &migration_record,
                 wasm,
                 "plugin.migrate",
                 serde_json::json!({"from_version": job.from_version.as_deref().unwrap_or_default()}),

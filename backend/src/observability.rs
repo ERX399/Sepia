@@ -697,8 +697,16 @@ impl Store {
         // In-flight parents are kept: deleting one would cascade to its open
         // realtime session and frames.
         let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, created_at FROM requests WHERE created_at < ? AND status NOT IN ('pending', 'routing') ORDER BY created_at LIMIT 100",
+            "SELECT id, created_at FROM requests
+             WHERE created_at < ? AND status NOT IN ('pending', 'routing')
+               AND NOT EXISTS (
+                   SELECT 1 FROM realtime_sessions s
+                   WHERE s.request_id = requests.id
+                     AND (s.ended_at IS NULL OR s.ended_at >= ?)
+               )
+             ORDER BY created_at LIMIT 100",
         )
+        .bind(cutoff)
         .bind(cutoff)
         .fetch_all(&mut tx)
         .await
@@ -728,6 +736,43 @@ impl Store {
         remember_dirty_hours(&mut tx, self.pool.kind(), hours).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(affected)
+    }
+
+    /// Removes ended sessions and their event previews using the configured
+    /// request-history window. Active sessions are retained; 0 means forever.
+    pub async fn prune_realtime_sessions(
+        &self,
+        days: u64,
+        follow_setting: bool,
+    ) -> Result<u64, String> {
+        let mut days = days;
+        let mut deleted = 0;
+        while days != 0 {
+            let cutoff = (Utc::now() - chrono::Duration::days(days as i64)).to_rfc3339();
+            let affected = sqlx::query(
+                "DELETE FROM realtime_sessions WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id FROM realtime_sessions
+                        WHERE ended_at IS NOT NULL AND ended_at < ?
+                        ORDER BY ended_at LIMIT 100
+                    ) AS expired_sessions
+                )",
+            )
+            .bind(&cutoff)
+            .execute(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?
+            .rows_affected();
+            deleted += affected;
+            if affected < 100 {
+                return Ok(deleted);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            if follow_setting {
+                days = self.retention_days().await?;
+            }
+        }
+        Ok(deleted)
     }
 
     async fn retention_days(&self) -> Result<u64, String> {
@@ -860,8 +905,11 @@ impl Store {
         }
         let _slot = SweepSlot(self.retention_running.clone());
         let days = self.retention_days().await?;
-        let mut deleted = self.prune_requests_with(days, true).await?;
-        // The retention window may have changed during the request batches.
+        let mut deleted = self.prune_realtime_sessions(days, true).await?;
+        // Request cleanup can cascade to realtime sessions. Keep requests with
+        // active or still-retained sessions even when they started earlier.
+        let request_days = self.retention_days().await?;
+        deleted += self.prune_requests_with(request_days, true).await?;
         let audit_days = self.retention_days().await?;
         deleted += self.prune_mcp_audit(audit_days, true).await?;
         if deleted > 0 {

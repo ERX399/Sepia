@@ -391,6 +391,8 @@ fn start_background(state: &AppState) {
     sepia_gateway::deletion::resume(state.clone());
     let store = state.store.clone();
     let events = state.events.clone();
+    // Realtime event previews follow body_retention_days; 0 means the
+    // sessions and previews are retained forever.
     tokio::spawn(async move {
         loop {
             if let Err(message) = store.enforce_retention(&events).await {

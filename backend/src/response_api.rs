@@ -651,7 +651,10 @@ pub async fn list_conversation_items(
             Json(json!({"object":"list","data":data,"has_more":has_more,"first_id":first_id,"last_id":last_id})).into_response()
         }
         Ok(None) => error(StatusCode::NOT_FOUND, "conversation not found"),
-        Err(message) if message == crate::response_store::AMBIGUOUS_CONVERSATION_ITEM => {
+        Err(message)
+            if message == crate::response_store::AMBIGUOUS_CONVERSATION_ITEM
+                || message == crate::response_store::INVALID_CONVERSATION_ITEM_CURSOR =>
+        {
             error(StatusCode::BAD_REQUEST, message)
         }
         Err(_) => error(

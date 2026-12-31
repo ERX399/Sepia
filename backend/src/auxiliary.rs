@@ -1602,6 +1602,8 @@ async fn forward_inner(
                         continue 'addresses;
                     }
                     if prepared.task_kind.is_none()
+                        && status != StatusCode::NO_CONTENT
+                        && status != StatusCode::RESET_CONTENT
                         && !content_type
                             .as_deref()
                             .is_some_and(|kind| kind.contains("json") || kind.starts_with("text/"))
@@ -1611,7 +1613,7 @@ async fn forward_inner(
                             .set_request_details(&request_id, request_first_byte_ms, 0, 0, 0)
                             .await;
                         return stream_binary_response(
-                            StatusCode::OK,
+                            status,
                             content_type.as_deref(),
                             response,
                             _inflight,
@@ -1865,7 +1867,7 @@ async fn forward_inner(
                     if let Some(binding_guard) = binding_guard.as_mut() {
                         binding_guard.keep();
                     }
-                    let mut response = passthrough(StatusCode::OK, content_type.as_deref(), bytes);
+                    let mut response = passthrough(status, content_type.as_deref(), bytes);
                     if kept_after_failure {
                         response.headers_mut().insert(
                             "x-should-retry",

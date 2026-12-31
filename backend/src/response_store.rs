@@ -96,6 +96,8 @@ fn failed_orphan_response_json(
     .map_err(|error| error.to_string())
 }
 
+/// An item cursor must resolve to one row in the requested conversation.
+pub(crate) const INVALID_CONVERSATION_ITEM_CURSOR: &str = "invalid conversation item cursor";
 /// Stored identifiers that are shared by historical rows cannot address a
 /// single public item; callers must report them instead of guessing a row.
 pub(crate) const AMBIGUOUS_CONVERSATION_ITEM: &str = "conversation item id is ambiguous";
@@ -781,9 +783,11 @@ impl super::Store {
             return Ok(None);
         };
         let after_position = match after {
-            Some(after) => {
-                resolve_conversation_item_id(&identities, after)?.map(|identity| identity.position)
-            }
+            Some(after) => Some(
+                resolve_conversation_item_id(&identities, after)?
+                    .ok_or_else(|| INVALID_CONVERSATION_ITEM_CURSOR.to_string())?
+                    .position,
+            ),
             None => None,
         };
         Ok(Some(

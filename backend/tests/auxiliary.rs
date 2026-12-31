@@ -231,6 +231,103 @@ async fn default_route(store: &Store, candidates: Vec<(i64, String)>) {
         .unwrap();
 }
 
+async fn forward_status_case(
+    path: &'static str,
+    model: &'static str,
+    status: axum::http::StatusCode,
+    content_type: Option<&'static str>,
+    body: Vec<u8>,
+) -> (reqwest::StatusCode, Option<String>, bytes::Bytes) {
+    let upstream = serve(Router::new().fallback(move || {
+        let body = body.clone();
+        async move {
+            let mut response = axum::http::Response::builder().status(status);
+            if let Some(content_type) = content_type {
+                response = response.header(axum::http::header::CONTENT_TYPE, content_type);
+            }
+            response.body(axum::body::Body::from(body)).unwrap()
+        }
+    }))
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("status.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "status-upstream".into(),
+                protocol: ProviderProtocol::OpenAI,
+                endpoint: format!("http://{upstream}/v1"),
+                models: vec![model.into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "good-key",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap();
+    default_route(&store, vec![(provider.id, model.into())]).await;
+    let client_key = client_key(&store, vec!["*".into()]).await;
+    let address = serve(app(AppState::for_testing(store).await)).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://{address}/v1/{path}"))
+        .bearer_auth(client_key)
+        .json(&json!({"model":model,"input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    (status, content_type, response.bytes().await.unwrap())
+}
+
+#[tokio::test]
+async fn auxiliary_success_responses_preserve_upstream_status_codes() {
+    for (status, body) in [
+        (
+            axum::http::StatusCode::CREATED,
+            br#"{"created":1}"#.to_vec(),
+        ),
+        (
+            axum::http::StatusCode::ACCEPTED,
+            br#"{"queued":true}"#.to_vec(),
+        ),
+        (axum::http::StatusCode::NO_CONTENT, Vec::new()),
+        (axum::http::StatusCode::RESET_CONTENT, Vec::new()),
+    ] {
+        let (actual, _, bytes) = forward_status_case(
+            "embeddings",
+            "status-model",
+            status,
+            Some("application/json"),
+            body.clone(),
+        )
+        .await;
+        assert_eq!(actual, status);
+        assert_eq!(bytes.as_ref(), body.as_slice());
+    }
+
+    let (actual, content_type, bytes) = forward_status_case(
+        "audio/speech",
+        "speech-model",
+        axum::http::StatusCode::ACCEPTED,
+        Some("application/octet-stream"),
+        vec![1, 2, 3],
+    )
+    .await;
+    assert_eq!(actual, axum::http::StatusCode::ACCEPTED);
+    assert_eq!(content_type.as_deref(), Some("application/octet-stream"));
+    assert_eq!(bytes.as_ref(), &[1, 2, 3]);
+}
+
 #[tokio::test]
 async fn embeddings_passthrough_records_usage_and_bodies() {
     let (upstream, hits) = upstream().await;
