@@ -145,6 +145,14 @@ impl Store {
             .collect()
     }
     pub async fn set_group(&self, id: &str, name: &str, description: &str) -> Result<(), String> {
+        self.upsert_channel_group(id, name, Some(description)).await
+    }
+    pub(crate) async fn upsert_channel_group(
+        &self,
+        id: &str,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<(), String> {
         let id = id.trim();
         if id.is_empty() {
             return Err("channel group id required".into());
@@ -153,14 +161,27 @@ impl Store {
         if name.is_empty() {
             return Err("channel group name required".into());
         }
-        let description = description.trim();
+        let description = description.map(str::trim);
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(|e| e.to_string())?;
         Self::ensure_unique_channel_group_name_tx(&mut tx, id, name).await?;
-        sqlx::query("INSERT INTO channel_groups (id, name, description) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, description = excluded.description").bind(id).bind(name).bind(description).execute(&mut tx).await.map_err(|e| e.to_string())?;
+        // An omitted description defaults to empty only on insert. On conflict
+        // keep the value at write time, including a concurrent writer's edit.
+        sqlx::query(
+            "INSERT INTO channel_groups (id, name, description) VALUES (?, ?, ?) \
+             ON CONFLICT(id) DO UPDATE SET name = excluded.name, \
+             description = COALESCE(?, channel_groups.description)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(description.unwrap_or_default())
+        .bind(description)
+        .execute(&mut tx)
+        .await
+        .map_err(|e| e.to_string())?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(())
     }
@@ -391,13 +412,23 @@ impl Store {
         description: &str,
         members: &[String],
     ) -> Result<ModelGroup, String> {
+        self.patch_model_group(id, name, Some(description), members)
+            .await
+    }
+    pub(crate) async fn patch_model_group(
+        &self,
+        id: i64,
+        name: &str,
+        description: Option<&str>,
+        members: &[String],
+    ) -> Result<ModelGroup, String> {
         if id == ALL_ROUTES_GROUP_ID {
             return Err("built-in model group cannot be edited".into());
         }
         Self::validate_model_group(name, members)?;
-        let result = sqlx::query("UPDATE model_groups SET name = ?, description = ?, members = ?, updated_at = datetime('now') WHERE id = ?")
+        let result = sqlx::query("UPDATE model_groups SET name = ?, description = COALESCE(?, description), members = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(name.trim())
-            .bind(description.trim())
+            .bind(description.map(str::trim))
             .bind(serde_json::to_string(members).map_err(|e| e.to_string())?)
             .bind(id)
             .execute(&self.pool)
