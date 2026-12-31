@@ -351,7 +351,7 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   // Follows a job: a running one keeps being read, one that already ended is reported now.
   const trackModelSync = (job: ModelSyncJob) => {
     setModelSyncJob(job)
-    const running = job.phase === 'running'
+    const running = job.phase === 'running' || job.phase === 'writing'
     if (!running) void settleModelSyncRef.current(job)
     return running
   }
@@ -381,7 +381,8 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
       setModelSyncBusy(false)
     }
   }
-  const syncRunning = modelSyncJob !== null && modelSyncJob.phase === 'running'
+  const syncRunning = modelSyncJob !== null && (modelSyncJob.phase === 'running' || modelSyncJob.phase === 'writing')
+  const syncCanCancel = modelSyncJob?.phase === 'running'
   const syncProviderId = modelSyncJob?.providerId ?? null
   useEffect(() => {
     // Pause during DELETE so a conflict resumes with a fresh status read.
@@ -831,7 +832,7 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
               <button type="button" className="button secondary" disabled={modelSyncBusy || busy || syncRunning} onClick={() => { void syncModelsNow() }}>
                 <RefreshCw className={modelSyncBusy || syncRunning ? 'spin' : ''} size={13} />{t('providerModelSyncNow')}
               </button>
-              {syncRunning && (
+              {syncCanCancel && (
                 <button type="button" className="button secondary" disabled={modelSyncBusy} onClick={() => { void cancelModelSync() }}>
                   {t('providerModelSyncCancel')}
                 </button>
