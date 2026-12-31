@@ -275,6 +275,55 @@ async fn postgres_backend_contract_when_test_server_configured() {
     run_remote_contract(DatabaseKind::Postgres, "PostgreSQL", &base_url).await;
 }
 
+#[tokio::test]
+async fn postgres_mcp_audit_key_cleanup() {
+    let Some(base_url) = configured_test_server(POSTGRES_URL, DatabaseKind::Postgres) else {
+        return;
+    };
+    let isolated = IsolatedDatabase::create(DatabaseKind::Postgres, &base_url)
+        .await
+        .unwrap();
+    let url = isolated.url();
+    let outcome = tokio::spawn(async move {
+        let store = Store::connect_url(&url).await.unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        let indexed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_index i
+             JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+             WHERE i.indrelid = 'mcp_audit'::regclass AND a.attname = 'client_key_id'
+             AND i.indisvalid AND i.indpred IS NULL)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(indexed, "missing index on mcp_audit(client_key_id)");
+        let key = sqlx::query_scalar::<_, i64>(
+            "INSERT INTO client_keys (token_hash,name,models,token_limit,max_amount_micros,rpm,tpm)
+             VALUES ('test','audit','[]',0,0,0,0) RETURNING id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO mcp_audit (client_key_id,key_name,tool,ok,created_at)
+             VALUES ($1,'audit','test',TRUE,'2026-01-01')",
+        )
+        .bind(key)
+        .execute(&pool)
+        .await
+        .unwrap();
+        assert!(store.finish_delete_client_key(key).await.unwrap());
+        let detached: Option<i64> = sqlx::query_scalar("SELECT client_key_id FROM mcp_audit")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(detached, None);
+    })
+    .await;
+    isolated.teardown().await;
+    report(outcome);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mysql_backend_contract_when_test_server_configured() {
     let Some(base_url) = configured_test_server(MYSQL_URL, DatabaseKind::MySql) else {
