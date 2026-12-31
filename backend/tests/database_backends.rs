@@ -897,6 +897,73 @@ async fn backend_contract(backend: Backend) {
         .await
         .unwrap()
         .expect("the plaintext client token must authenticate");
+    // The key panel's per-model limits read their counters on every engine:
+    // a limit named by a listed route slug appears with the given minute's
+    // counters; a configured limit the key cannot call is not disclosed.
+    let quota_policy = sepia_gateway::policy::ClientPolicy {
+        ip_whitelist: Vec::new(),
+        model_quotas: [
+            (
+                "scoped-route".to_string(),
+                sepia_gateway::policy::ModelQuota { rpm: 2, tpm: 0 },
+            ),
+            (
+                "outside-scope".to_string(),
+                sepia_gateway::policy::ModelQuota { rpm: 9, tpm: 9 },
+            ),
+        ]
+        .into_iter()
+        .collect(),
+        allowed_groups: Vec::new(),
+        excluded_providers: Vec::new(),
+        model_groups: Vec::new(),
+    };
+    let quota_now = chrono::Utc::now();
+    install_drivers();
+    let marks = backend.marks(5);
+    let side = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&backend.url())
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "INSERT INTO quota_model_usage (client_key_id, model, period, requests, tokens) VALUES ({}, {}, {}, {}, {})",
+        marks[0], marks[1], marks[2], marks[3], marks[4]
+    ))
+    .bind(authenticated.id)
+    .bind("scoped-route")
+    .bind(quota_now.format("%Y%m%d%H%M").to_string())
+    .bind(3_i64)
+    .bind(45_i64)
+    .execute(&side)
+    .await
+    .unwrap();
+    side.close().await;
+    let model_limits = store
+        .key_panel_model_quotas(
+            &authenticated,
+            &quota_policy,
+            &["scoped-route".to_string()],
+            quota_now,
+        )
+        .await
+        .expect("the per-model limits read must work on this engine");
+    assert_eq!(
+        model_limits,
+        vec![json!({"model": "scoped-route", "rpm": 2, "tpm": 0, "rpm_used": 3, "tpm_used": 45})],
+        "{model_limits:?}"
+    );
+    let quiet = store
+        .key_panel_model_quotas(
+            &authenticated,
+            &quota_policy,
+            &["scoped-route".to_string()],
+            quota_now - chrono::Duration::minutes(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(quiet[0]["rpm_used"], 0);
+    assert_eq!(quiet[0]["tpm_used"], 0);
     assert_eq!(authenticated.id, client.id);
     let stored_client = store
         .client_keys()
@@ -1683,6 +1750,24 @@ async fn backend_contract(backend: Backend) {
         Some(expected),
         "{analytics}"
     );
+
+    // The configuration snapshot a primary hands to its replicas is read in
+    // one read-only transaction on every engine: it holds the addresses and
+    // keys the contract created.
+    let snapshot = store
+        .config_snapshot(&keys)
+        .await
+        .expect("the configuration snapshot must read on this engine");
+    let rows_of = |name: &str| {
+        snapshot
+            .tables
+            .iter()
+            .find(|table| table.name == name)
+            .map(|table| table.rows.len())
+    };
+    assert_eq!(rows_of("provider_endpoints"), Some(1));
+    assert_eq!(rows_of("provider_keys"), Some(2));
+    assert_eq!(rows_of("routes"), Some(1));
 
     store.clear_requests(None, false).await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());
