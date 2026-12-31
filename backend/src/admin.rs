@@ -727,7 +727,8 @@ async fn site_value(state: &AppState, session: &AdminSession) -> Result<Value, S
     let (mut online, mut behind, mut outdated) = (0, 0, 0);
     let mut described = Vec::with_capacity(pairings.len());
     for pairing in &pairings {
-        let is_online = crate::replication::presence(pairing.last_seen_at.as_deref(), now) == "online";
+        let is_online =
+            crate::replication::presence(pairing.last_seen_at.as_deref(), now) == "online";
         let is_behind = pairing
             .sync_version
             .is_none_or(|version| version < config_version);

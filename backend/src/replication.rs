@@ -612,7 +612,10 @@ impl Store {
     /// The primary answered this replica's manifest read: the link is alive
     /// and a sync problem recorded earlier is over. `primary_version` is the
     /// build the primary announced.
-    pub async fn record_replica_contact(&self, primary_version: Option<&str>) -> Result<(), String> {
+    pub async fn record_replica_contact(
+        &self,
+        primary_version: Option<&str>,
+    ) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
         sqlx::query(
             "UPDATE site_replication SET last_contact_at = ?, primary_version = ?, last_sync_error = NULL, \
@@ -1718,10 +1721,16 @@ const REPLICA_VERSION_HEADER: &str = "x-sepia-replica-version";
 const REPLICA_SYNC_VERSION_HEADER: &str = "x-sepia-replica-sync-version";
 const MAX_VERSION_LENGTH: usize = 64;
 
-fn replica_headers(request: reqwest::RequestBuilder, link: &ReplicaLink) -> reqwest::RequestBuilder {
+fn replica_headers(
+    request: reqwest::RequestBuilder,
+    link: &ReplicaLink,
+) -> reqwest::RequestBuilder {
     request
         .header(REPLICA_VERSION_HEADER, crate::self_update::CURRENT_VERSION)
-        .header(REPLICA_SYNC_VERSION_HEADER, link.last_sync_version.to_string())
+        .header(
+            REPLICA_SYNC_VERSION_HEADER,
+            link.last_sync_version.to_string(),
+        )
 }
 
 fn authorized(url: &str, token: &str, link: Option<&ReplicaLink>) -> reqwest::RequestBuilder {
@@ -1737,9 +1746,7 @@ fn authorized(url: &str, token: &str, link: Option<&ReplicaLink>) -> reqwest::Re
 /// What a replica announced in its request headers, if anything: a build
 /// name of at most [`MAX_VERSION_LENGTH`] characters and an applied
 /// configuration version. Both come from a paired replica.
-fn replica_announcement(
-    headers: &axum::http::HeaderMap,
-) -> (Option<String>, Option<i64>) {
+fn replica_announcement(headers: &axum::http::HeaderMap) -> (Option<String>, Option<i64>) {
     let version = headers
         .get(REPLICA_VERSION_HEADER)
         .and_then(|value| value.to_str().ok())
@@ -1797,11 +1804,15 @@ async fn fetch_manifest(
     token: &str,
     link: Option<&ReplicaLink>,
 ) -> Result<Manifest, SyncFailure> {
-    let response = authorized(&format!("{primary_url}/api/v1/replica/manifest"), token, link)
-        .timeout(MANIFEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|error| SyncFailure::from_transport(&error))?;
+    let response = authorized(
+        &format!("{primary_url}/api/v1/replica/manifest"),
+        token,
+        link,
+    )
+    .timeout(MANIFEST_TIMEOUT)
+    .send()
+    .await
+    .map_err(|error| SyncFailure::from_transport(&error))?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(SyncFailure::from_status(status));
@@ -1815,11 +1826,15 @@ async fn fetch_snapshot(
     token: &str,
     link: Option<&ReplicaLink>,
 ) -> Result<ConfigSnapshot, SyncFailure> {
-    let response = authorized(&format!("{primary_url}/api/v1/replica/snapshot"), token, link)
-        .timeout(SNAPSHOT_TIMEOUT)
-        .send()
-        .await
-        .map_err(|error| SyncFailure::from_transport(&error))?;
+    let response = authorized(
+        &format!("{primary_url}/api/v1/replica/snapshot"),
+        token,
+        link,
+    )
+    .timeout(SNAPSHOT_TIMEOUT)
+    .send()
+    .await
+    .map_err(|error| SyncFailure::from_transport(&error))?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(SyncFailure::from_status(status));
@@ -2304,11 +2319,11 @@ async fn send_backfill(
             .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")),
         link,
     )
-        .timeout(SNAPSHOT_TIMEOUT)
-        .json(batch)
-        .send()
-        .await
-        .map_err(|error| SyncFailure::from_transport(&error))?;
+    .timeout(SNAPSHOT_TIMEOUT)
+    .json(batch)
+    .send()
+    .await
+    .map_err(|error| SyncFailure::from_transport(&error))?;
     let status = response.status().as_u16();
     if status != 200 {
         return Err(SyncFailure::from_status(status));
@@ -2441,7 +2456,12 @@ async fn replica_access(
             let (replica_version, sync_version) = replica_announcement(headers);
             if let Err(error) = state
                 .store
-                .touch_pairing(id, &ip.to_string(), replica_version.as_deref(), sync_version)
+                .touch_pairing(
+                    id,
+                    &ip.to_string(),
+                    replica_version.as_deref(),
+                    sync_version,
+                )
                 .await
             {
                 eprintln!("pairing last-seen update failed: {error}");
@@ -2751,11 +2771,13 @@ mod tests {
         )
         .await;
 
-        let manifest =
-            tokio::time::timeout(Duration::from_secs(3), fetch_manifest(&base, "test-token", None))
-                .await
-                .expect("manifest response reader timed out")
-                .unwrap_or_else(|error| panic!("manifest sync failed: {error:?}"));
+        let manifest = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_manifest(&base, "test-token", None),
+        )
+        .await
+        .expect("manifest response reader timed out")
+        .unwrap_or_else(|error| panic!("manifest sync failed: {error:?}"));
         assert_eq!(manifest.version, 7);
         assert_eq!(manifest.pairing_id, 3);
         server.abort();

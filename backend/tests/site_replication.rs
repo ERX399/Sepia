@@ -324,10 +324,12 @@ async fn replica_mirrors_primary_configuration_and_serves_with_its_own_key() {
     let pairing = &primary_site["pairings"][0];
     assert_eq!(pairing["name"], "office");
     assert_eq!(pairing["online"], true, "{pairing}");
-    assert_eq!(pairing["replica_version"], sepia_gateway::self_update::CURRENT_VERSION);
     assert_eq!(
-        pairing["sync_version"],
-        primary_site["config_version"],
+        pairing["replica_version"],
+        sepia_gateway::self_update::CURRENT_VERSION
+    );
+    assert_eq!(
+        pairing["sync_version"], primary_site["config_version"],
         "{pairing}"
     );
     assert!(!pairing["last_seen_at"].is_null());

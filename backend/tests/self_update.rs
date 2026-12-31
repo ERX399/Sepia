@@ -366,9 +366,10 @@ async fn stage_release_verifies_checksum_and_stages_binary_and_frontend() {
 /// A route that answers nothing (a dead accelerator): the official URL
 /// behind it must still carry the download.
 async fn dead_route_server() -> SocketAddr {
-    serve(Router::new().fallback(|| async {
-        (axum::http::StatusCode::BAD_GATEWAY, "mirror is down")
-    }))
+    serve(
+        Router::new()
+            .fallback(|| async { (axum::http::StatusCode::BAD_GATEWAY, "mirror is down") }),
+    )
     .await
 }
 
@@ -426,16 +427,32 @@ async fn mirror_probe_measures_every_route_of_the_newest_release() {
         .unwrap();
     let results = body["results"].as_array().unwrap();
     // The two built-in accelerators (unreachable here) plus the official URL.
-    assert_eq!(results.len(), self_update::BUILTIN_MIRRORS.len() + 1, "{body}");
+    assert_eq!(
+        results.len(),
+        self_update::BUILTIN_MIRRORS.len() + 1,
+        "{body}"
+    );
     let official = results
         .iter()
         .find(|probe| probe["mirror"].is_null())
         .expect("the official route is always probed");
-    assert_eq!(official["url"], format!("http://{source_address}/download/{}", package_prefix(&version)) + ".tar.gz");
-    assert!(official["bytes_per_second"].as_f64().unwrap() > 0.0, "{official}");
+    assert_eq!(
+        official["url"],
+        format!(
+            "http://{source_address}/download/{}",
+            package_prefix(&version)
+        ) + ".tar.gz"
+    );
+    assert!(
+        official["bytes_per_second"].as_f64().unwrap() > 0.0,
+        "{official}"
+    );
     assert!(official["error"].is_null(), "{official}");
     // An accelerator route that did not answer reports why, without a rate.
-    let mirrored = results.iter().find(|probe| !probe["mirror"].is_null()).unwrap();
+    let mirrored = results
+        .iter()
+        .find(|probe| !probe["mirror"].is_null())
+        .unwrap();
     assert!(mirrored["error"].as_str().is_some(), "{mirrored}");
     assert!(mirrored["bytes_per_second"].is_null(), "{mirrored}");
     // A failing or missing source is reported, never a 500.
@@ -486,10 +503,11 @@ async fn stage_release_rejects_a_checksum_mismatch_without_staging() {
     let parsed = self_update::parse_release(&release.body(&base)).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let client = reqwest::Client::new();
-    let error = self_update::stage_release(&client, directory.path(), &parsed, &Default::default(), &[])
-        .await
-        .0
-        .unwrap_err();
+    let error =
+        self_update::stage_release(&client, directory.path(), &parsed, &Default::default(), &[])
+            .await
+            .0
+            .unwrap_err();
     assert!(error.contains("SHA256 mismatch"), "{error}");
     assert!(read_marker(directory.path()).is_none());
     assert!(!staged_binary_path(directory.path(), &version).exists());
@@ -531,10 +549,11 @@ async fn staging_the_same_version_again_preserves_the_complete_previous_update()
     let incomplete_address = mock_release_server(incomplete.clone()).await;
     let base = format!("http://{incomplete_address}");
     let parsed = self_update::parse_release(&incomplete.body(&base)).unwrap();
-    let error = self_update::stage_release(&client, directory.path(), &parsed, &Default::default(), &[])
-        .await
-        .0
-        .unwrap_err();
+    let error =
+        self_update::stage_release(&client, directory.path(), &parsed, &Default::default(), &[])
+            .await
+            .0
+            .unwrap_err();
     assert!(error.contains("no frontend bundle"), "{error}");
     let unchanged_marker = read_marker(directory.path()).unwrap();
     assert_eq!(unchanged_marker.directory, first_marker.directory);
@@ -1071,7 +1090,8 @@ async fn stage_release_keeps_a_reached_checksum_over_a_neutral_archive_verdict()
         .build()
         .unwrap();
     let (result, health) =
-        self_update::stage_release(&client, directory.path(), &parsed, &Default::default(), &[]).await;
+        self_update::stage_release(&client, directory.path(), &parsed, &Default::default(), &[])
+            .await;
     assert!(result.is_err(), "the stalled archive must fail staging");
     assert_eq!(
         health,
