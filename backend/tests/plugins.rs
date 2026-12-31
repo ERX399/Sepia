@@ -1008,16 +1008,27 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
     )
     .await;
     assert_eq!(disabled_upgrade.status, 202, "{disabled_upgrade:?}");
-    assert_eq!(disabled_upgrade.job["phase"], "done", "{disabled_upgrade:?}");
+    assert_eq!(
+        disabled_upgrade.job["phase"], "done",
+        "{disabled_upgrade:?}"
+    );
     let disabled_record = store.plugin("echo").await.unwrap().unwrap();
     assert_eq!(disabled_record.version, "2.5.0");
     assert_eq!(
-        store.plugin_kv_get("echo", "migrated").await.unwrap().as_deref(),
+        store
+            .plugin_kv_get("echo", "migrated")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("new-value"),
         "disabled upgrades still invoke plugin.migrate"
     );
     assert_eq!(
-        store.plugin_kv_get("echo", "legacy").await.unwrap().as_deref(),
+        store
+            .plugin_kv_get("echo", "legacy")
+            .await
+            .unwrap()
+            .as_deref(),
         Some("old-value")
     );
     assert!(!disabled_record.enabled);

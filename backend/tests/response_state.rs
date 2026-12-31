@@ -917,13 +917,18 @@ async fn duplicate_conversation_item_ids_resolve_to_one_public_position() {
     assert_ne!(foreign["id"], id);
     let newest_id = newest[0]["id"].as_str().unwrap();
     let invalid = reqwest::Client::new()
-        .get(format!("http://{_address}/v1/conversations/{id}/items?after=missing-cursor"))
+        .get(format!(
+            "http://{_address}/v1/conversations/{id}/items?after=missing-cursor"
+        ))
         .bearer_auth(_key)
         .send()
         .await
         .unwrap();
     assert_eq!(invalid.status(), 400);
-    assert_eq!(invalid.json::<Value>().await.unwrap()["error"]["message"], "invalid conversation item cursor");
+    assert_eq!(
+        invalid.json::<Value>().await.unwrap()["error"]["message"],
+        "invalid conversation item cursor"
+    );
     assert_ne!(newest_id, "duplicate");
     let older = store
         .conversation_items(1, id, 1, true, Some(newest_id))

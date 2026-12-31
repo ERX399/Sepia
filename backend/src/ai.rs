@@ -996,8 +996,16 @@ fn ai_service_error_message(body: &Value) -> String {
                     .map(str::to_owned)
             })
         })
-        .or_else(|| body.get("message").and_then(Value::as_str).map(str::to_owned))
-        .or_else(|| body.get("detail").and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| {
+            body.get("message")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            body.get("detail")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_default()
 }
 

@@ -292,8 +292,14 @@ async fn forward_status_case(
 #[tokio::test]
 async fn auxiliary_success_responses_preserve_upstream_status_codes() {
     for (status, body) in [
-        (axum::http::StatusCode::CREATED, br#"{"created":1}"#.to_vec()),
-        (axum::http::StatusCode::ACCEPTED, br#"{"queued":true}"#.to_vec()),
+        (
+            axum::http::StatusCode::CREATED,
+            br#"{"created":1}"#.to_vec(),
+        ),
+        (
+            axum::http::StatusCode::ACCEPTED,
+            br#"{"queued":true}"#.to_vec(),
+        ),
         (axum::http::StatusCode::NO_CONTENT, Vec::new()),
         (axum::http::StatusCode::RESET_CONTENT, Vec::new()),
     ] {
