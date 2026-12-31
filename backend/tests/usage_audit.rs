@@ -182,6 +182,7 @@ async fn usage_endpoint_passes_the_store_shape_through() {
             provider_id: Some(provider.id),
             provider_key_id: None,
             model: "demo-model",
+            protocol: None,
             status: "success",
             error: None,
             input_tokens: 100,
@@ -878,6 +879,7 @@ async fn live_usage_merges_empty_stored_models_with_the_resolved_model() {
                 provider_id: Some(provider.id),
                 provider_key_id: None,
                 model: "resolved-x",
+                protocol: None,
                 status: "success",
                 error: None,
                 input_tokens: 10,
@@ -1015,6 +1017,7 @@ async fn seed_success(
             provider_id: Some(provider_id),
             provider_key_id: None,
             model: served,
+            protocol: None,
             status: "success",
             error: None,
             input_tokens: input,
@@ -1327,7 +1330,7 @@ async fn upstream_model_grouping_and_key_filter_scope_every_aggregate() {
     assert_eq!(rows[0]["client_key_id"], alice.id);
     assert_eq!(rows[0]["requests"], 1);
     // Unknown key = 404, malformed = 400, on every filtered endpoint.
-    for endpoint in ["analytics", "usage", "usage/series", "requests"] {
+    for endpoint in ["analytics", "usage", "usage/series"] {
         let missing = get_as(
             &client,
             format!("{base}/api/v1/{endpoint}?key_id=999999"),
@@ -1565,6 +1568,7 @@ async fn usage_routing_lists_attempt_chains_and_cooldowns() {
                 provider_id: Some(provider_id),
                 provider_key_id: Some(provider_id * 10),
                 model: "m",
+                protocol: None,
                 status,
                 error,
                 input_tokens: 10,
@@ -1795,6 +1799,7 @@ async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
             provider_id: Some(provider),
             provider_key_id: Some(1),
             model: "m",
+            protocol: None,
             status: "retry",
             error: Some("upstream HTTP 500 (chat)"),
             input_tokens: 0,
@@ -1809,6 +1814,7 @@ async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
             provider_id: None,
             provider_key_id: None,
             model: "m",
+            protocol: None,
             status: "failed",
             error: Some(
                 "attempt budget exhausted: 1 of 1 attempts used; 1 candidate(s) were not tried",
@@ -1835,6 +1841,7 @@ async fn deleted_provider_keeps_its_usage_without_counting_diagnostics() {
             provider_id: None,
             provider_key_id: None,
             model: "m",
+            protocol: None,
             status: "failed",
             error: Some(
                 "attempt budget exhausted: 0 of 0 attempts used; 1 candidate(s) were not tried",
@@ -2458,6 +2465,7 @@ async fn request_provider_filter_can_include_attempted_providers() {
                     provider_id: Some(tried),
                     provider_key_id: None,
                     model: "m",
+                    protocol: None,
                     status: "retry",
                     error: Some("upstream HTTP 500 (chat)"),
                     input_tokens: 0,
@@ -2479,6 +2487,7 @@ async fn request_provider_filter_can_include_attempted_providers() {
                         provider_id: Some(provider),
                         provider_key_id: None,
                         model: "m",
+                        protocol: None,
                         status: "success",
                         error: None,
                         input_tokens: 1,
@@ -2528,4 +2537,102 @@ async fn request_provider_filter_can_include_attempted_providers() {
         expected.sort();
         assert_eq!(got, expected, "{query}");
     }
+}
+
+/// Key names are not unique (issue #26): `key_id` selects exactly one key's
+/// requests even when another key shares its name, stacks with the other
+/// filters, and rejects malformed or unknown ids like the analytics scope.
+#[tokio::test]
+async fn request_key_filter_separates_same_named_keys() {
+    let (base, client, store, _directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let first = store.create_client_key(key_input("ops")).await.unwrap();
+    let second = store.create_client_key(key_input("ops")).await.unwrap();
+    let first_success = store
+        .begin_request(first.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&first_success, "success", 1, 1, 5)
+        .await
+        .unwrap();
+    let first_failed = store
+        .begin_request(first.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&first_failed, "failed", 0, 0, 5)
+        .await
+        .unwrap();
+    let second_success = store
+        .begin_request(second.id, ProviderProtocol::OpenAI, "m")
+        .await
+        .unwrap();
+    store
+        .finish_request(&second_success, "success", 1, 1, 5)
+        .await
+        .unwrap();
+    // `key_id` alone enters the paginated branch; no page parameters needed.
+    for (query, expected) in [
+        (
+            format!("key_id={}", first.id),
+            vec![first_success.as_str(), first_failed.as_str()],
+        ),
+        (
+            format!("key_id={}", second.id),
+            vec![second_success.as_str()],
+        ),
+        (
+            format!("key_id={}&status=failed", first.id),
+            vec![first_failed.as_str()],
+        ),
+        (
+            format!("key_id={}&status=success", first.id),
+            vec![first_success.as_str()],
+        ),
+        // The name search matches BOTH same-named keys; the id filter wins.
+        (
+            format!("key_id={}&search=ops", second.id),
+            vec![second_success.as_str()],
+        ),
+    ] {
+        let page: Value = get_as(&client, format!("{base}/api/v1/requests?{query}"), &admin)
+            .await
+            .json()
+            .await
+            .unwrap();
+        let mut got: Vec<&str> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        got.sort();
+        let mut expected = expected;
+        expected.sort();
+        assert_eq!(got, expected, "{query}");
+    }
+    let malformed = get_as(
+        &client,
+        format!("{base}/api/v1/requests?key_id=abc"),
+        &admin,
+    )
+    .await;
+    assert_eq!(malformed.status(), 400);
+    assert_eq!(
+        malformed.json::<Value>().await.unwrap()["error"]["message"],
+        "key_id must be an integer"
+    );
+    let missing = get_as(
+        &client,
+        format!("{base}/api/v1/requests?key_id=999999"),
+        &admin,
+    )
+    .await;
+    assert_eq!(missing.status(), 404);
+    assert_eq!(
+        missing.json::<Value>().await.unwrap()["error"]["message"],
+        "client key not found"
+    );
 }

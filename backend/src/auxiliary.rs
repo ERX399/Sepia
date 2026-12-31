@@ -815,6 +815,8 @@ struct BinaryReply {
     provider_id: i64,
     provider_key_id: i64,
     model: String,
+    /// Wire id of the provider protocol the binary reply was forwarded with.
+    protocol: &'static str,
     first_byte_ms: i64,
     attempt_started: Instant,
 }
@@ -842,6 +844,7 @@ impl BinaryReply {
                 provider_id: Some(self.provider_id),
                 provider_key_id: Some(self.provider_key_id),
                 model: &self.model,
+                protocol: Some(self.protocol),
                 status,
                 error,
                 input_tokens: 0,
@@ -1455,6 +1458,9 @@ async fn forward_inner(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(
+                                        crate::relay::outbound_protocol(provider).as_str(),
+                                    ),
                                     status: if outcome_unknown { "failed" } else { "retry" },
                                     error: Some(if outcome_unknown {
                                         OUTCOME_UNKNOWN
@@ -1527,6 +1533,9 @@ async fn forward_inner(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(
+                                        crate::relay::outbound_protocol(provider).as_str(),
+                                    ),
                                     status: "failed",
                                     error: Some(&error),
                                     input_tokens: 0,
@@ -1557,6 +1566,7 @@ async fn forward_inner(
                                 provider_id: Some(provider.id),
                                 provider_key_id: Some(key_id),
                                 model,
+                                protocol: Some(crate::relay::outbound_protocol(provider).as_str()),
                                 status: if retry
                                     || rejected
                                     || endpoint_unsupported
@@ -1625,6 +1635,7 @@ async fn forward_inner(
                                 provider_id: provider.id,
                                 provider_key_id: key_id,
                                 model: model.to_string(),
+                                protocol: crate::relay::outbound_protocol(provider).as_str(),
                                 first_byte_ms,
                                 attempt_started,
                             },
@@ -1654,6 +1665,9 @@ async fn forward_inner(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(
+                                            crate::relay::outbound_protocol(provider).as_str(),
+                                        ),
                                         status: "failed",
                                         error: Some(reason),
                                         input_tokens: 0,
@@ -1688,6 +1702,9 @@ async fn forward_inner(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(
+                                        crate::relay::outbound_protocol(provider).as_str(),
+                                    ),
                                     status: "failed",
                                     error: Some(reason),
                                     input_tokens: 0,
@@ -1814,6 +1831,7 @@ async fn forward_inner(
                             provider_id: Some(provider.id),
                             provider_key_id: Some(key_id),
                             model,
+                            protocol: Some(crate::relay::outbound_protocol(provider).as_str()),
                             status: outcome,
                             error: local_failure.as_ref().map(|(_, message)| *message),
                             input_tokens,
@@ -1881,6 +1899,9 @@ async fn forward_inner(
         if max_attempts != 0 {
             break;
         }
+        if quota_error.is_some() {
+            break;
+        }
         if attempts_used > attempts_before_round {
             if !retryable_failure {
                 break;
@@ -1889,9 +1910,6 @@ async fn forward_inner(
             // an all-down upstream is not hammered.
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             continue;
-        }
-        if quota_error.is_some() {
-            break;
         }
         // No attempt ran: every key is cooling down. Wait for the earliest
         // cooldown to expire; without any cooldown the candidates are

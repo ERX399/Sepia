@@ -49,13 +49,13 @@ test('request key selection distinguishes duplicate names and scopes every page 
     modules: { '../components/LogPage': logPage },
   })
   const dropdown = label => all('Dropdown').find(item => item.label === label)
-  const keys = () => dropdown('dashFilterByKeys')
+  const keys = () => dropdown('clientKeys')
   const next = () => act(() => all('button').find(item => item['aria-label'] === 'nextPage').onClick())
   assert.ok(keys(), 'missing client key filter')
   assert.deepEqual(keys().options, [
     { value: '', label: 'dashAllKeys' },
-    { value: '11', label: '#11 demo' },
-    { value: '22', label: '#22 demo' },
+    { value: '11', label: 'demo (#11)' },
+    { value: '22', label: 'demo (#22)' },
   ])
   assert.equal(params.has('key_id'), false)
   await act(() => {

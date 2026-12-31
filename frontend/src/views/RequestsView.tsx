@@ -3,6 +3,7 @@ import {
   Bot,
   ChevronRight,
   Filter,
+  KeyRound,
   RefreshCw,
   Search,
   X,
@@ -25,7 +26,9 @@ import { resolveThemeMode, systemPrefersLight } from '../theme'
 import { useLogPage } from '../components/LogPage'
 import { RequestLogCards } from '../components/RequestLogCards'
 import { groupUnsuccessfulRequests, requestEntries, type RequestGroup } from '../request-groups'
+import { keyFilterOptions } from '../request-key-filter'
 import { formatCount } from '../usage'
+import { endpointMeta } from '../request-protocol'
 
 export function RequestsTable({
   compact = false,
@@ -70,6 +73,7 @@ export function RequestsTable({
             const active = isActiveStatus(row.status)
             const progress = active ? live?.get(row.id) : undefined
             const elapsed = active && nowMs !== undefined ? elapsedSeconds(row.createdAt, nowMs) : null
+            const served = row.servedProtocol ? endpointMeta[row.servedProtocol] : undefined
             return (
               <tr
                 key={row.id}
@@ -90,6 +94,11 @@ export function RequestsTable({
                 </td>
                 <td data-label={t('provider')}>
                   <ProviderCell name={row.provider} />
+                  {served && row.provider !== '—' && (
+                    <small className="muted" style={{ display: 'block', marginTop: 2, fontSize: 11.5 }} title={t('servedProtocolHint')}>
+                      {t(served.label)}
+                    </small>
+                  )}
                 </td>
                 {!compact && (
                   <td className="request-key" data-label={t('apiKey')}>
@@ -141,8 +150,10 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   const t = useTranslation()
   const [query, setQuery] = useState('')
   const [provider, setProvider] = useState('')
-  const [keyId, setKeyId] = useState('')
   const [status, setStatus] = useState('')
+  // Exact client-key id (issue #26): names are not unique, so same-named
+  // keys are told apart by their masked hint or #id in the options.
+  const [keyId, setKeyId] = useState('')
   // A provider filter normally matches the provider that finally served a
   // request; with this on it also matches requests that merely tried it
   // (failed legs included), which is how a failing channel is found (#25).
@@ -153,6 +164,14 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
       ...(provider && attempted ? { provider_attempted: '1' } : {}),
     }, workspaceRequests,
   )
+  // A deleted key must not leave the page on a 404 filter (same reset as
+  // the Overview key scope).
+  useEffect(() => {
+    if (keyId && !clientKeys.some((key) => String(key.id) === keyId)) {
+      setKeyId('')
+      setPage(1)
+    }
+  }, [keyId, clientKeys, setPage])
   const rows = useMemo(() => result?.items.map(mapRequest) ?? [], [result])
   const logCards = settings.logStyle === 'octopus'
   // Consecutive requests that did not succeed collapse into one entry that
@@ -300,13 +319,14 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
         />
 
         <Dropdown
-          className="filter-select request-key-filter"
+          className="filter-select"
           variant="compact"
-          label={t('dashFilterByKeys')}
+          icon={<KeyRound size={13} />}
+          label={t('clientKeys')}
           value={keyId}
           options={[
             { value: '', label: t('dashAllKeys') },
-            ...clientKeys.map(({ id, name }) => ({ value: String(id), label: `#${id} ${name}` })),
+            ...keyFilterOptions(clientKeys),
           ]}
           onChange={(value) => {
             setKeyId(value)
@@ -318,8 +338,8 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
         {filtered && <button type="button" className="button text-button" onClick={() => {
           setQuery('')
           setProvider('')
-          setKeyId('')
           setStatus('')
+          setKeyId('')
           setAttempted(false)
           clearTime()
         }}>{t('clearFilters')}</button>}

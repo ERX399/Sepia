@@ -3340,7 +3340,7 @@ pub async fn provider_fetch(
                 &record,
                 "provider.fetch",
                 json!({"provider":provider_descriptor(provider), "secret":secret,
-            "model":model, "protocol":protocol_label(protocol), "stream":request.stream}),
+            "model":model, "protocol":protocol.as_str(), "stream":request.stream}),
                 None,
                 None,
                 None,
@@ -3527,7 +3527,7 @@ fn provider_fetch_payload(
         "provider": provider_descriptor(provider),
         "secret": secret,
         "model": rewritten.model,
-        "protocol": protocol_label(protocol),
+        "protocol": protocol.as_str(),
         "stream": rewritten.stream,
         "request": request_json(&rewritten),
         "headers": headers
@@ -3545,14 +3545,6 @@ fn provider_descriptor(provider: &crate::Provider) -> Value {
         "endpoint": provider.endpoint,
         "models": provider.models,
     })
-}
-fn protocol_label(protocol: crate::protocol::Protocol) -> &'static str {
-    match protocol {
-        crate::protocol::Protocol::OpenAI => "openai",
-        crate::protocol::Protocol::Anthropic => "anthropic",
-        crate::protocol::Protocol::Gemini => "gemini",
-        crate::protocol::Protocol::OpenAIResponses => "openai-responses",
-    }
 }
 
 #[cfg(test)]
