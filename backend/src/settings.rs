@@ -380,6 +380,23 @@ pub(crate) const NOT_IN_FLIGHT: &str = "r.status NOT IN ('pending', 'routing')";
 /// whole UTC day. With matching formats the lexicographic order IS the time
 /// order.
 pub(crate) const CUTOFF_FORMAT: &str = "%Y-%m-%dT%H:%M:%S+00:00";
+/// One row of the key-login panel's recent-requests list (`key_login.rs`):
+/// a restricted projection of the request log — the request's own id, time,
+/// model, status, latency, tokens and cost. Never the provider, client
+/// address, user agent, key name, bodies or upstream errors: the panel is
+/// the key holder's read-only view of their own traffic, not the operator's
+/// request log.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct KeyRecentRequest {
+    pub id: String,
+    pub created_at: String,
+    pub model: String,
+    pub status: String,
+    pub latency_ms: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_micros: i64,
+}
 /// Identity expression, row filter and label key for one usage dimension.
 /// Grouping is by identity, never by display name: `client_keys.name` has no
 /// unique constraint, so two keys named alike stay two billing subjects.
@@ -1775,6 +1792,48 @@ impl Store {
             "last_active": total.last_active,
             "retention_days": retention_days,
         }))
+    }
+
+    /// The key's own recent requests for the key-login panel, newest first
+    /// (all statuses, in-flight rows included). `model` is the requested
+    /// model, falling back to the serving attempt's model when the request
+    /// never decoded one; a row with neither answers an empty name. `limit`
+    /// is clamped by the handler.
+    pub async fn key_recent_requests(
+        &self,
+        key_id: i64,
+        limit: i64,
+    ) -> Result<Vec<KeyRecentRequest>, String> {
+        let mut query = sqlx::QueryBuilder::<sqlx::Any>::new(
+            "SELECT r.id, r.created_at, COALESCE(NULLIF(r.model, ''), ",
+        );
+        query
+            .push(SERVED_MODEL)
+            .push(
+                ") model, r.status, r.latency_ms, r.input_tokens, r.output_tokens, r.cost_micros \
+                 FROM requests r WHERE r.client_key_id = ",
+            )
+            .push_bind(key_id)
+            .push(" ORDER BY r.created_at DESC, r.id DESC LIMIT ")
+            .push_bind(limit);
+        let rows = query
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| KeyRecentRequest {
+                id: row.get("id"),
+                created_at: row.get("created_at"),
+                model: row.get::<Option<String>, _>("model").unwrap_or_default(),
+                status: row.get("status"),
+                latency_ms: row.get("latency_ms"),
+                input_tokens: row.get("input_tokens"),
+                output_tokens: row.get("output_tokens"),
+                cost_micros: row.get("cost_micros"),
+            })
+            .collect())
     }
 
     /// The hourly rollup's rows of one dimension over a window, summed over

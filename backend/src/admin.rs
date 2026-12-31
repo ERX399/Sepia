@@ -5014,6 +5014,8 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/auth/logout", post(logout))
         .route("/auth/session", get(session))
         .route("/auth/key", get(crate::key_login::key_panel))
+        .route("/auth/key/requests", get(crate::key_login::key_requests))
+        .route("/auth/key/series", get(crate::key_login::key_series))
         .route("/version", get(crate::self_update::version))
         .route(
             "/auth/passkey/login/options",
