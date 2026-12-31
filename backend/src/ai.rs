@@ -986,6 +986,21 @@ fn parse_proposals(text: &str) -> Result<Vec<Value>, String> {
     Ok(routes.clone())
 }
 
+fn ai_service_error_message(body: &Value) -> String {
+    body.get("error")
+        .and_then(|value| {
+            value.as_str().map(str::to_owned).or_else(|| {
+                value
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+        })
+        .or_else(|| body.get("message").and_then(Value::as_str).map(str::to_owned))
+        .or_else(|| body.get("detail").and_then(Value::as_str).map(str::to_owned))
+        .unwrap_or_default()
+}
+
 async fn pool_chat(
     client: &reqwest::Client,
     endpoint: &str,
@@ -1020,17 +1035,7 @@ async fn pool_chat(
         .await
         .map_err(|_| format!("AI service returned HTTP {status} with an unreadable body"))?;
     if !status.is_success() {
-        let message = body
-            .get("error")
-            .and_then(|value| {
-                value.as_str().map(str::to_owned).or_else(|| {
-                    value
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-            })
-            .unwrap_or_default();
+        let message = ai_service_error_message(&body);
         return Err(if message.is_empty() {
             format!("AI service returned HTTP {status}")
         } else {
@@ -1744,6 +1749,24 @@ pub fn routes() -> axum::Router<AppState> {
 #[cfg(test)]
 mod concurrency_tests {
     use super::*;
+
+    #[test]
+    fn ai_service_error_message_reads_error_message_and_top_level_fields() {
+        assert_eq!(
+            ai_service_error_message(&json!({"error":{"message":"nested"}})),
+            "nested"
+        );
+        assert_eq!(
+            ai_service_error_message(&json!({"message":"top-level"})),
+            "top-level"
+        );
+        assert_eq!(
+            ai_service_error_message(&json!({"detail":"detail-text"})),
+            "detail-text"
+        );
+        assert_eq!(ai_service_error_message(&json!({"message": 17})), "");
+    }
+
     use futures_util::FutureExt;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
     use tokio::time::{Duration, timeout};

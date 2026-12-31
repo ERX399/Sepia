@@ -473,6 +473,34 @@ async fn conversation_items_are_scoped_and_paginated() {
     assert_eq!(listed.status(), 200);
     let items: Value = listed.json().await.unwrap();
     assert_eq!(items["data"].as_array().unwrap().len(), 1);
+    let foreign = store
+        .create_conversation(
+            1,
+            &json!({}),
+            &[json!({"type":"message","role":"user","content":"other conversation"})],
+        )
+        .await
+        .unwrap();
+    let foreign_items = store
+        .conversation_items(1, foreign["id"].as_str().unwrap(), 10, false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let foreign_cursor = foreign_items[0]["id"].as_str().unwrap();
+    let invalid = client
+        .get(format!(
+            "http://{address}/v1/conversations/{id}/items?after={foreign_cursor}"
+        ))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    let invalid_body: Value = invalid.json().await.unwrap();
+    assert_eq!(
+        invalid_body["error"]["message"],
+        "invalid conversation item cursor"
+    );
     let other = store
         .create_client_key(UpsertClientKey {
             name: "other".into(),
@@ -866,7 +894,36 @@ async fn duplicate_conversation_item_ids_resolve_to_one_public_position() {
         .unwrap();
     assert_eq!(newest.len(), 1);
     assert_eq!(newest[0]["content"], "second");
+    assert!(
+        store
+            .conversation_items(1, id, 10, false, Some("missing-cursor"))
+            .await
+            .is_err()
+    );
+    let foreign = store
+        .create_conversation(
+            1,
+            &json!({}),
+            &[json!({"id":"foreign-item","type":"message","role":"user","content":"other"})],
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .conversation_items(1, id, 10, false, Some("foreign-item"))
+            .await
+            .is_err()
+    );
+    assert_ne!(foreign["id"], id);
     let newest_id = newest[0]["id"].as_str().unwrap();
+    let invalid = reqwest::Client::new()
+        .get(format!("http://{_address}/v1/conversations/{id}/items?after=missing-cursor"))
+        .bearer_auth(_key)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid.status(), 400);
+    assert_eq!(invalid.json::<Value>().await.unwrap()["error"]["message"], "invalid conversation item cursor");
     assert_ne!(newest_id, "duplicate");
     let older = store
         .conversation_items(1, id, 1, true, Some(newest_id))

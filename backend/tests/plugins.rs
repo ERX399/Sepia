@@ -935,6 +935,39 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
         zip.write_all(&wat::parse_str(wat).unwrap()).unwrap();
         zip.finish().unwrap().into_inner()
     }
+    fn migration_package_with_kv(version: &str, key: &str, value: &str) -> Vec<u8> {
+        let mut manifest = manifest_json();
+        manifest["version"] = json!(version);
+        manifest.as_object_mut().unwrap().remove("ui");
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options: zip::write::FileOptions<'_, ()> = Default::default();
+        zip.start_file("manifest.json", options).unwrap();
+        zip.write_all(manifest.to_string().as_bytes()).unwrap();
+        zip.start_file("plugin.wasm", options).unwrap();
+        let call = json!({
+            "capability": "kv.set",
+            "payload": {"key": key, "value": value}
+        })
+        .to_string();
+        let escaped_call = call
+            .bytes()
+            .map(|byte| format!("\\{byte:02x}"))
+            .collect::<String>();
+        let packed = (512_i64 << 32) | 2;
+        let wat = format!(
+            "(module
+                (import \"env\" \"host_call\" (func $call (param i32 i32) (result i64)))
+                (memory (export \"memory\") 1)
+                (data (i32.const 0) \"{escaped_call}\")
+                (data (i32.const 512) \"{{}}\")
+                (func (export \"handle\") (param i32 i32) (result i64)
+                    (drop (call $call (i32.const 0) (i32.const {})))
+                    i64.const {packed}))",
+            call.len(),
+        );
+        zip.write_all(&wat::parse_str(wat).unwrap()).unwrap();
+        zip.finish().unwrap().into_inner()
+    }
     let directory = tempfile::tempdir().unwrap();
     let store = Store::connect(&directory.path().join("migration.db"))
         .await
@@ -958,6 +991,43 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
         store.plugin("echo").await.unwrap().unwrap().version,
         "2.0.0"
     );
+
+    store
+        .plugin_kv_set("echo", "legacy", "old-value")
+        .await
+        .unwrap();
+    store
+        .set_plugin_enabled("echo", false, "disabled")
+        .await
+        .unwrap();
+    let disabled_upgrade = install(
+        &client,
+        &base,
+        &cookie,
+        migration_package_with_kv("2.5.0", "migrated", "new-value"),
+    )
+    .await;
+    assert_eq!(disabled_upgrade.status, 202, "{disabled_upgrade:?}");
+    assert_eq!(disabled_upgrade.job["phase"], "done", "{disabled_upgrade:?}");
+    let disabled_record = store.plugin("echo").await.unwrap().unwrap();
+    assert_eq!(disabled_record.version, "2.5.0");
+    assert_eq!(
+        store.plugin_kv_get("echo", "migrated").await.unwrap().as_deref(),
+        Some("new-value"),
+        "disabled upgrades still invoke plugin.migrate"
+    );
+    assert_eq!(
+        store.plugin_kv_get("echo", "legacy").await.unwrap().as_deref(),
+        Some("old-value")
+    );
+    assert!(!disabled_record.enabled);
+    assert_eq!(disabled_record.status, "disabled");
+    store
+        .set_plugin_enabled("echo", true, "enabled")
+        .await
+        .unwrap();
+    state.plugins.write().await.reload(&store).await.unwrap();
+
     // The new module's migration fails inside the job: the record is stored
     // only after the migration succeeded, so the job ends failed and the
     // previously installed version stays active.
@@ -970,7 +1040,7 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
     .await;
     assert_eq!(failed.status, 202, "{failed:?}");
     assert_eq!(failed.job["phase"], "failed", "{failed:?}");
-    assert_eq!(failed.job["from_version"], "2.0.0");
+    assert_eq!(failed.job["from_version"], "2.5.0");
     assert!(
         failed.job["error"]
             .as_str()
@@ -978,8 +1048,9 @@ async fn upgrade_migration_runs_new_module_and_keeps_old_version_on_failure() {
         "{failed:?}"
     );
     let retained = store.plugin("echo").await.unwrap().unwrap();
-    assert_eq!(retained.version, "2.0.0");
+    assert_eq!(retained.version, "2.5.0");
     assert_eq!(retained.status, "enabled");
+    assert!(retained.enabled);
     let output = state
         .plugins
         .read()

@@ -411,8 +411,121 @@ async fn retention_skips_in_flight_realtime_sessions_until_completion() {
         .finish_request(&request, "success", 0, 0, 1)
         .await
         .unwrap();
+    assert_eq!(store.prune_requests(1).await.unwrap(), 0);
+    assert_eq!(counts().await, (1, 1, 2));
+    sqlx::query("UPDATE realtime_sessions SET ended_at = ? WHERE id = ?")
+        .bind((chrono::Utc::now() - chrono::Duration::days(2)).to_rfc3339())
+        .bind(session)
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(store.prune_requests(1).await.unwrap(), 1);
     assert_eq!(counts().await, (0, 0, 0));
+}
+
+#[tokio::test]
+async fn realtime_retention_prunes_expired_sessions_and_cascades_events() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("realtime-retention.db"))
+        .await
+        .unwrap();
+    let pool = external_pool(directory.path(), "realtime-retention.db").await;
+    let now = chrono::Utc::now();
+    let old_created = (now - chrono::Duration::days(40)).to_rfc3339();
+    let expired_ended = (now - chrono::Duration::days(31)).to_rfc3339();
+    let recent_ended = (now - chrono::Duration::days(1)).to_rfc3339();
+    sqlx::query(
+        "INSERT INTO requests (id, protocol, model, status, created_at) VALUES
+         ('expired-request', 'openai', 'm', 'success', ?),
+         ('recent-request', 'openai', 'm', 'success', ?),
+         ('active-request', 'openai', 'm', 'success', ?)",
+    )
+    .bind(&old_created)
+    .bind(&old_created)
+    .bind(&old_created)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO realtime_sessions
+            (id, request_id, transport, protocol, model, status, started_at, ended_at)
+         VALUES
+            ('expired-session', 'expired-request', 'websocket', 'generic', 'm', 'success', ?, ?),
+            ('recent-session', 'recent-request', 'websocket', 'generic', 'm', 'success', ?, ?),
+            ('active-session', 'active-request', 'websocket', 'generic', 'm', 'open', ?, NULL)",
+    )
+    .bind(&old_created)
+    .bind(&expired_ended)
+    .bind(&old_created)
+    .bind(&recent_ended)
+    .bind(&old_created)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO realtime_events
+            (session_id, sequence, direction, frame_type, payload_preview, created_at)
+         VALUES
+            ('expired-session', 1, 'client_to_upstream', 'text', 'expired preview', ?),
+            ('recent-session', 1, 'client_to_upstream', 'text', 'recent preview', ?),
+            ('active-session', 1, 'client_to_upstream', 'text', 'active preview', ?)",
+    )
+    .bind(&expired_ended)
+    .bind(&recent_ended)
+    .bind(&old_created)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let counts = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT COUNT(*) FROM requests),
+                    (SELECT COUNT(*) FROM realtime_sessions),
+                    (SELECT COUNT(*) FROM realtime_events)",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let events = sepia_gateway::events::Events::new();
+
+    store
+        .set_setting("body_retention_days", &json!(0))
+        .await
+        .unwrap();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 0);
+    assert_eq!(counts().await, (3, 3, 3));
+
+    store
+        .set_setting("body_retention_days", &json!(30))
+        .await
+        .unwrap();
+    assert_eq!(store.enforce_retention(&events).await.unwrap(), 2);
+    assert_eq!(counts().await, (2, 2, 2));
+    let remaining: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT id, ended_at FROM realtime_sessions ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        remaining,
+        vec![
+            ("active-session".into(), None),
+            ("recent-session".into(), Some(recent_ended)),
+        ]
+    );
+    let previews: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT session_id, payload_preview FROM realtime_events ORDER BY session_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        previews,
+        vec![
+            ("active-session".into(), Some("active preview".into())),
+            ("recent-session".into(), Some("recent preview".into())),
+        ]
+    );
 }
 
 #[tokio::test]
