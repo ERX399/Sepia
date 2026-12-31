@@ -2958,8 +2958,21 @@ async fn usage_series(
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
+    match usage_series_value(&state, period, group_by, from, to, key_id).await {
+        Ok(series) => Json(series).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+pub(crate) async fn usage_series_value(
+    state: &AppState,
+    period: &str,
+    group_by: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    key_id: Option<i64>,
+) -> Result<Value, String> {
     let compute = || state.store.usage_series(period, group_by, from, to, key_id);
-    let result = if period == "all" {
+    if period == "all" {
         all_time_aggregate(
             &state.all_time_cache,
             format!("usage-series|{group_by}|{}", scope_key(key_id)),
@@ -2970,10 +2983,6 @@ async fn usage_series(
         .await
     } else {
         compute().await
-    };
-    match result {
-        Ok(series) => Json(series).into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
 /// Live routing lane: per key/model aggregates over the last `window` seconds.
@@ -3826,10 +3835,7 @@ async fn settings(State(state): State<AppState>) -> Response {
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
-/// `period=all` aggregates are cached for the configured TTL: the first reader
-/// after expiry recomputes, readers arriving during that recomputation take
-/// the previous value, and only the very first read of a key can run twice
-/// concurrently.
+/// Console and MCP share the same validated `period=all` cache entries.
 async fn all_time_aggregate<F, Fut>(
     cache: &crate::analytics_cache::AllTimeCache,
     key: String,
@@ -3847,18 +3853,7 @@ where
     if let Some(group_by) = group_by {
         crate::settings::usage_group(group_by)?;
     }
-    if let Some(value) = cache.fresh(&key) {
-        return Ok(value);
-    }
-    let Some(refresh) = cache.try_refresh(&key) else {
-        if let Some(value) = cache.stale(&key) {
-            return Ok(value);
-        }
-        return compute().await;
-    };
-    let value = compute().await?;
-    refresh.store(value.clone());
-    Ok(value)
+    cache.get_or_compute(&key, compute).await
 }
 /// The `key_id` scope as a cache-key fragment; `-` is the unscoped read.
 fn scope_key(key_id: Option<i64>) -> String {
@@ -3883,12 +3878,25 @@ async fn analytics(
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
+    match analytics_value(&state, period, from, to, key_id, sections).await {
+        Ok(analytics) => Json(analytics).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+pub(crate) async fn analytics_value(
+    state: &AppState,
+    period: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    key_id: Option<i64>,
+    sections: crate::settings::AnalyticsSections,
+) -> Result<Value, String> {
     let compute = || {
         state
             .store
             .analytics_for_sections(period, from, to, key_id, &sections)
     };
-    let result = if period == "all" {
+    if period == "all" {
         all_time_aggregate(
             &state.all_time_cache,
             format!("analytics|{}|{}", scope_key(key_id), sections.key()),
@@ -3899,10 +3907,6 @@ async fn analytics(
         .await
     } else {
         compute().await
-    };
-    match result {
-        Ok(analytics) => Json(analytics).into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
 /// The Overview's year activity grid: daily buckets over the 53 Monday-first
@@ -3924,8 +3928,21 @@ async fn usage(
         Ok(key_id) => key_id,
         Err(bad) => return key_scope_error(bad),
     };
+    match usage_value(&state, period, group_by, from, to, key_id).await {
+        Ok(usage) => Json(usage).into_response(),
+        Err(message) => error(StatusCode::BAD_REQUEST, message),
+    }
+}
+pub(crate) async fn usage_value(
+    state: &AppState,
+    period: &str,
+    group_by: &str,
+    from: Option<&str>,
+    to: Option<&str>,
+    key_id: Option<i64>,
+) -> Result<Value, String> {
     let compute = || state.store.usage_for(period, group_by, from, to, key_id);
-    let result = if period == "all" {
+    if period == "all" {
         all_time_aggregate(
             &state.all_time_cache,
             format!("usage|{group_by}|{}", scope_key(key_id)),
@@ -3936,10 +3953,6 @@ async fn usage(
         .await
     } else {
         compute().await
-    };
-    match result {
-        Ok(usage) => Json(usage).into_response(),
-        Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
 async fn audit(
@@ -5547,11 +5560,118 @@ mod all_time_tests {
     #[tokio::test]
     async fn panicking_refresh_allows_retry() {
         let cache = AllTimeCache::default();
-        let refresh = all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
-            panic!("computation failed")
+        // Catch the panic at the task boundary: a watch wait borrows its
+        // receiver mutably and is not UnwindSafe.
+        let owner = cache.clone();
+        let refresh = tokio::spawn(async move {
+            all_time_aggregate(&owner, "k".into(), (None, None), None, || async {
+                panic!("computation failed")
+            })
+            .await
         });
-        assert!(refresh.catch_unwind().await.is_err());
+        assert!(refresh.await.unwrap_err().is_panic());
         assert_retry_is_cached(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn cold_readers_share_one_computation() {
+        let cache = AllTimeCache::default();
+        let calls = std::cell::Cell::new(0);
+        let read = || {
+            all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
+                calls.set(calls.get() + 1);
+                tokio::task::yield_now().await;
+                Ok(json!({"requests": 1}))
+            })
+        };
+        let (first, second) = tokio::join!(read(), read());
+        assert_eq!(first.unwrap(), json!({"requests": 1}));
+        assert_eq!(second.unwrap(), json!({"requests": 1}));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn waiting_readers_retry_after_cancellation_or_error_without_blocking_other_keys() {
+        for cancel in [true, false] {
+            let cache = AllTimeCache::default();
+            let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+            let mut first = Box::pin(all_time_aggregate(
+                &cache,
+                "k".into(),
+                (None, None),
+                None,
+                || async {
+                    wait.await.unwrap();
+                    Err("query failed".into())
+                },
+            ));
+            assert!(first.as_mut().now_or_never().is_none());
+            let read = |key: &str| {
+                all_time_aggregate(&cache, key.into(), (None, None), None, || async {
+                    Ok(json!({"requests": 2}))
+                })
+            };
+            let mut second = std::pin::pin!(read("k"));
+            assert!(second.as_mut().now_or_never().is_none());
+            assert_eq!(
+                read("other").now_or_never().unwrap().unwrap()["requests"],
+                2
+            );
+            if cancel {
+                drop(first);
+            } else {
+                finish.send(()).unwrap();
+                assert_eq!(first.await.unwrap_err(), "query failed");
+            }
+            assert_eq!(second.await.unwrap()["requests"], 2);
+            assert_eq!(cache.fresh("k").unwrap()["requests"], 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_readers_do_not_wait_and_a_failed_refresh_keeps_the_old_value() {
+        let ttl = Duration::from_millis(100);
+        let cache = AllTimeCache::shared(ttl);
+        cache.store("k", json!({"requests": 0}));
+        tokio::time::sleep(ttl).await;
+        let (finish, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut first = std::pin::pin!(all_time_aggregate(
+            &cache,
+            "k".into(),
+            (None, None),
+            None,
+            || async {
+                wait.await.unwrap();
+                Err("query failed".into())
+            }
+        ));
+        assert!(first.as_mut().now_or_never().is_none());
+        let second = all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
+            panic!("a stale reader must not recompute")
+        });
+        assert_eq!(second.now_or_never().unwrap().unwrap()["requests"], 0);
+        finish.send(()).unwrap();
+        assert_eq!(first.await.unwrap_err(), "query failed");
+        assert_eq!(cache.stale("k").unwrap()["requests"], 0);
+        assert_retry_is_cached(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn disabled_cache_never_serves_stale_during_a_concurrent_read() {
+        let cache = AllTimeCache::disabled();
+        cache.store("k", json!({"requests": 1}));
+        let mut first = std::pin::pin!(all_time_aggregate(
+            &cache,
+            "k".into(),
+            (None, None),
+            None,
+            std::future::pending
+        ));
+        assert!(first.as_mut().now_or_never().is_none());
+        let second = all_time_aggregate(&cache, "k".into(), (None, None), None, || async {
+            Ok(json!({"requests": 2}))
+        });
+        assert_eq!(second.now_or_never().unwrap().unwrap()["requests"], 2);
     }
 
     #[tokio::test]

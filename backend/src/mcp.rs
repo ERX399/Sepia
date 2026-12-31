@@ -29,6 +29,7 @@ use serde_json::{Value, json};
 use crate::{
     ClientKey,
     server::{AppState, error},
+    settings::{ANALYTICS_SECTIONS, AnalyticsSections},
 };
 
 /// The authenticated caller, attached to every MCP HTTP request.
@@ -1008,10 +1009,15 @@ fn definitions() -> Vec<McpTool> {
                 if let Some(id) = key_id {
                     crate::admin::require_key_scope(&state, id).await?;
                 }
-                state
-                    .store
-                    .usage_for(&period, group_by, from.as_deref(), to.as_deref(), key_id)
-                    .await
+                crate::admin::usage_value(
+                    &state,
+                    &period,
+                    group_by,
+                    from.as_deref(),
+                    to.as_deref(),
+                    key_id,
+                )
+                .await
             }),
         ),
         tool(
@@ -1074,18 +1080,30 @@ fn definitions() -> Vec<McpTool> {
             "Window aggregates behind the console Overview and Trends: totals (requests, success, tokens, cost, latency, priced/unpriced request counts), the preceding comparison window (previous_totals, null for all), bucketed series, per-model success counts, per-provider attempt/request health, per-provider series and per-route performance, plus gateway-wide coverage. key_id scopes every aggregate to one client key (cancelled requests stay counted, like the console totals).",
             period_schema(
                 "30 days",
-                json!({"key_id": integer("Scope every aggregate to this client key id; unknown ids are an error")}),
+                json!({
+                    "key_id": integer("Scope every aggregate to this client key id; unknown ids are an error"),
+                    "fields": string(&format!("Comma-separated sections to compute (default: all; window always included): {}", ANALYTICS_SECTIONS.join(", ")))
+                }),
             ),
             handler(|state, args, _caller| async move {
                 let (period, from, to) = window_args(&args, "30 days")?;
+                let sections = match args.optional_str("fields")? {
+                    Some(fields) => AnalyticsSections::parse(fields)?,
+                    None => AnalyticsSections::ALL,
+                };
                 let key_id = args.optional_i64("key_id")?;
                 if let Some(id) = key_id {
                     crate::admin::require_key_scope(&state, id).await?;
                 }
-                state
-                    .store
-                    .analytics_for(&period, from.as_deref(), to.as_deref(), key_id)
-                    .await
+                crate::admin::analytics_value(
+                    &state,
+                    &period,
+                    from.as_deref(),
+                    to.as_deref(),
+                    key_id,
+                    sections,
+                )
+                .await
             }),
         ),
         tool(
@@ -1106,10 +1124,15 @@ fn definitions() -> Vec<McpTool> {
                 if let Some(id) = key_id {
                     crate::admin::require_key_scope(&state, id).await?;
                 }
-                state
-                    .store
-                    .usage_series(&period, group_by, from.as_deref(), to.as_deref(), key_id)
-                    .await
+                crate::admin::usage_series_value(
+                    &state,
+                    &period,
+                    group_by,
+                    from.as_deref(),
+                    to.as_deref(),
+                    key_id,
+                )
+                .await
             }),
         ),
         tool(
@@ -2046,20 +2069,9 @@ fn definitions() -> Vec<McpTool> {
                 if crate::policy::is_builtin_channel_group(id.trim()) {
                     return Err("built-in channel group cannot be modified".into());
                 }
-                let description = match args.optional_str("description")? {
-                    Some(description) => description.trim().to_string(),
-                    None => state
-                        .store
-                        .channel_groups()
-                        .await?
-                        .into_iter()
-                        .find(|group| group.id == id.trim())
-                        .map(|group| group.description)
-                        .unwrap_or_default(),
-                };
                 state
                     .store
-                    .set_group(id, args.str("name")?, &description)
+                    .upsert_channel_group(id, args.str("name")?, args.optional_str("description")?)
                     .await?;
                 publish(&state, &["groups"]).await?;
                 let group = state
@@ -2123,26 +2135,12 @@ fn definitions() -> Vec<McpTool> {
                 &["id", "name", "members"],
             ),
             handler(|state, args, _caller| async move {
-                let id = args.i64("id")?;
-                let description = match args.optional_str("description")? {
-                    Some(description) => description.to_string(),
-                    None => {
-                        state
-                            .store
-                            .model_groups()
-                            .await?
-                            .into_iter()
-                            .find(|group| group.id == id)
-                            .ok_or("model group not found")?
-                            .description
-                    }
-                };
                 let group = state
                     .store
-                    .update_model_group(
-                        id,
+                    .patch_model_group(
+                        args.i64("id")?,
                         args.str("name")?,
-                        &description,
+                        args.optional_str("description")?,
                         &args.strings("members")?,
                     )
                     .await?;
