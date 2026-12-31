@@ -390,13 +390,16 @@ export function paginateFamilies<Item>(items: Item[], requestedPage: number, pag
 }
 
 export function formatPrice(micros: number | null, prefs: DisplayPrefs = displayPrefs()): string {
+  if (!prefs.chinaMode) return formatUsdPrice(micros)
+  if (micros === null) return '—'
+  // Per-million rates are often sub-yuan; keep precision instead of rounding
+  // to 0.00 元. The ¥ symbol marks RMB (the table header names the currency).
+  return `¥${Number(((micros / 1_000_000) * prefs.exchangeRate).toFixed(4))}`
+}
+
+export function formatUsdPrice(micros: number | null): string {
   if (micros === null) return '—'
   const perMillion = micros / 1_000_000
-  if (prefs.chinaMode) {
-    // Per-million rates are often sub-yuan; keep precision instead of rounding
-    // to 0.00 元. The ¥ symbol marks RMB (the table header names the currency).
-    return `¥${Number((perMillion * prefs.exchangeRate).toFixed(4))}`
-  }
   if (perMillion >= 1 && perMillion < 100 && micros % 10_000 === 0) {
     return `$${perMillion.toFixed(2)}`
   }

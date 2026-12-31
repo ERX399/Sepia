@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowDownToLine, Loader2 } from 'lucide-react'
 import { api } from '../api'
+import { currencyCode } from '../display-format.ts'
 import {
   canUseQuote,
   formatContext,
@@ -23,7 +24,7 @@ function ReferenceDetails({ meta }: { meta: ModelMeta }) {
       <div className="plaza-meta-heading">
         {meta.displayName && meta.displayName !== meta.sourceId && <strong>{meta.displayName}</strong>}
         <span className="plaza-meta-source mono">{meta.sourceId}</span>
-        <span className="plaza-meta-unit">{t('plazaReferencePrice')} · USD {t('plazaPriceUnit')}</span>
+        <span className="plaza-meta-unit">{t('plazaReferencePrice')} · {currencyCode()} {t('plazaPriceUnit')}</span>
       </div>
       <dl className="plaza-meta-prices tabular">
         {priceFields.map((field) => (
