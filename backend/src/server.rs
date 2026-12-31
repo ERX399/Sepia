@@ -631,6 +631,7 @@ async fn gemini(
 pub struct ResponseLifecycle {
     pub client_key: i64,
     pub id: String,
+    pub created_at: i64,
     pub input_items: Vec<Value>,
     pub(crate) drain: Option<DrainWatch>,
 }
@@ -843,6 +844,7 @@ pub async fn relay(
         InboundProtocol::OpenAIResponses => crate::responses::decode_request_with_context(body)
             .map(|(request, mut context)| {
                 if let Some(lifecycle) = &response_state {
+                    context.created_at = Some(lifecycle.created_at);
                     context.input_items.clone_from(&lifecycle.input_items);
                 }
                 response_context = Some(context);
@@ -2151,6 +2153,9 @@ pub async fn relay(
         if max_attempts != 0 {
             break;
         }
+        if quota_error.is_some() {
+            break;
+        }
         if attempts_used > attempts_before_round {
             if !retryable_failure {
                 break;
@@ -2162,9 +2167,6 @@ pub async fn relay(
                 break;
             }
             continue;
-        }
-        if quota_error.is_some() {
-            break;
         }
         // No attempt ran: every key is cooling down (429/transport errors). Wait
         // for the earliest cooldown to expire and try again; without any cooldown

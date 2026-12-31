@@ -1306,8 +1306,10 @@ fn audit_row(row: sqlx::any::AnyRow) -> McpAuditRecord {
         tool: row.get("tool"),
         write: row.get("write"),
         ok: row.get("ok"),
-        error: row.get("error"),
-        args_summary: row.get("args_summary"),
+        error: row
+            .get::<Option<String>, _>("error")
+            .map(crate::mcp::redact_config_error),
+        args_summary: crate::mcp::redact_stored_summary(row.get("args_summary")),
         client_ip: row.get("client_ip"),
         created_at: row.get("created_at"),
     }

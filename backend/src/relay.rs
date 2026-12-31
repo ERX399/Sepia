@@ -522,6 +522,12 @@ pub async fn json_response(
                     });
                     events.push(StreamEvent::Stop(response.finish_reason));
                     record_response_events(&mut recorded, &encoder.encode(&events));
+                    // Reconstruction may cross a second boundary after the snapshot.
+                    if let Some(event) = recorded.last_mut()
+                        && event["type"] == "response.completed"
+                    {
+                        event["response"]["completed_at"] = value["completed_at"].clone();
+                    }
                 }
                 match state
                     .store
@@ -1174,6 +1180,7 @@ pub(crate) fn stream_response(
             if is_responses {
                 let mut value = recorded_events.last().expect("Responses emits a terminal event")["response"].clone();
                 value["status"] = "failed".into();
+                value["completed_at"] = serde_json::Value::Null;
                 value["error"] = json!({"code":"server_error","message":message});
                 value["output"] = json!([]);
                 recorded_events.truncate(terminal_start);
