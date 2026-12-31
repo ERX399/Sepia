@@ -10,7 +10,7 @@ import {
   Users,
 } from 'lucide-react'
 import { useDeleteConfirmation } from './DeleteConfirmation'
-import { api } from '../api'
+import { api, ApiError } from '../api'
 import { useSettingsList } from '../use-settings-list'
 import { useWorkspace, useTranslation, useLocale } from '../workspace'
 import type { UserRole } from '../gateway-workspace'
@@ -331,7 +331,7 @@ export function TotpSection() {
 }
 
 export function UserManagementSection() {
-  const { session, notify, checkGateway, logout } = useWorkspace()
+  const { session, notify, recheckSession, logout } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
   const [users, setUsers] = useState<ConsoleUser[]>([])
@@ -362,6 +362,11 @@ export function UserManagementSection() {
       if (alive.current && request === listRequest.current) setUsers(result.users)
     } catch (cause) {
       if (!alive.current || request !== listRequest.current) return
+      if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) {
+        setUsers([])
+        await recheckSession().catch(() => {})
+        return
+      }
       notify(cause instanceof Error ? cause.message : String(cause))
     }
   }
@@ -406,8 +411,8 @@ export function UserManagementSection() {
         body: JSON.stringify({ role: next }),
       })
       // A change to our own role still affects the session after leaving this tab.
-      if (alive.current) await load()
-      if (session?.username === user.username) await checkGateway()
+      if (session?.username === user.username) await recheckSession()
+      else if (alive.current) await load()
       if (alive.current) notify(t('userRoleUpdated'))
     } catch (cause) {
       if (alive.current) notify(cause instanceof Error ? cause.message : String(cause))

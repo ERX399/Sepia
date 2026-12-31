@@ -15,6 +15,8 @@ import { RouteUpdateQueue } from './route-persist'
 import { useWorkspaceToast } from './components/WorkspaceToast'
 import {
   emptyAnalytics,
+  KeysAccessDenied,
+  nonAdminWorkspace,
   readGatewayResource,
   readWorkspaceBatch,
   workspaceFailure,
@@ -25,11 +27,14 @@ import {
   type WorkspaceDomain,
 } from './workspace-data'
 
+const nonAdminDomains = workspaceDomains.filter(domain => domain !== 'keys')
+
 export type ConnectionState = 'loading' | 'ready' | 'login' | 'error'
 export type GatewayStatus = { session: boolean; initialized: boolean }
 export type UserRole = 'admin' | 'editor' | 'viewer'
 /** `site_role` is the gateway's primary/replica role (`replication.rs`). */
 export type ConsoleSession = { username: string; role: UserRole; can_edit: boolean; site_role: SiteRole }
+type CapturedSession = { session: ConsoleSession | null; epoch: number }
 
 export function readSettings(): Settings {
   try {
@@ -85,10 +90,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       retireReads()
     }
   }, [retireReads])
-  const authUsername = useRef<string>()
-  const [{ session, epoch: capturedEpoch }, setAuth] = useState<{ session: ConsoleSession | null; epoch: number }>({
+  const authSession = useRef<ConsoleSession | null>(null)
+  const [{ session, epoch: capturedEpoch }, setAuth] = useState<CapturedSession>({
     session: null, epoch: 0,
   })
+  const commitSession = useCallback((auth: CapturedSession) => {
+    authSession.current = auth.session
+    setAuth(auth)
+  }, [])
   const committedStatus = useRef<GatewayStatus>({ session: false, initialized: false })
   useLayoutEffect(() => {
     committedStatus.current = { session: session !== null, initialized: initialization === true }
@@ -116,24 +125,30 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const periodRevision = useRef(0)
   const hasSnapshot = useRef(false)
   const captureSession = useCallback((next: ConsoleSession | null, request = sequence.current, checkFailed = false) => {
-    if (request === sequence.current) {
-      if (!next || next.username !== authUsername.current) {
-        ++authEpoch.current
-        liveRef.current?.cancel()
-        activeRead.current?.abort()
-        // Public status may fail before or after this invalidation.
-        if (authUsername.current !== undefined) setAuth({ session: null, epoch: authEpoch.current })
+    const previous = authSession.current
+    const changed = !next || !previous || next.username !== previous.username || next.role !== previous.role
+    if (request === sequence.current && changed) {
+      ++authEpoch.current
+      liveRef.current?.cancel()
+      activeRead.current?.abort()
+      if (previous || !next) void readCache.clear()
+      // Invalidate immediately, but let checkGateway verify public status before committing a new identity.
+      commitSession({ session: null, epoch: authEpoch.current })
+      const demoted = next && previous?.role === 'admin' && next.username === previous.username
+      if (demoted && !unverifiedCheck.current && hasSnapshot.current) {
+        // A scoped refresh after demotion can still use the last committed non-admin data.
+        publish(nonAdminWorkspace(dataRef.current))
+      } else {
+        periodRef.current = '30 days'
         if (hasSnapshot.current) {
           publish(initialWorkspace())
+          hasSnapshot.current = false
           if (!checkFailed) setStatus('loading')
         }
-        hasSnapshot.current = false
-        periodRef.current = '30 days'
       }
-      authUsername.current = next?.username
     }
     return { session: next, epoch: authEpoch.current }
-  }, [publish])
+  }, [commitSession, publish])
 
   const refreshInternal = useCallback((
     period: string | undefined,
@@ -143,26 +158,52 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   ) => {
     const fromLive = source === 'live'
     const current = sequence.current
-    const epoch = authEpoch.current
+    let epoch = authEpoch.current
     const issuedPeriod = periodRevision.current
     if (!fromLive) liveRef.current?.supersede(domains)
     const valid = () => mounted.current && current === sequence.current && epoch === authEpoch.current
     return refreshQueue.current.run(async () => {
-      if (!valid() || authUsername.current === undefined) return
-      const batch = new AbortController()
+      if (!valid() || !authSession.current) return
+      const isAdmin = authSession.current.role === 'admin'
+      if (!domains.some(domain => isAdmin || domain !== 'keys')) return
+      let batch = new AbortController()
       activeRead.current = batch
-      const full = workspaceDomains.every(domain => domains.includes(domain))
-      const includeVersion = full && !dataRef.current.version
+      let verifyingRole = false
       // Live reads can wait behind direct reads in the FIFO. Choose their period at execution.
       const revision = fromLive ? periodRevision.current : issuedPeriod
-      try {
+      const read = async (requested: readonly WorkspaceDomain[], admin: boolean) => {
+        const expected = admin ? workspaceDomains : nonAdminDomains
+        const full = expected.every(domain => requested.includes(domain))
         const report = await readWorkspaceBatch(
-          fetch, () => dataRef.current, domains, period ?? periodRef.current, includeVersion,
-          batch, () => revision === periodRevision.current,
+          fetch, () => dataRef.current, requested, period ?? periodRef.current, full && !dataRef.current.version,
+          batch, () => revision === periodRevision.current, admin,
         )
-        if (!valid()) return
         const failure = workspaceFailure(report.failed)
-        const complete = full && !failure && workspaceDomains.every(domain => report.applied.has(domain))
+        const complete = full && !failure && expected.every(domain => report.applied.has(domain))
+        return { report, failure, complete }
+      }
+      try {
+        let result = await read(domains, isAdmin)
+        if (!valid()) return
+        if (result.failure?.cause instanceof KeysAccessDenied) {
+          // A role can change in another console without producing a workspace event.
+          // Recheck once inside this queue entry before deciding the read is stale.
+          const denial = result.failure.cause
+          verifyingRole = true
+          const next = await readGatewayResource<ConsoleSession>(fetch, '/api/v1/auth/session', batch.signal)
+          if (!valid()) return
+          if (next.role === 'admin') throw denial
+          verifyingRole = false
+          commitSession(captureSession(next))
+          epoch = authEpoch.current
+          if (!denial.keysFailedFirst) throw denial.firstFailure
+          // The role change retired the old batch. Only retry with the new permissions.
+          batch = new AbortController()
+          activeRead.current = batch
+          result = await read(hasSnapshot.current ? [...domains, 'settings'] : nonAdminDomains, false)
+          if (!valid()) return
+        }
+        const { report, failure, complete } = result
         if (hasSnapshot.current || complete) {
           hasSnapshot.current = true
           if (report.applied.size) publish(report.next)
@@ -183,12 +224,13 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         if (!valid()) return
         if (cause instanceof ApiError && cause.status === 401) {
           retireReads({ liveError: fromLive ? cause : undefined })
-          setAuth(captureSession(null))
+          captureSession(null)
           setStatus('login')
-          void readCache.clear()
           throw cause
         }
-        if (!background) {
+        // A persistent refusal or failed session check cannot leave admin data on screen.
+        if (verifyingRole) captureSession(null)
+        if (!background || verifyingRole) {
           setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
           setStatus('error')
         }
@@ -197,7 +239,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         if (activeRead.current === batch) activeRead.current = null
       }
     })
-  }, [captureSession, publish, retireReads])
+  }, [captureSession, commitSession, publish, retireReads])
   const refresh = useCallback(async (
     period = periodRef.current,
     domains: readonly WorkspaceDomain[] = workspaceDomains,
@@ -273,7 +315,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       const result = { session: auth.session !== null, initialized: gatewayStatus.initialized }
       if (current !== sequence.current || auth.epoch !== authEpoch.current) return result
       unverifiedCheck.current = null
-      setAuth(auth)
+      commitSession(auth)
       setInitialization(result.initialized)
       if (result.session) await refreshInternal(periodRef.current, workspaceDomains, false, 'recheck')
       else {
@@ -303,7 +345,6 @@ export function useGatewayWorkspace(): GatewayWorkspace {
             if (current !== sequence.current) return result
             setKeySession(panel)
             setStatus('ready')
-            void readCache.clear()
             return result
           } catch (cause) {
             if (current !== sequence.current) return result
@@ -312,8 +353,6 @@ export function useGatewayWorkspace(): GatewayWorkspace {
         }
         setKeySession(null)
         setStatus('login')
-        // No session: nothing from a previous session may be shown to the next one.
-        void readCache.clear()
       }
       return result
     } catch (cause) {
@@ -324,11 +363,11 @@ export function useGatewayWorkspace(): GatewayWorkspace {
       if (current === sequence.current) {
         live.finishRecheck()
         setError(cause instanceof Error ? cause.message : 'Gateway unavailable')
-        setStatus('error')
+        setStatus(cause instanceof ApiError && cause.status === 401 ? 'login' : 'error')
       }
       throw cause
     }
-  }, [captureSession, live, publish, refreshInternal, retireReads])
+  }, [captureSession, commitSession, live, publish, refreshInternal, retireReads])
   const run = useCallback(async <Value,>(
     operation: () => Promise<Value>,
     domains?: readonly WorkspaceDomain[],
@@ -345,16 +384,14 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   const finishLogin = useCallback(async (request: number) => {
     if (request !== sequence.current) return
     // Invalidate the previous login before waiting for the new session read.
-    const epoch = ++authEpoch.current
-    authUsername.current = undefined
-    void readCache.clear()
+    const { epoch } = captureSession(null)
     const next = await api<ConsoleSession>('/api/v1/auth/session')
     if (request !== sequence.current || epoch !== authEpoch.current) return
-    setAuth(captureSession(next))
+    commitSession(captureSession(next))
     setKeyRestoreNotice(null)
     setInitialization(true)
     await refresh()
-  }, [captureSession, refresh])
+  }, [captureSession, commitSession, refresh])
   const login = useCallback(async (username: string, password: string) => {
     const request = retireReads()
     await api('/api/v1/auth/login', {
@@ -378,10 +415,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     if (!mounted.current || epoch !== authEpoch.current) return
     retireReads()
     setKeyRestoreNotice(null)
-    setAuth(captureSession(null))
+    captureSession(null)
     setStatus('login')
-    // Cached answers belong to the session that read them.
-    void readCache.clear()
   }, [captureSession, retireReads])
   // A client key signs in with the key itself: no console session is made.
   // `keySessionEpoch` invalidates a panel read that was still on its way when
@@ -399,13 +434,11 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     ++keySessionEpoch.current
     storeKey(key)
     setKeyRestoreNotice(null)
-    setAuth(captureSession(null))
+    captureSession(null)
     setInitialization(true)
     setKeySession(panel)
     setStatus('ready')
     setError('')
-    // Nothing read for a console session may be shown in this one.
-    void readCache.clear()
   }, [captureSession, retireReads])
   const signOutKey = useCallback(async () => {
     ++keySessionEpoch.current
@@ -427,6 +460,29 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   // first, asks for one full refresh because events may have been missed.
   // Missed hints are kept across reconnects, but never across login epochs.
   const liveSession = session !== null && status !== 'login'
+  // Role changes made in another console need not publish workspace events.
+  useEffect(() => {
+    if (!liveSession || !session) return
+    const revalidate = async () => {
+      const current = sequence.current
+      const active = () => current === sequence.current && capturedEpoch === authEpoch.current
+      if (!active()) return
+      try {
+        const next = await api<ConsoleSession>('/api/v1/auth/session')
+        if (!active() || (next.username === session.username && next.role === session.role)) return
+        commitSession(captureSession(next))
+        await refresh()
+      } catch (cause) {
+        if (active() && cause instanceof ApiError && cause.status === 401) {
+          captureSession(null)
+          setStatus('login')
+        }
+      }
+    }
+    window.addEventListener('focus', revalidate)
+    return () => window.removeEventListener('focus', revalidate)
+  }, [captureSession, capturedEpoch, commitSession, liveSession, refresh, session])
+
   useEffect(() => {
     if (!liveSession) return
     live.setHidden(document.hidden)
@@ -488,10 +544,8 @@ export function useGatewayWorkspace(): GatewayWorkspace {
             clearTimeout(retry)
             retireReads()
             setKeyRestoreNotice(null)
-            setAuth(captureSession(null))
+            captureSession(null)
             setStatus('login')
-            // The session is gone: the answers cached for it must not outlive it.
-            void readCache.clear()
           }
         })
       }
@@ -517,10 +571,11 @@ export function useGatewayWorkspace(): GatewayWorkspace {
   }, [capturedEpoch, captureSession, live, liveSession, retireReads])
 
   const setSettings = useCallback((update: React.SetStateAction<Settings>) => {
+    if (capturedEpoch !== authEpoch.current) return
     const current = dataRef.current
     const settings = typeof update === 'function' ? update(current.settings) : update
     if (settings !== current.settings) publish({ ...current, settings })
-  }, [publish])
+  }, [capturedEpoch, publish])
 
   const setChannelGroups = useCallback((update: React.SetStateAction<WorkspaceData['channelGroups']>) => {
     const current = dataRef.current
@@ -564,6 +619,7 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     initialization,
     error,
     session,
+    sessionEpoch: capturedEpoch,
     keySession,
     keyRestoreNotice,
     ...data,
@@ -575,7 +631,9 @@ export function useGatewayWorkspace(): GatewayWorkspace {
     refresh,
     checkGateway,
     recheckSession: async () => {
-      if (session && loginScope.active && authEpoch.current === capturedEpoch) await checkGateway()
+      // A role callback must not supersede a pending session verdict.
+      if (!session || !loginScope.active || authEpoch.current !== capturedEpoch || unverifiedCheck.current) return
+      await checkGateway()
     },
     run,
     login,
@@ -592,6 +650,7 @@ export interface GatewayWorkspace extends WorkspaceData {
   initialization: boolean | null
   error: string
   session: ConsoleSession | null
+  sessionEpoch: number
   /** The panel of the client key this tab signed in with; null in a console session and when signed out. */
   keySession: KeyPanelData | null
   keyRestoreNotice: KeyRestoreNotice | null

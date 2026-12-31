@@ -191,12 +191,16 @@ export function orderedGroupPages(prefs: NavPrefs, group: NavGroupId): Page[] {
   return [...ordered, ...base.filter((page) => !ordered.includes(page))]
 }
 
-export function visibleNav(prefs: NavPrefs): { id: NavGroupId; labelKey: TranslationKey; pages: Page[] }[] {
+export function canOpenPage(page: Page, isAdmin: boolean): boolean {
+  return page !== 'Keys' || isAdmin
+}
+
+export function visibleNav(prefs: NavPrefs, isAdmin = true): { id: NavGroupId; labelKey: TranslationKey; pages: Page[] }[] {
   return navGroups
     .map((group) => ({
       id: group.id,
       labelKey: group.labelKey,
-      pages: orderedGroupPages(prefs, group.id).filter((page) => !prefs.hidden.includes(page)),
+      pages: orderedGroupPages(prefs, group.id).filter((page) => canOpenPage(page, isAdmin) && !prefs.hidden.includes(page)),
     }))
     .filter((group) => group.pages.length > 0)
 }
@@ -211,8 +215,8 @@ export function setPageHidden(prefs: NavPrefs, page: Page, hidden: boolean): Nav
 
 // The Octopus layout has no group headings and nothing to fold: it flattens
 // every visible page in group order (respecting the per-group order).
-export function flatNavPages(prefs: NavPrefs): Page[] {
-  return visibleNav(prefs).flatMap((group) => group.pages)
+export function flatNavPages(prefs: NavPrefs, isAdmin = true): Page[] {
+  return visibleNav(prefs, isAdmin).flatMap((group) => group.pages)
 }
 
 export function movePageInGroup(prefs: NavPrefs, page: Page, delta: number): NavPrefs {
@@ -247,10 +251,10 @@ export function setNavLayout(prefs: NavPrefs, layout: NavLayout): NavPrefs {
 // (the plaza owns channel prices); its bookmarks land on the plaza.
 const hashAliases: Record<string, Page> = { Analytics: 'Trends', Pricing: 'Plaza' }
 
-export function resolveHashPage(hash: string): Page {
+export function resolveHashPage(hash: string, isAdmin = true): Page {
   // A hash may carry a query (`#Insights?group=client` — the routing map's
   // client cards seed the Insights grouping); only the path names the page.
   const value = hash.replace(/^#/, '').split('?')[0]
-  if (isPage(value)) return value
+  if (isPage(value)) return canOpenPage(value, isAdmin) ? value : 'Overview'
   return hashAliases[value] ?? 'Overview'
 }

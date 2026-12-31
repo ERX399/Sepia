@@ -66,7 +66,7 @@ async function mount(t, initial = {}) {
     './read-cache': { readCache: { clear() { clears++ } } },
     './components/WorkspaceToast': { useWorkspaceToast: () => ({ notify: text => notifications.push(text) }) },
   }
-  const window = { HTMLIFrameElement: class {}, matchMedia: () => ({ matches: false }) }
+  const window = Object.assign(new EventTarget(), { HTMLIFrameElement: class {}, matchMedia: () => ({ matches: false }) })
   for (const [name, code] of modules) {
     const exports = {}
     runInNewContext(code, {
@@ -297,6 +297,51 @@ test('workspace expiry aborts siblings immediately and the outer gateway check p
   assert.equal(g.clears(), 1)
   assert.equal(g.calls.find(c => c.part === 'requests').signal.aborted, true)
   assert.equal(g.timers.size, 0)
+})
+
+test('demotion before the first complete snapshot retries all non-admin domains', async t => {
+  const g = await mount(t, { settings: unavailable })
+  assert.equal(g.current().status, 'error')
+  g.calls.length = 0
+  g.replies.settings = { shared_theme_enabled: true, shared_theme_mode: 'light', max_attempts: 9 }
+  g.replies.keys = () => {
+    g.gateway.session = { ...g.gateway.session, role: 'viewer', can_edit: false }
+    return new Response(null, { status: 403 })
+  }
+  await React.act(async () => g.current().checkGateway())
+  assert.equal(g.current().status, 'ready')
+  assert.equal(g.current().session.role, 'viewer')
+  assert.equal(g.current().version, '1')
+  assert.equal(g.current().settings.themeMode, 'light')
+  assert.equal(g.current().settings.retries, settings.defaultSettings.retries)
+  assert.equal(g.calls.filter(call => call.part === 'keys').length, 1)
+})
+
+test('a stalled session recheck after keys denial releases the queue and clears admin data', async t => {
+  const g = await mount(t, { keys: [{ id: 7 }] })
+  assert.equal(g.current().clientKeys.length, 1)
+  const session = g.gateway.session
+  let signal
+  g.gateway.session = init => {
+    signal = init.signal
+    return new Promise(() => {})
+  }
+  g.replies.keys = () => new Response(null, { status: 403 })
+  const refresh = g.current().refresh(undefined, ['keys'], { background: true })
+  const rejected = assert.rejects(refresh, { name: 'TimeoutError' })
+  await g.tick(14999)
+  assert.equal(signal.aborted, false)
+  await g.tick(1)
+  assert.equal(signal.aborted, true)
+  await rejected
+  assert.equal(g.current().status, 'error')
+  assert.equal(g.current().clientKeys.length, 0)
+
+  g.gateway.session = session
+  g.replies.keys = [{ id: 8 }]
+  await React.act(async () => g.current().checkGateway())
+  assert.equal(g.current().status, 'ready')
+  assert.equal(g.current().clientKeys[0].id, 8)
 })
 
 for (const status of [401, 403]) {

@@ -191,3 +191,12 @@ test('a hash resolves to its page, legacy Analytics to trends and removed Pricin
   assert.equal(resolveHashPage('#Insights?group=client'), 'Insights')
   assert.equal(resolveHashPage(''), 'Overview')
 })
+
+test('restricted navigation omits keys and redirects direct visits', () => {
+  assert.equal(resolveHashPage('#Keys', false), 'Overview')
+  assert.equal(resolveHashPage('#Keys?tab=usage', false), 'Overview')
+  assert.equal(resolveHashPage('#Keys', true), 'Keys')
+  assert.equal(resolveHashPage('#Settings', false), 'Settings')
+  assert.ok(!flatNavPages(defaultNavPrefs, false).includes('Keys'))
+  assert.ok(!visibleNav(defaultNavPrefs, false).some(group => group.pages.includes('Keys')))
+})

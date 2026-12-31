@@ -5,11 +5,24 @@ use axum::{Router, response::IntoResponse, routing::any};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
     policy::ClientPolicy,
-    server::{AppState, app},
+    server::{AppState, TrustedProxies, app, app_with_trusted_proxies},
 };
 use serde_json::{Value, json};
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 use tokio::net::TcpListener;
+
+fn proxied(state: AppState) -> Router {
+    app_with_trusted_proxies(
+        state,
+        TrustedProxies::new(&["127.0.0.1", "10.0.0.1"], true).unwrap(),
+    )
+}
 
 async fn serve(router: Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -26,7 +39,11 @@ async fn serve(router: Router) -> SocketAddr {
 
 /// OpenAI-compatible upstream answering every POST with a success payload.
 async fn upstream() -> SocketAddr {
-    let handler = || async move {
+    counting_upstream(Arc::default()).await
+}
+
+async fn counting_upstream(calls: Arc<AtomicUsize>) -> SocketAddr {
+    async fn answer() -> impl IntoResponse {
         axum::response::Json(json!({
             "id":"req_1","model":"gpt-test",
             "choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
@@ -34,6 +51,10 @@ async fn upstream() -> SocketAddr {
             "data":[{"embedding":[0.1],"index":0}]
         }))
         .into_response()
+    }
+    let handler = move || {
+        calls.fetch_add(1, Ordering::Relaxed);
+        answer()
     };
     serve(Router::new().fallback(any(handler))).await
 }
@@ -137,7 +158,7 @@ async fn trusted_proxy_honours_forwarded_address() {
     whitelist(&store, key_id, &["203.0.113.7"]).await;
     let mut state = AppState::for_testing(store.clone()).await;
     state.trusted_proxy = true;
-    let address = serve(app(state)).await;
+    let address = serve(proxied(state)).await;
 
     let forwarded = post(
         address,
@@ -168,7 +189,7 @@ async fn trusted_proxy_honours_forwarded_address() {
     assert_eq!(unknown.status(), 401);
 
     let requests = store.requests().await.unwrap();
-    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests.len(), 2);
     for record in requests {
         assert_eq!(record.client_ip.as_deref(), Some("203.0.113.7"));
     }
@@ -176,10 +197,13 @@ async fn trusted_proxy_honours_forwarded_address() {
 
 #[tokio::test]
 async fn untrusted_proxy_ignores_forwarded_address() {
-    let upstream = upstream().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let upstream = counting_upstream(calls.clone()).await;
     let (store, key_id, key, _directory) = seeded("client-ip-untrusted.db", upstream).await;
     whitelist(&store, key_id, &["203.0.113.7"]).await;
-    let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.trusted_proxy = true;
+    let address = serve(app(state)).await;
 
     let forged = post(
         address,
@@ -190,6 +214,7 @@ async fn untrusted_proxy_ignores_forwarded_address() {
     )
     .await;
     assert_eq!(forged.status(), 401);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
 
     whitelist(&store, key_id, &[]).await;
     let recorded = post(
@@ -202,7 +227,7 @@ async fn untrusted_proxy_ignores_forwarded_address() {
     .await;
     assert_eq!(recorded.status(), 200);
     let requests = store.requests().await.unwrap();
-    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].client_ip.as_deref(), Some("127.0.0.1"));
 }
 
@@ -213,7 +238,7 @@ async fn auxiliary_and_response_routes_use_the_forwarded_address() {
     whitelist(&store, key_id, &["203.0.113.7"]).await;
     let mut state = AppState::for_testing(store.clone()).await;
     state.trusted_proxy = true;
-    let address = serve(app(state)).await;
+    let address = serve(proxied(state)).await;
 
     let embeddings = post(
         address,
@@ -244,7 +269,7 @@ async fn auxiliary_and_response_routes_use_the_forwarded_address() {
     assert_eq!(direct.status(), 401);
 
     let requests = store.requests().await.unwrap();
-    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(requests.len(), 2);
     for record in requests {
         assert_eq!(record.client_ip.as_deref(), Some("203.0.113.7"));
     }
@@ -257,7 +282,7 @@ async fn response_lifecycle_and_conversations_enforce_ip_whitelists() {
         let (store, key_id, key, _directory) = seeded("response-ip.db", upstream).await;
         let mut state = AppState::for_testing(store.clone()).await;
         state.trusted_proxy = trusted_proxy;
-        let address = serve(app(state)).await;
+        let address = serve(proxied(state)).await;
         let client = reqwest::Client::new();
         let allowed_ip = if trusted_proxy {
             "203.0.113.7"
@@ -361,4 +386,76 @@ async fn response_lifecycle_and_conversations_enforce_ip_whitelists() {
             200
         );
     }
+}
+
+#[tokio::test]
+async fn untrusted_peer_cannot_change_passkey_challenge_bucket() {
+    // This is the only challenge consumer in this integration test process.
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("challenges.db"))
+        .await
+        .unwrap();
+    let mut state = AppState::for_testing(store).await;
+    state.trusted_proxy = true;
+    let direct = serve(app(state.clone())).await;
+    let trusted = serve(proxied(state)).await;
+    let client = reqwest::Client::new();
+    let challenge = |address: SocketAddr, i: u8| {
+        client
+            .post(format!(
+                "http://{address}/api/v1/auth/passkey/login/options"
+            ))
+            .header("x-forwarded-for", format!("192.0.2.{i}"))
+            .send()
+    };
+    for i in 1..=30 {
+        assert_eq!(challenge(direct, i).await.unwrap().status(), 200);
+    }
+    assert_eq!(challenge(direct, 31).await.unwrap().status(), 429);
+    assert_eq!(challenge(trusted, 31).await.unwrap().status(), 200);
+}
+
+#[tokio::test]
+async fn realtime_routes_use_the_same_trust_boundary() {
+    use tokio_tungstenite::{
+        connect_async,
+        tungstenite::{Error, client::IntoClientRequest},
+    };
+    let (store, id, key, _directory) = seeded("realtime-ip.db", upstream().await).await;
+    whitelist(&store, id, &["203.0.113.7"]).await;
+    let mut state = AppState::for_testing(store.clone()).await;
+    state.trusted_proxy = true;
+    let direct = serve(app(state.clone())).await;
+    let trusted = serve(proxied(state)).await;
+    for path in ["realtime", "live"] {
+        for (address, expected) in [(direct, 401), (trusted, 101)] {
+            let mut request = format!("ws://{address}/v1/{path}?model=gpt-test")
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+            let authenticated = reqwest::Client::new()
+                .get(format!("http://{address}"))
+                .bearer_auth(&key)
+                .build()
+                .unwrap();
+            request
+                .headers_mut()
+                .extend(authenticated.headers().clone());
+            let status = match connect_async(request).await {
+                Ok((_, response)) => response.status(),
+                Err(Error::Http(response)) => response.status(),
+                Err(_) => panic!("unexpected transport failure"),
+            };
+            assert_eq!(status, expected);
+        }
+    }
+    let recorded = store.requests().await.unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded
+            .iter()
+            .all(|row| row.client_ip.as_deref() == Some("203.0.113.7"))
+    );
 }

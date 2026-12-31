@@ -489,3 +489,23 @@ test('a partial read preserves field aliases and rejects malformed values withou
   assert.equal(report.failed.size, 2)
   assert.deepEqual(report.retry, [])
 })
+
+test('restricted partial snapshots cannot copy old administrative data back', async () => {
+  const old = { ...current, clientKeys: [{ id: 1 }], settings: { ...current.settings, retries: '9', sharedThemeEnabled: true, sidebarWidth: 288 } }
+  const snapshot = await loadWorkspaceSnapshot(fixtureFetch([]), () => old, ['requests'], 'day', false, undefined, false)
+  assert.equal(snapshot.clientKeys.length, 0)
+  assert.equal(snapshot.settings.language, old.settings.language)
+  assert.equal(snapshot.settings.retries, defaultSettings.retries)
+  assert.equal(snapshot.settings.sidebarWidth, 288)
+})
+
+test('a failed settings read still strips administrative data from a restricted partial commit', async () => {
+  const old = { ...current, clientKeys: [{ id: 7 }], settings: { ...current.settings, retries: '9' } }
+  const fetch = async url => url.endsWith('/settings') ? new Response(null, { status: 503 }) : Response.json([])
+  let committed
+  await assert.rejects(loadWorkspaceSnapshot(fetch, old, ['settings', 'requests'], 'day', false,
+    next => { committed = next }, false), { status: 503 })
+  assert.deepEqual(committed.clientKeys, [])
+  assert.equal(committed.settings.retries, defaultSettings.retries)
+  assert.equal(committed.settings.language, old.settings.language)
+})

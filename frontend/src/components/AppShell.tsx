@@ -34,6 +34,7 @@ import { gatewayDisplayHost } from '../gateway'
 import { resolveThemeMode, systemPrefersLight } from '../theme'
 import {
   allPages,
+  canOpenPage,
   flatNavPages,
   groupOf,
   navGroups,
@@ -90,9 +91,9 @@ function OctopusNav({
   prefs: NavPrefs
   onNavigate: (page: Page) => void
 }) {
-  const { settings } = useWorkspace()
+  const { settings, session } = useWorkspace()
   const t = useTranslation()
-  const pages = useMemo(() => flatNavPages(prefs), [prefs])
+  const pages = useMemo(() => flatNavPages(prefs, session?.role === 'admin'), [prefs, session?.role])
   const navRef = useRef<HTMLElement | null>(null)
   const activeRef = useRef<HTMLButtonElement | null>(null)
 
@@ -151,7 +152,7 @@ export function Sidebar({
   onNavigate: (page: Page) => void
   onOpenHelp: () => void
 }) {
-  const { settings, providers, plugins, clientKeys } = useWorkspace()
+  const { settings, providers, plugins, clientKeys, session } = useWorkspace()
   const t = useTranslation()
   const enabledCount = providers.filter((provider) => provider.enabled).length
   const [prefs, setPrefs] = useState<NavPrefs>(() => readNavPrefs())
@@ -160,7 +161,7 @@ export function Sidebar({
   const shown = settings.sharedThemeEnabled
     ? { ...prefs, layout: settings.navLayout, width: settings.sidebarWidth }
     : prefs
-  const groups = useMemo(() => visibleNav(prefs), [prefs])
+  const groups = useMemo(() => visibleNav(prefs, session?.role === 'admin'), [prefs, session?.role])
 
   useEffect(() => {
     writeNavPrefs(prefs)
@@ -187,7 +188,7 @@ export function Sidebar({
 
   const counts: Partial<Record<Page, number>> = {
     Providers: providers.length,
-    Keys: clientKeys.length,
+    Keys: session?.role === 'admin' ? clientKeys.length : undefined,
     Plugins: plugins.length,
   }
 
@@ -397,7 +398,7 @@ export function CommandPalette({
   onClose: () => void
   onNavigate: (page: Page) => void
 }) {
-  const { providers, plugins, routes, requests } = useWorkspace()
+  const { providers, plugins, routes, requests, session } = useWorkspace()
   const t = useTranslation()
   const [query, setQuery] = useState('')
   const [activeIndex, setActiveIndex] = useState(0)
@@ -406,13 +407,13 @@ export function CommandPalette({
   // sidebar, so the palette is always a way back to a hidden page.
   const pageItems: { label: string; page: Page; type: string; icon: LucideIcon }[] = useMemo(
     () =>
-      allPages.map((page) => ({
+      allPages.filter(page => canOpenPage(page, session?.role === 'admin')).map((page) => ({
         label: t(navPages[page].labelKey),
         page,
         type: t('page'),
         icon: pageIcons[page],
       })),
-    [t],
+    [t, session?.role],
   )
 
   const entityItems = useMemo(

@@ -1,10 +1,11 @@
 mod inbound;
+mod instance_lock;
 
 use sepia_gateway::{
     KeyStore,
     db_settings::{self, TransitionPhase},
     default_data_directory,
-    server::{AppState, app},
+    server::{AppState, TrustedProxies, app_with_trusted_proxies},
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -28,6 +29,7 @@ async fn main() -> Result<(), String> {
     }
     db_settings::create_data_directory(&directory).map_err(|_| "data directory is unavailable")?;
     await_handoff_parent();
+    let _directory_lock = instance_lock::InstanceDirectoryLock::acquire(&directory)?;
     let mut transition = db_settings::read_transition(&directory)?;
     if transition
         .as_ref()
@@ -130,6 +132,7 @@ async fn main() -> Result<(), String> {
     let Startup {
         listener,
         state,
+        trusted_proxies,
         _database_guard,
         _epoch_ticker,
     } = startup;
@@ -141,7 +144,12 @@ async fn main() -> Result<(), String> {
             .map_err(|_| "listen address unavailable")?
     );
     let snapshots = state.snapshots.clone();
-    inbound::serve(listener, app(state), snapshots).await
+    inbound::serve(
+        listener,
+        app_with_trusted_proxies(state, trusted_proxies),
+        snapshots,
+    )
+    .await
 }
 
 fn frontend_directory() -> Result<PathBuf, String> {
@@ -168,6 +176,7 @@ fn frontend_directory() -> Result<PathBuf, String> {
 struct Startup {
     listener: tokio::net::TcpListener,
     state: AppState,
+    trusted_proxies: TrustedProxies,
     _database_guard: Option<db_settings::DatabaseLock>,
     _epoch_ticker: tokio::task::JoinHandle<()>,
 }
@@ -181,6 +190,8 @@ async fn start_gateway(
     frontend: &Path,
     switching: bool,
 ) -> Result<Startup, String> {
+    let trusted_proxy = std::env::var("SEPIA_TRUSTED_PROXY").ok().as_deref() == Some("true");
+    let trusted_proxies = TrustedProxies::load(directory, trusted_proxy)?;
     let key_source = KeyStore::source(directory)?;
     let mut keys = KeyStore::load(&key_source, directory)?;
     let (config, _) = db_settings::effective_config(directory)?;
@@ -265,7 +276,6 @@ async fn start_gateway(
     }
     let address = std::env::var("SEPIA_LISTEN").unwrap_or_else(|_| "127.0.0.1:5000".into());
     let non_loopback = !address.starts_with("127.0.0.1:") && !address.starts_with("[::1]:");
-    let trusted_proxy = std::env::var("SEPIA_TRUSTED_PROXY").ok().as_deref() == Some("true");
     if non_loopback && !trusted_proxy {
         return Err("non-loopback listen requires SEPIA_TRUSTED_PROXY=true".into());
     }
@@ -320,6 +330,7 @@ async fn start_gateway(
     Ok(Startup {
         listener,
         state,
+        trusted_proxies,
         _database_guard: database_guard,
         _epoch_ticker: epoch_ticker,
     })
