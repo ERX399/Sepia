@@ -1020,7 +1020,11 @@ async fn backup_recovery_setup(
             state.keys.clone(),
             input.recovery_password.clone(),
         );
+        // A disconnected request must not leave an old-key write running
+        // past the restore's final check of the settings it will retain.
+        let activity = state.maintenance().track();
         crate::backup::blocking(move || {
+            let _activity = activity;
             crate::backup::configure_recovery(&directory, &keys, &phrase)
         })
         .await
@@ -1252,26 +1256,33 @@ async fn backup_import_begin(
     // An upload nothing has been written to for a day was abandoned; a live
     // one keeps its file, so two uploads no longer discard each other.
     const ABANDONED_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-    let stale = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(".upload-") && name.ends_with(".part"))
-        })
-        .filter(|path| {
-            std::fs::metadata(path)
-                .and_then(|metadata| metadata.modified())
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".upload-"))
+            .and_then(|name| name.strip_suffix(".part"))
+            .filter(|id| valid_upload_id(id))
+        else {
+            continue;
+        };
+        let path = entry.path();
+        let abandoned = || {
+            std::fs::symlink_metadata(&path)
                 .ok()
+                .filter(|metadata| metadata.is_file())
+                .and_then(|metadata| metadata.modified().ok())
                 .and_then(|modified| modified.elapsed().ok())
                 .is_some_and(|idle| idle > ABANDONED_UPLOAD)
-        })
-        .collect::<Vec<_>>();
-    for path in stale {
-        let _ = std::fs::remove_file(path);
+        };
+        // Never take the writer away from a fresh upload. A resumed chunk
+        // might have just finished, so recheck the age under the same guard.
+        if abandoned()
+            && let Some(_writer) = state.backup_import_jobs.try_writer(id)
+            && abandoned()
+        {
+            let _ = std::fs::remove_file(&path);
+        }
     }
     let id = hex::encode(rand::random::<[u8; 16]>());
     let part = upload_part_path(&state.data_directory, &id);
@@ -1389,6 +1400,9 @@ async fn backup_import_abort(
     if !valid_upload_id(&query.upload_id) {
         return StatusCode::NO_CONTENT.into_response();
     }
+    let Some(_writer) = state.backup_import_jobs.try_writer(&query.upload_id) else {
+        return error(StatusCode::CONFLICT, "backup upload busy or sealed");
+    };
     let _ = std::fs::remove_file(upload_part_path(&state.data_directory, &query.upload_id));
     StatusCode::NO_CONTENT.into_response()
 }
