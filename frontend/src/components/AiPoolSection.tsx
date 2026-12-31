@@ -162,6 +162,7 @@ export function AiPoolSection() {
         if (updated?.id === id) saved = mapAiPoolService(updated)
       }
       if (!isMounted()) return false
+      if (enabledOnly) setToggleUnsupported(false)
       // A concurrent list read may already show a replacement with the same ID.
       if (change === 'delete' && currentServices.current.includes(service)) {
         publish(currentServices.current.filter(row => row !== service))
@@ -197,7 +198,10 @@ export function AiPoolSection() {
   const save = async (draft: AiPoolServiceDraft) => {
     if (editing) return write(editing, draft)
     if (form !== 'new') return false
-    await api('/api/v1/ai/pool', { method: 'POST', body: JSON.stringify(aiServiceInput(draft)) })
+    await api('/api/v1/ai/pool', {
+      method: 'POST',
+      body: JSON.stringify(aiServiceInput(draft, { keepEnabled: true })),
+    })
     await load()
     return true
   }

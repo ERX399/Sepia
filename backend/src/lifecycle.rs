@@ -391,6 +391,8 @@ impl Drop for RequestGuard {
                             observer.observe(&request_id, outcome.status);
                         }
                     }
+                    // The row is gone or was already settled elsewhere: the
+                    // stored outcome is not this guard's, so nothing is observed.
                     Ok(false) => {}
                     Err(cause) => {
                         eprintln!("request settlement failed for {request_id}: {cause}");

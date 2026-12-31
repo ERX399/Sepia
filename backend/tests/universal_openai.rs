@@ -560,7 +560,7 @@ mod maintenance {
         if matches!(case, Case::ResponseWriteFailed | Case::SettlementFailed) {
             assert_eq!(
                 freeze.err().as_deref(),
-                Some("database switch cancelled because request finalization failed")
+                Some("request finalization failed within the maintenance window")
             );
             assert!(state.maintenance().try_activity().is_some());
             assert_eq!(counts.0, i64::from(case == Case::SettlementFailed));
@@ -591,8 +591,6 @@ mod maintenance {
     #[tokio::test]
     async fn drain_interrupts_persistent_waits() {
         for case in [
-            Case::Submit,
-            Case::SubmitBody,
             Case::Poll,
             Case::PollBody,
             Case::RetryAfter,
@@ -602,6 +600,65 @@ mod maintenance {
             timeout(Duration::from_secs(10), check_drain(case))
                 .await
                 .unwrap_or_else(|_| panic!("timed out at {case:?}"));
+        }
+    }
+
+    /// The upstream has accepted the submission (it answered the POST), so a
+    /// drain waits for the reply that names the task instead of discarding it
+    /// and leaving the client to resubmit a billable request. The drain budget
+    /// bounds the wait; the operation is cancelled, never the request.
+    #[tokio::test]
+    async fn drain_waits_for_an_accepted_submission_instead_of_interrupting_it() {
+        for case in [Case::Submit, Case::SubmitBody] {
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let upstream = serve(
+                Router::new()
+                    .route("/v1/responses", post(submit))
+                    .with_state(Upstream(case, tx, Arc::new(Barrier::new(2)))),
+            )
+            .await;
+            let (store, key, _directory) = store_with_route(
+                &format!("drain-submit-{case:?}.db"),
+                ProviderProtocol::OpenAIResponsesOnly,
+                upstream,
+            )
+            .await;
+            let state = AppState::for_testing(store.clone()).await;
+            let address = serve(app(state.clone())).await;
+            let queued: Value = reqwest::Client::new()
+                .post(format!("http://{address}/v1/responses"))
+                .bearer_auth(&key)
+                .json(&json!({"model":"chat","input":"start","background":true}))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(queued["status"], "queued");
+            let id = queued["id"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("resp_")
+                .unwrap();
+            let accepted = match case {
+                Case::SubmitBody => "body",
+                _ => "submit",
+            };
+            assert_eq!(events.recv().await, Some(accepted));
+            let drained = state.maintenance().enter(Duration::from_millis(500)).await;
+            assert_eq!(
+                drained.err().as_deref(),
+                Some("active requests did not drain within the maintenance window")
+            );
+            assert!(!state.response_tasks.lock().unwrap().is_empty());
+            let stored = store.response(1, id).await.unwrap().unwrap();
+            assert!(!stored.cancel_requested);
+            assert_ne!(stored.status, "cancelled");
+            // The refused freeze left admissions open.
+            assert!(state.maintenance().try_activity().is_some());
         }
     }
 

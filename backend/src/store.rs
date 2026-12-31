@@ -32,8 +32,10 @@ pub struct ProviderCreateOptions<'a> {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RouteWriteError {
-    #[error("another route is already the default")]
-    DefaultConflict,
+    /// Names the route slug, so an operator with two legacy defaults knows
+    /// which one to clear (through MCP `update_route`).
+    #[error("another route is already the default: {0}")]
+    DefaultConflict(String),
     #[error("{0}")]
     Other(String),
 }
@@ -3247,13 +3249,14 @@ impl Store {
         is_default: bool,
     ) -> Result<(), RouteWriteError> {
         if is_default {
-            let defaults =
-                sqlx::query_scalar::<_, i64>("SELECT id FROM routes WHERE is_default = 1 LIMIT 2")
-                    .fetch_all(tx)
-                    .await
-                    .map_err(|e| e.to_string())?;
-            if defaults.into_iter().any(|other| Some(other) != id) {
-                return Err(RouteWriteError::DefaultConflict);
+            let defaults = sqlx::query_as::<_, (i64, String)>(
+                "SELECT id, slug FROM routes WHERE is_default = 1 LIMIT 2",
+            )
+            .fetch_all(tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if let Some((_, slug)) = defaults.into_iter().find(|(other, _)| Some(*other) != id) {
+                return Err(RouteWriteError::DefaultConflict(slug));
             }
         }
         Ok(())

@@ -328,6 +328,7 @@ impl Store {
         &self,
         id: i64,
         input: AiPoolServiceInput,
+        enabled: Option<bool>,
         key_store: &KeyStore,
     ) -> Result<AiPoolService, String> {
         validate(&input)?;
@@ -370,7 +371,7 @@ impl Store {
             }
         };
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        sqlx::query("UPDATE ai_pool_services SET name = ?, endpoint = ?, nonce = ?, ciphertext = ?, model = ?, models = ?, timeout_seconds = ?, concurrency = ?, enabled = ?, provider_id = ?, updated_at = datetime('now') WHERE id = ?")
+        sqlx::query("UPDATE ai_pool_services SET name = ?, endpoint = ?, nonce = ?, ciphertext = ?, model = ?, models = ?, timeout_seconds = ?, concurrency = ?, enabled = COALESCE(?, enabled), provider_id = ?, updated_at = datetime('now') WHERE id = ?")
             .bind(input.name.trim())
             .bind(endpoint)
             .bind(nonce)
@@ -379,7 +380,7 @@ impl Store {
             .bind(serde_json::to_string(&input.models).map_err(|e| e.to_string())?)
             .bind(input.timeout_seconds)
             .bind(input.concurrency)
-            .bind(input.enabled)
+            .bind(enabled)
             .bind(input.provider_id)
             .bind(id)
             .execute(&mut tx)
@@ -591,17 +592,16 @@ pub struct PoolServiceBody {
     timeout_seconds: i64,
     #[serde(default = "default_concurrency")]
     concurrency: i64,
-    #[serde(default = "default_enabled")]
-    enabled: bool,
+    /// Omitted on update keeps the stored switch, so an edit form cannot
+    /// undo a toggle made elsewhere while it was open.
+    #[serde(default)]
+    enabled: Option<bool>,
 }
 fn default_timeout() -> i64 {
     60
 }
 fn default_concurrency() -> i64 {
     2
-}
-fn default_enabled() -> bool {
-    true
 }
 impl PoolServiceBody {
     fn into_input(self) -> AiPoolServiceInput {
@@ -613,7 +613,7 @@ impl PoolServiceBody {
             models: self.models,
             timeout_seconds: self.timeout_seconds,
             concurrency: self.concurrency,
-            enabled: self.enabled,
+            enabled: self.enabled.unwrap_or(true),
             provider_id: self.provider_id,
         }
     }
@@ -648,7 +648,7 @@ struct PoolEnabledBody {
 }
 
 enum PoolEdit {
-    Replace(AiPoolServiceInput),
+    Replace(AiPoolServiceInput, Option<bool>),
     Enabled(bool),
 }
 
@@ -665,7 +665,8 @@ async fn update_pool_service(
     Path(id): Path<i64>,
     Json(body): Json<PoolServiceBody>,
 ) -> Response {
-    apply_pool_edit(state, id, PoolEdit::Replace(body.into_input())).await
+    let enabled = body.enabled;
+    apply_pool_edit(state, id, PoolEdit::Replace(body.into_input(), enabled)).await
 }
 
 async fn apply_pool_edit(state: AppState, id: i64, change: PoolEdit) -> Response {
@@ -680,9 +681,9 @@ async fn apply_pool_edit(state: AppState, id: i64, change: PoolEdit) -> Response
     let update = tokio::spawn(async move {
         let _edit = edit;
         let service = match change {
-            PoolEdit::Replace(input) => state
+            PoolEdit::Replace(input, enabled) => state
                 .store
-                .update_ai_pool_service(id, input, &state.keys)
+                .update_ai_pool_service(id, input, enabled, &state.keys)
                 .await
                 .map_err(|message| (StatusCode::BAD_REQUEST, message)),
             PoolEdit::Enabled(enabled) => state
@@ -1997,7 +1998,7 @@ mod concurrency_tests {
             models: vec![],
             timeout_seconds: 10,
             concurrency,
-            enabled: true,
+            enabled: Some(true),
         })
     }
 

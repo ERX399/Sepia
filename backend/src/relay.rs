@@ -165,10 +165,13 @@ pub(crate) async fn poll_persistent_response(
     };
     // The upstream has already accepted this submission: a maintenance freeze
     // must not discard the reply that names the task. Only a real read error
-    // fails it; the freeze interrupts the polling that follows instead.
-    let mut value = match read_persistent_json(response).await {
-        Ok(value) => value,
-        Err(_) => return failed("invalid upstream background submission response"),
+    // fails it; the freeze interrupts the polling that follows instead. The
+    // read itself is bounded by the first-byte budget so a body that never
+    // arrives cannot hold the request (and a drain) open forever.
+    let mut value = match tokio::time::timeout(timeout, read_persistent_json(response)).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(_)) => return failed("invalid upstream background submission response"),
+        Err(_) => return failed("upstream background submission response timed out"),
     };
     let active = |value: &Value| matches!(value["status"].as_str(), Some("queued" | "in_progress"));
     if !active(&value) {

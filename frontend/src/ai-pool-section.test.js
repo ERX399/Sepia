@@ -99,7 +99,8 @@ test('a delayed toggle blocks editing only its row through failed readback', asy
   const form = first('Modal').children.props
   await act(() => form.onSave({ ...serviceDraftFrom(form.service), concurrency: '6' }))
   assert.equal(writes[1].path, '/api/v1/ai/pool/1')
-  assert.equal(writes[1].enabled, true)
+  // An edit leaves the switch to its own endpoint.
+  assert.equal(writes[1].enabled, undefined)
   assert.equal(writes[1].concurrency, 6)
   await act(form.onClose)
   assert.ok(toggle(1).disabled)

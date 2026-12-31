@@ -52,7 +52,10 @@ export function validateAiServiceDraft(draft: AiPoolServiceDraft, editing: boole
   return null
 }
 
-export function aiServiceInput(draft: AiPoolServiceDraft) {
+export function aiServiceInput(
+  draft: AiPoolServiceDraft,
+  { keepEnabled = false }: { keepEnabled?: boolean } = {},
+) {
   return {
     name: draft.name.trim(),
     provider_id: draft.providerId,
@@ -62,7 +65,8 @@ export function aiServiceInput(draft: AiPoolServiceDraft) {
     models: draft.models,
     timeout_seconds: Number(draft.timeoutSeconds),
     concurrency: Number(draft.concurrency),
-    enabled: draft.enabled,
+    // The switch has its own endpoint; an edit leaves it untouched.
+    ...(keepEnabled ? { enabled: draft.enabled } : {}),
   }
 }
 

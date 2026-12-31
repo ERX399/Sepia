@@ -2474,7 +2474,7 @@ async fn refresh_runtime_after_write(
 
 fn route_write_error(cause: crate::store::RouteWriteError) -> Response {
     let status = match cause {
-        crate::store::RouteWriteError::DefaultConflict => StatusCode::CONFLICT,
+        crate::store::RouteWriteError::DefaultConflict(_) => StatusCode::CONFLICT,
         crate::store::RouteWriteError::Other(_) => StatusCode::BAD_REQUEST,
     };
     error(status, cause.to_string())

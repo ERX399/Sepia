@@ -171,11 +171,11 @@ impl Maintenance {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        let failed = tokio::time::timeout(limit, drain)
-            .await
-            .map_err(|_| "active requests did not drain; database switch cancelled".to_string())?;
+        let failed = tokio::time::timeout(limit, drain).await.map_err(|_| {
+            "active requests did not drain within the maintenance window".to_string()
+        })?;
         if failed {
-            return Err("database switch cancelled because request finalization failed".into());
+            return Err("request finalization failed within the maintenance window".into());
         }
         Ok(guard)
     }

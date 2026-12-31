@@ -27,8 +27,13 @@ test('service draft validation mirrors backend limits', () => {
 })
 
 test('service input trims and converts to wire fields', () => {
-  const input = aiServiceInput(draft({ name: ' Planner ', endpoint: ' https://ai.example/v1 ', secret: ' sk-test ', timeoutSeconds: '90', concurrency: '4' }))
+  const input = aiServiceInput(draft({ name: ' Planner ', endpoint: ' https://ai.example/v1 ', secret: ' sk-test ', timeoutSeconds: '90', concurrency: '4' }), { keepEnabled: true })
   assert.deepEqual(input, { name: 'Planner', provider_id: null, endpoint: 'https://ai.example/v1', secret: 'sk-test', model: 'planner-x', models: [], timeout_seconds: 90, concurrency: 4, enabled: true })
+})
+
+test('an edit leaves the switch to its own endpoint', () => {
+  const input = aiServiceInput(draft({ enabled: false }))
+  assert.equal('enabled' in input, false)
 })
 
 test('service mapping round-trips through the edit draft', () => {
