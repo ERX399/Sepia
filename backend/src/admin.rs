@@ -1784,8 +1784,11 @@ async fn cancel_provider_model_sync(
 ) -> Response {
     match state.model_sync_jobs.running(id) {
         Some(job) => {
-            job.cancel();
-            (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+            if job.try_cancel() {
+                (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+            } else {
+                error(StatusCode::CONFLICT, "model sync is already writing")
+            }
         }
         None => error(StatusCode::CONFLICT, "no model sync in progress"),
     }
