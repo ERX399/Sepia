@@ -2033,6 +2033,32 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
         crate::normalize::ModelNormalizer::new(&rules),
     );
     let (source, fetched_at) = state.store.catalog_meta().await?;
+    // All-time served tokens per provider: ONE window read of the
+    // `served_provider` dimension (successful requests only) for the whole
+    // catalog, never one query per channel. `from = None` starts at
+    // MIN(created_at); the read rolls at most READ_ROLL_HOURS closed hours
+    // itself and scans every hour outside the rollup coverage raw, so the
+    // first catalog reads after the rollup upgrade — or on a long history
+    // the background task has not walked back yet — can be slow until
+    // coverage catches up. Answers stay exact either way.
+    let served_tokens: std::collections::HashMap<i64, i64> = state
+        .store
+        .rollup_window(
+            &[crate::rollup::SERVED_PROVIDER_DIM],
+            None,
+            None,
+            crate::rollup::Bucket::None,
+            None,
+        )
+        .await?
+        .iter()
+        .filter_map(|row| {
+            row.group
+                .parse::<i64>()
+                .ok()
+                .map(|id| (id, row.input_tokens + row.output_tokens))
+        })
+        .collect();
     let mut models: Vec<(String, serde_json::Value)> = Vec::new();
     for provider in &providers {
         let keys = keys.remove(&provider.id).unwrap_or_default();
@@ -2047,6 +2073,7 @@ pub(crate) async fn model_catalog_value(state: &AppState) -> Result<Value, Strin
                 "protocol": provider.protocol,
                 "enabled": provider.enabled,
                 "key_count": keys.iter().filter(|key| key.models.as_ref().is_none_or(|models| models.iter().any(|item| item == model))).count(),
+                "tokens": served_tokens.get(&provider.id).copied().unwrap_or(0),
                 "input_price_micros": price.and_then(|(_, _, input, _, _, _)| (*input > 0).then_some(*input)),
                 "output_price_micros": price.and_then(|(_, _, _, output, _, _)| (*output > 0).then_some(*output)),
                 "cache_read_price_micros": price.and_then(|(_, _, _, _, cache, _)| (*cache > 0).then_some(*cache)),

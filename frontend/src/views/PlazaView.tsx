@@ -23,7 +23,7 @@ import { useWorkspace, useLocale, useTranslation } from '../workspace'
 import { api, ApiError, mapMetadataSyncAnswer, mapMetadataSyncJob, type ApiMetadataSyncJob, type ApiMetadataSyncResult, type MetadataSyncJob } from '../api'
 import { pollSyncJob } from '../sync-poll'
 import { CopyButton, ProviderMark } from '../components/Provider'
-import { Modal, SectionHeading, StatusText, Toggle, useIsDarkSurface } from '../components/UI'
+import { InfoTip, Modal, SectionHeading, StatusText, Toggle, useIsDarkSurface } from '../components/UI'
 import { Dropdown } from '../components/Dropdown'
 import { PlazaReference } from '../components/PlazaReference'
 import { PlazaPriceEditor, type PriceTarget } from '../components/PlazaPriceEditor'
@@ -55,6 +55,7 @@ import { strategyLabelKey } from '../route-strategy'
 import { getModelBrand, ModelAvatar } from '../model-brand'
 import { formatRequestDateTime } from '../analytics'
 import { currencyCode } from '../display-format.ts'
+import { formatCount } from '../usage'
 
 const METADATA_SYNC_PATH = '/api/v1/models/metadata/sync'
 const DEFAULT_FILTERS = {
@@ -435,6 +436,18 @@ export function PlazaView() {
     return [...seen.entries()].sort((a, b) => a[1].localeCompare(b[1]))
   }, [models])
 
+  // Every channel of one provider carries the same provider-wide all-time
+  // token total, so the first channel seen names the provider's total.
+  const providerTokens = useMemo(() => {
+    const totals = new Map<number, number>()
+    for (const model of models) {
+      for (const channel of model.channels) {
+        if (!totals.has(channel.providerId)) totals.set(channel.providerId, channel.tokens)
+      }
+    }
+    return totals
+  }, [models])
+
   const groupOptions = useMemo(() => {
     const seen = new Set<string>()
     for (const model of models) {
@@ -808,7 +821,7 @@ export function PlazaView() {
                 <div className="plaza-provider-info">
                   <strong>{provider.name}</strong>
                   <span>
-                    {groupLabel(provider.group)} · {t('plazaProviderModels', { count: provider.modelsList.length })}
+                    {groupLabel(provider.group)} · {t('plazaProviderModels', { count: provider.modelsList.length })} · {t('plazaChannelTokens', { count: formatCount(providerTokens.get(provider.id) ?? 0, locale) })}
                   </span>
                 </div>
                 <StatusText tone={provider.enabled ? 'positive' : 'neutral'}>
@@ -919,6 +932,9 @@ export function PlazaView() {
                     <strong>{channel.provider}</strong>
                     <span>{groupLabel(channel.groupId)}</span>
                     <span>{t('plazaKeysServe', { count: channel.keyCount })}</span>
+                    <span className="tabular">
+                      {t('plazaChannelTokens', { count: formatCount(channel.tokens, locale) })} <InfoTip text={t('plazaChannelTokensHint')} />
+                    </span>
                     <StatusText tone={available ? 'positive' : 'neutral'}>
                       {t(available ? 'plazaAvailable' : 'plazaUnavailable')}
                     </StatusText>
