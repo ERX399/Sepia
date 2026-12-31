@@ -5159,6 +5159,10 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/update/check", get(crate::self_update::check_update))
         .route("/update/status", get(crate::self_update::update_status))
         .route("/update/hint", get(crate::self_update::update_hint))
+        .route(
+            "/update/mirrors/probe",
+            post(crate::self_update::update_mirrors_probe),
+        )
         .route("/update", post(crate::self_update::apply_update))
         .route("/users", get(users).post(create_user))
         .route("/users/{id}/role", post(set_user_role))

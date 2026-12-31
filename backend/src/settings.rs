@@ -652,6 +652,7 @@ impl Store {
             "proxy_pool_enabled",
             "require_totp_for_key_copy",
             "sing_box_path",
+            "update_mirrors",
             "workspace_name",
             "gateway_deployment",
             "gateway_protocol",
@@ -754,6 +755,7 @@ impl Store {
         if key == "sing_box_path" && !value.is_string() {
             return Err("sing_box_path must be a string".into());
         }
+        crate::self_update::validate_mirrors(value)?;
         // The theme every console of this gateway shows while
         // `shared_theme_enabled` is on. Each part is checked on its own, so a
         // value that reaches the store through MCP or a partial console save

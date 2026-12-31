@@ -239,6 +239,223 @@ pub fn current_version() -> semver::Version {
 pub fn update_source() -> String {
     std::env::var("SEPIA_UPDATE_SOURCE").unwrap_or_else(|_| DEFAULT_SOURCE.into())
 }
+/// GitHub accelerator prefixes the gateway tries ahead of the direct
+/// download when no `update_mirrors` setting is stored (an explicit empty
+/// list means "official GitHub only"). Each is prepended to the release
+/// asset URL; a dead one costs one probe and is never used.
+pub const BUILTIN_MIRRORS: &[&str] = &["https://ghproxy.net/", "https://gh-proxy.com/"];
+
+const MAX_MIRRORS: usize = 16;
+const MAX_MIRROR_LENGTH: usize = 200;
+
+/// `update_mirrors` workspace setting: an array of URL prefixes.
+pub fn validate_mirrors(value: &Value) -> Result<(), String> {
+    let items = value
+        .as_array()
+        .ok_or("update_mirrors must be an array of URL prefixes")?;
+    if items.len() > MAX_MIRRORS {
+        return Err(format!("update_mirrors accepts at most {MAX_MIRRORS} prefixes"));
+    }
+    for item in items {
+        let text = item.as_str().ok_or("update_mirrors entries must be strings")?;
+        let valid = text.len() <= MAX_MIRROR_LENGTH
+            && (text.starts_with("https://") || text.starts_with("http://"))
+            && !text.chars().any(char::is_whitespace)
+            && reqwest::Url::parse(text).is_ok();
+        if !valid {
+            return Err(format!("update_mirrors entry is not an http(s) URL prefix: {text}"));
+        }
+    }
+    Ok(())
+}
+
+/// The download prefixes in effect: the stored setting, else the builtins.
+pub fn effective_mirrors(stored: Option<&Value>) -> Vec<String> {
+    match stored {
+        Some(value) => value
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        None => BUILTIN_MIRRORS.iter().map(|prefix| prefix.to_string()).collect(),
+    }
+}
+
+/// Every URL the archive may be fetched from, fastest-route candidates
+/// first and the official URL last; a prefix already naming the asset URL
+/// yields only that URL.
+pub fn mirror_urls(mirrors: &[String], asset_url: &str) -> Vec<String> {
+    let mut urls = Vec::with_capacity(mirrors.len() + 1);
+    for mirror in mirrors {
+        let url = format!("{mirror}{asset_url}");
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    if !urls.iter().any(|url| url == asset_url) {
+        urls.push(asset_url.to_string());
+    }
+    urls
+}
+
+/// How long a speed ranking of one release archive is reused.
+const MIRROR_RANKING_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+/// Bytes of the archive a probe fetches: enough for a throughput figure, small
+/// enough that a slow route does not hold the update back.
+const MIRROR_PROBE_BYTES: u64 = 256 * 1024;
+/// One probe's whole budget, headers included.
+const MIRROR_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+#[derive(Clone, Default)]
+pub struct MirrorRoutes(std::sync::Arc<std::sync::Mutex<MirrorRanking>>);
+
+#[derive(Default)]
+struct MirrorRanking {
+    asset_url: String,
+    ranked_at: Option<std::time::Instant>,
+    urls: Vec<String>,
+}
+
+/// One route's probe result, as the console's speed test reports it.
+#[derive(Clone, Debug, Serialize)]
+pub struct MirrorProbe {
+    /// The full URL the archive would be fetched from.
+    pub url: String,
+    /// The accelerator prefix this route adds; `None` for the official URL.
+    pub mirror: Option<String>,
+    pub bytes_per_second: Option<f64>,
+    pub error: Option<String>,
+}
+
+impl MirrorRoutes {
+    /// Orders `urls` by a probe of each (concurrently). Routes that answer
+    /// rank by throughput, routes that fail follow in their given order
+    /// behind the working ones, so a retry still reaches them.
+    async fn rank(client: &reqwest::Client, urls: &[String]) -> Vec<(String, Option<f64>)> {
+        let probes = futures_util::future::join_all(urls.iter().map(|url| async {
+            let started = std::time::Instant::now();
+            match probe_route(client, url).await {
+                Ok(bytes) => (url.clone(), Some(bytes as f64 / started.elapsed().as_secs_f64().max(0.001))),
+                Err(_) => (url.clone(), None),
+            }
+        }))
+        .await;
+        let mut probes = probes;
+        probes.sort_by(|left, right| {
+            right
+                .1
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&left.1.unwrap_or(f64::NEG_INFINITY))
+        });
+        probes
+    }
+
+    /// Candidate URLs for `asset_url`, best first. A ranking younger than
+    /// `MIRROR_RANKING_TTL` is reused; otherwise every route is probed once
+    /// (through the same client the download uses, proxy pool included).
+    pub async fn candidates(&self, client: &reqwest::Client, mirrors: &[String], asset_url: &str) -> Vec<String> {
+        let urls = mirror_urls(mirrors, asset_url);
+        {
+            let ranking = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if ranking.asset_url == asset_url
+                && ranking.urls.len() == urls.len()
+                && ranking.ranked_at.is_some_and(|at| at.elapsed() < MIRROR_RANKING_TTL)
+            {
+                return ranking.urls.clone();
+            }
+        }
+        let ranked = Self::rank(client, &urls).await;
+        let ordered: Vec<String> = ranked.into_iter().map(|(url, _)| url).collect();
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = MirrorRanking {
+            asset_url: asset_url.to_string(),
+            ranked_at: Some(std::time::Instant::now()),
+            urls: ordered.clone(),
+        };
+        ordered
+    }
+}
+
+/// Fetches the first `MIRROR_PROBE_BYTES` of the archive through one route.
+async fn probe_route(client: &reqwest::Client, url: &str) -> Result<u64, String> {
+    let response = tokio::time::timeout(
+        MIRROR_PROBE_TIMEOUT,
+        client
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes=0-{}", MIRROR_PROBE_BYTES - 1))
+            .send(),
+    )
+    .await
+    .map_err(|_| "no response within the probe timeout".to_string())?
+    .map_err(|error| format!("unreachable: {error}"))?;
+    let status = response.status();
+    if !(status.is_success() || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE) {
+        return Err(format!("HTTP {status}"));
+    }
+    let mut stream = response.bytes_stream();
+    let mut bytes = 0u64;
+    while let Some(chunk) = tokio::time::timeout(MIRROR_PROBE_TIMEOUT, stream.next())
+        .await
+        .map_err(|_| "probe stalled".to_string())?
+    {
+        bytes += chunk.map_err(|_| "probe body interrupted".to_string())?.len() as u64;
+        if bytes >= MIRROR_PROBE_BYTES {
+            break;
+        }
+    }
+    Ok(bytes)
+}
+
+/// `POST /api/v1/update/mirrors/probe`: measures every route the newest
+/// release's archive can take, so the console can show which is fastest
+/// before an update. Reuses a ranking younger than the TTL.
+pub async fn update_mirrors_probe(State(state): State<AppState>) -> axum::response::Response {
+    let release = match lookup_release(&state).await {
+        Ok(release) => release,
+        Err(message) => {
+            return (StatusCode::BAD_GATEWAY, Json(json!({ "error": message }))).into_response();
+        }
+    };
+    let Ok((asset_url, _, _)) = release_asset_urls(&release) else {
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "release has no archive for this platform" })))
+            .into_response();
+    };
+    let stored = state.store.settings().await.ok().and_then(|map| map.get("update_mirrors").cloned());
+    let mirrors = effective_mirrors(stored.as_ref());
+    let selection = state
+        .proxies
+        .select_default(&state.store, &state.keys, true, 10, false, github_client().unwrap_or_default())
+        .await;
+    let urls = mirror_urls(&mirrors, &asset_url);
+    let started = std::time::Instant::now();
+    let probes = futures_util::future::join_all(urls.iter().map(|url| async {
+        let started = std::time::Instant::now();
+        let (bytes_per_second, error) = match probe_route(&selection.client, url).await {
+            Ok(bytes) => (Some(bytes as f64 / started.elapsed().as_secs_f64().max(0.001)), None),
+            Err(message) => (None, Some(message)),
+        };
+        MirrorProbe {
+            url: url.clone(),
+            mirror: mirrors.iter().find(|mirror| url.starts_with(mirror.as_str())).cloned(),
+            bytes_per_second,
+            error,
+        }
+    }))
+    .await;
+    let mut results: Vec<MirrorProbe> = probes;
+    results.sort_by(|left, right| {
+        right
+            .bytes_per_second
+            .unwrap_or(f64::NEG_INFINITY)
+            .total_cmp(&left.bytes_per_second.unwrap_or(f64::NEG_INFINITY))
+    });
+    Json(json!({ "asset_url": asset_url, "probed_for_ms": started.elapsed().as_millis() as u64, "results": results }))
+        .into_response()
+}
+
 pub fn platform_artifact() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Some("windows-x64"),
@@ -410,7 +627,7 @@ pub fn parse_sha256_sidecar(text: &str) -> Result<String, String> {
     }
     Ok(hash)
 }
-fn release_asset_urls(release: &Release) -> Result<(String, String, String), String> {
+pub fn release_asset_urls(release: &Release) -> Result<(String, String, String), String> {
     let artifact = platform_artifact().ok_or("self-update is not available on this platform")?;
     let archive_name = format!("sepia-{}-{artifact}.tar.gz", release.version);
     let checksum_name = format!("{archive_name}.sha256");
@@ -1067,10 +1284,19 @@ pub async fn stage_release(
     data_directory: &Path,
     release: &Release,
     job: &UpdateJobs,
+    // Candidate archive URLs, best route first; empty = the official URL only.
+    archive_routes: &[String],
 ) -> (Result<(), String>, Option<bool>) {
     let mut proxy_health: Option<bool> = None;
     let stage = async {
         let (archive_url, checksum_url, package_prefix) = release_asset_urls(release)?;
+        // Accelerator routes first, the official URL last; every route gets
+        // one attempt of the download budget, so one dead mirror is a retry
+        // on the next route rather than a failed update.
+        let mut candidates = archive_routes.to_vec();
+        if !candidates.iter().any(|url| url == &archive_url) {
+            candidates.push(archive_url.clone());
+        }
         let version = release.version.to_string();
         let updates = updates_directory(data_directory);
         tokio::fs::create_dir_all(&updates)
@@ -1105,12 +1331,15 @@ pub async fn stage_release(
         let temporary = updates.join(format!(".download-{}.tar.gz", uuid::Uuid::new_v4()));
         let result = async {
             let progress = |downloaded: u64, total: Option<u64>| job.progress(downloaded, total);
-            let mut attempts_left = DOWNLOAD_ATTEMPTS - 1;
+            let attempts = candidates.len().max(DOWNLOAD_ATTEMPTS);
+            let mut attempts_left = attempts - 1;
+            let mut route = 0usize;
             let digest = loop {
                 // A retry starts the transfer over, so the progress does too.
                 job.progress(0, None);
                 let (attempted, archive_health) =
-                    download_archive(client, &archive_url, &temporary, &progress).await;
+                    download_archive(client, &candidates[route % candidates.len()], &temporary, &progress).await;
+                route += 1;
                 // Failure dominates; a reached checksum response is never
                 // erased by a later neutral (timeout/decode) archive verdict.
                 proxy_health = merge_health(proxy_health, archive_health);
@@ -1341,11 +1570,28 @@ async fn install_update(
     release: Release,
     operation: crate::maintenance::OperationGuard,
 ) {
+    // Speed-rank the accelerator routes for this archive once per TTL.
+    let stored = state
+        .store
+        .settings()
+        .await
+        .ok()
+        .and_then(|map| map.get("update_mirrors").cloned());
+    let archive_routes = match release_asset_urls(&release) {
+        Ok((archive_url, _, _)) => {
+            state
+                .update_routes
+                .candidates(&client.client, &effective_mirrors(stored.as_ref()), &archive_url)
+                .await
+        }
+        Err(_) => Vec::new(),
+    };
     let (staged, stage_health) = stage_release(
         &client.client,
         &state.data_directory,
         &release,
         &state.self_update,
+        &archive_routes,
     )
     .await;
     if let Some(healthy) = stage_health {
@@ -1373,6 +1619,38 @@ async fn install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mirrors_validate_as_url_prefixes_and_expand_to_routes_with_the_official_url_last() {
+        assert!(validate_mirrors(&json!([])).is_ok());
+        assert!(validate_mirrors(&json!(["https://ghproxy.net/"])).is_ok());
+        assert!(validate_mirrors(&json!("https://ghproxy.net/")).is_err());
+        assert!(validate_mirrors(&json!(["ghproxy.net"])).is_err());
+        assert!(validate_mirrors(&json!(["https://a b/"])).is_err());
+        assert!(validate_mirrors(&json!(vec!["https://x/"; MAX_MIRRORS + 1])).is_err());
+        assert_eq!(
+            effective_mirrors(Some(&json!([]))),
+            Vec::<String>::new(),
+            "an explicit empty list means official only"
+        );
+        assert_eq!(
+            effective_mirrors(None),
+            BUILTIN_MIRRORS.iter().map(|prefix| prefix.to_string()).collect::<Vec<_>>(),
+            "no setting means the built-in accelerators"
+        );
+        let asset = "https://github.com/o/r/releases/download/v1/a.tar.gz";
+        assert_eq!(
+            mirror_urls(&["https://m1/".to_string(), "https://m2/".to_string()], asset),
+            vec![
+                format!("https://m1/{asset}"),
+                format!("https://m2/{asset}"),
+                asset.to_string(),
+            ]
+        );
+        assert_eq!(mirror_urls(&[], asset), vec![asset.to_string()]);
+        // A prefix that already produces the official URL adds no duplicate.
+        assert_eq!(mirror_urls(&["".to_string()], asset), vec![asset.to_string()]);
+    }
 
     #[test]
     fn a_hint_is_stale_until_a_lookup_and_after_the_ttl_and_refreshes_once() {

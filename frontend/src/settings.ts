@@ -4,6 +4,15 @@ import { legacyThemePreference, type ThemeModeChoice, type ThemeSkin } from './t
 import type { NavLayout } from './nav.ts'
 import { isSiteLocalSetting } from './site.ts'
 
+/** Accelerator prefixes the gateway uses ahead of the official download when no `update_mirrors` setting is stored. */
+export const BUILTIN_UPDATE_MIRRORS = ['https://ghproxy.net/', 'https://gh-proxy.com/']
+
+/** Lines of the mirrors textarea that carry a prefix, trimmed and without duplicates. */
+export function parseUpdateMirrors(value: string): string[] {
+  const lines = value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  return [...new Set(lines)]
+}
+
 export const defaultSettings: Settings = {
   workspace: 'Personal workspace', language: 'English', telemetry: false, updates: true,
   deployment: 'local', protocol: 'http', host: '127.0.0.1', port: '5000', allowLan: false, requestLogging: true, logBodies: false, bodyRetentionDays: '0', statsRetentionDays: '0',
@@ -20,6 +29,8 @@ export const defaultSettings: Settings = {
   requireTotpForKeyCopy: true,
   keyLoginMaxFailed: '5',
   singBoxPath: '',
+  // One GitHub accelerator prefix per line; the server's `update_mirrors`.
+  updateMirrors: BUILTIN_UPDATE_MIRRORS.join('\n'),
   sharedThemeEnabled: false,
   navLayout: 'sepia',
   sidebarWidth: 216,
@@ -95,6 +106,7 @@ export const serverSettingKeys = [
   'requireTotpForKeyCopy',
   'keyLoginMaxFailed',
   'singBoxPath',
+  'updateMirrors',
   'sharedThemeEnabled',
   'themeSkin',
   'themeMode',
@@ -134,6 +146,7 @@ const serverSettingWireKeys: Record<ServerSettingKey, string> = {
   requireTotpForKeyCopy: 'require_totp_for_key_copy',
   keyLoginMaxFailed: 'key_login_max_failed',
   singBoxPath: 'sing_box_path',
+  updateMirrors: 'update_mirrors',
   sharedThemeEnabled: 'shared_theme_enabled',
   themeSkin: 'shared_theme_skin',
   themeMode: 'shared_theme_mode',
@@ -236,6 +249,8 @@ function serverSettingWireValue(key: ServerSettingKey, settings: Settings): unkn
       return Number(settings.statsRetentionDays)
     case 'keyLoginMaxFailed':
       return parseKeyLoginMaxFailed(settings.keyLoginMaxFailed)
+    case 'updateMirrors':
+      return parseUpdateMirrors(settings.updateMirrors)
     default:
       return settings[key]
   }

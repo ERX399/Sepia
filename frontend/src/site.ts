@@ -183,6 +183,7 @@ export const siteLocalSettingKeys: readonly string[] = [
   'gateway_host',
   'gateway_port',
   'sing_box_path',
+  'update_mirrors',
 ]
 
 /** Whether a gateway settings key can be saved on a replica. */

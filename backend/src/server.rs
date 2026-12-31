@@ -72,6 +72,9 @@ pub struct AppState {
     pub self_update: crate::self_update::UpdateJobs,
     /// The cached release lookup behind the console's topbar update hint.
     pub update_hint: crate::self_update::UpdateHints,
+    /// Speed ranking of the update archive's download routes (accelerators
+    /// and GitHub), reused across retries and consecutive updates.
+    pub update_routes: crate::self_update::MirrorRoutes,
     /// The remote uploads of backups created while this process runs; they
     /// continue after the create request has answered.
     pub backup_jobs: crate::backup::BackupJobs,
@@ -183,6 +186,7 @@ impl AppState {
             response_tasks: Default::default(),
             self_update: Default::default(),
             update_hint: Default::default(),
+            update_routes: Default::default(),
             backup_jobs: Default::default(),
             model_sync_jobs: Default::default(),
             metadata_sync_jobs: Default::default(),

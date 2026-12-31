@@ -2776,6 +2776,20 @@ kbd { font-family: var(--font-mono); }
 .system-facts dd { margin: 2px 0 0; font-size: 13px; }
 /* The latest release's publish time sits at the right end of the updates
    card's title row, left of the check button — not glued to the version. */
+.system-mirrors { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
+.system-mirrors h4 { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; font-size: 13px; font-weight: 500; color: var(--text-secondary); }
+.system-mirrors textarea.field { height: auto; min-height: 76px; padding: 10px 12px; font-family: var(--mono, 'JetBrains Mono', monospace); font-size: 13px; line-height: 1.5; resize: vertical; }
+.system-mirrors-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; }
+.system-mirrors-actions .button { min-height: 34px; padding: 6px 12px; font-size: 13px; }
+.system-mirrors-results { display: grid; gap: 6px; margin: 12px 0 0; padding: 0; list-style: none; }
+.system-mirrors-results li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; }
+.system-mirrors-results li:first-child:not(.is-failed) { border-color: var(--accent-border); }
+.system-mirrors-results li.is-failed { color: var(--text-secondary); }
+.system-mirrors-route { display: flex; flex-direction: column; min-width: 0; }
+.system-mirrors { min-width: 0; max-width: 100%; }
+.system-mirrors-results { min-width: 0; max-width: 100%; }
+.system-mirrors-results li { min-width: 0; }
+.system-mirrors-route small { color: var(--text-secondary); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .system-update-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px 12px; }
 .update-progress { display: grid; gap: 8px; margin: 0 0 16px; }
 .update-progress-row { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; font-size: 13px; }

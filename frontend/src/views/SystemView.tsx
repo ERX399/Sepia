@@ -19,6 +19,7 @@ import {
 } from '../self-update'
 import { SectionHeading, StatusText } from '../components/UI'
 import { SiteStatusCard } from '../components/SiteStatusCard'
+import { UpdateMirrorsEditor } from '../components/UpdateMirrorsEditor'
 
 // System information is its own destination (the reference console lists it
 // under Control): the gateway build, the self-update flow and the workspace
@@ -209,6 +210,7 @@ export function SystemView() {
               </button>
             </div>
           </div>
+          {isAdmin && <UpdateMirrorsEditor />}
           {updateJob && updateActive(updateJob) && (
             <div className="update-progress" role="status" aria-live="polite">
               <div className="update-progress-row">

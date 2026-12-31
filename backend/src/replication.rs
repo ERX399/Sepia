@@ -185,6 +185,9 @@ pub const LOCAL_SETTINGS: &[&str] = &[
     "gateway_host",
     "gateway_port",
     "sing_box_path",
+    // The download route to GitHub is this host's network path, not the
+    // primary's.
+    "update_mirrors",
 ];
 
 const REPLICA_READONLY: &str = "replica_readonly";

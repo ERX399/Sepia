@@ -235,6 +235,7 @@ export type Settings = {
   /** Failed sign-in attempts with a client key one client address may make within 10 minutes before it is refused. */
   keyLoginMaxFailed: string
   singBoxPath: string
+  updateMirrors: string
   /** An administrator's choice to show one theme in every console of this gateway instead of each browser's own. */
   sharedThemeEnabled: boolean
   /** Navigation style and width of the shared theme; this browser keeps its own while no theme is shared. */

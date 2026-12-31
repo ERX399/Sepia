@@ -47,14 +47,14 @@ test('pairing tokens and names reject blanks, whitespace and oversized input', (
 })
 
 test('site-local settings mirror the gateway rule and drive the settings lock', () => {
-  for (const key of ['workspace_name', 'gateway_host', 'gateway_port', 'sing_box_path']) {
+  for (const key of ['workspace_name', 'gateway_host', 'gateway_port', 'sing_box_path', 'update_mirrors']) {
     assert.equal(isSiteLocalSetting(key), true, key)
   }
   for (const key of ['max_attempts', 'log_bodies', 'privacy_enabled', 'model_normalize_router_prefixes']) {
     assert.equal(isSiteLocalSetting(key), false, key)
   }
-  assert.deepEqual([...siteLocalServerSettingKeys()].sort(), ['deployment', 'host', 'port', 'protocol', 'singBoxPath', 'workspace'])
-  assert.equal(siteLocalSettingKeys.length, 6)
+  assert.deepEqual([...siteLocalServerSettingKeys()].sort(), ['deployment', 'host', 'port', 'protocol', 'singBoxPath', 'updateMirrors', 'workspace'])
+  assert.equal(siteLocalSettingKeys.length, 7)
 })
 
 test('sync error codes map to translated keys, HTTP statuses included', () => {
