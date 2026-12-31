@@ -514,15 +514,23 @@ pub async fn create_conversation(
     Extension(client): Extension<crate::ClientKey>,
     Json(body): Json<Value>,
 ) -> Response {
-    let items = body
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let items = match body.get("items") {
+        None => Vec::new(),
+        Some(value) => match value.as_array() {
+            Some(items) => items.clone(),
+            None => return error(StatusCode::BAD_REQUEST, "items must be an array"),
+        },
+    };
     if items.len() > 20 {
         return error(
             StatusCode::BAD_REQUEST,
             "a maximum of 20 items can be created",
+        );
+    }
+    if items.iter().any(|item| !item.is_object()) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "conversation items must be objects",
         );
     }
     match state
