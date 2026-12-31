@@ -203,7 +203,7 @@ export function modelSyncStatusOf(status: ProviderModelSyncStatus | null | undef
 export type ApiModelSyncKey = { key_index: number; state: 'pending' | 'running' | 'answered' | 'failed' | 'cancelled'; models: number; error: string | null }
 export type ApiModelSyncResult = { added_models: number; removed_models: number; added_candidates: number; removed_candidates: number; models: string[]; key_errors: { key_index: number; message: string }[]; status: ProviderModelSyncStatus | null }
 /** A provider model sync job (`/api/v1/providers/:id/models/sync`): what each key has reported so far and, once the job ends, what was applied or why nothing was. */
-export type ApiModelSyncJob = { provider_id: number; started_at: string; phase: 'running' | 'cancelled' | 'done'; keys: ApiModelSyncKey[]; result: ApiModelSyncResult | null; error: string | null }
+export type ApiModelSyncJob = { provider_id: number; started_at: string; phase: 'running' | 'writing' | 'cancelled' | 'done'; keys: ApiModelSyncKey[]; result: ApiModelSyncResult | null; error: string | null }
 export type ModelSyncKeyProgress = { index: number; state: ApiModelSyncKey['state']; models: number; error: string }
 export type ModelSyncOutcome = { addedModels: number; removedModels: number; addedCandidates: number; removedCandidates: number; models: string[]; keyErrors: { index: number; message: string }[]; status: ProviderModelSyncStatus | null }
 export type ModelSyncJob = { providerId: number; startedAt: string; phase: ApiModelSyncJob['phase']; keys: ModelSyncKeyProgress[]; result: ModelSyncOutcome | null; error: string }

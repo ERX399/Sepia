@@ -12,7 +12,7 @@ function follow(t, answers) {
     return answer
   }, (job) => {
     events.push(job)
-    return job === 'running'
+    return job === 'running' || job === 'writing'
   }, () => events.push('unknown'))
   const tick = async () => {
     t.mock.timers.tick(1500)
@@ -35,6 +35,14 @@ test('sync polling retries temporary failures and resets the limit on progress',
   for (let i = 0; i < 6; i++) await poll.tick()
   assert.deepEqual(poll.events, ['running', 'done'])
   assert.equal(poll.reads(), 5)
+})
+
+test('sync polling keeps following while the catalog write is in progress', async (t) => {
+  const poll = follow(t, ['writing', 'done'])
+  await poll.tick()
+  await poll.tick()
+  assert.deepEqual(poll.events, ['writing', 'done'])
+  assert.equal(poll.reads(), 2)
 })
 
 test('three consecutive sync read errors release the job and stop polling', async (t) => {

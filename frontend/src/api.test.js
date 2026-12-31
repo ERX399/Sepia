@@ -421,6 +421,11 @@ test('a model sync job maps per-key progress and its outcome for the provider di
     ],
     result: null,
   })
+  const writing = mapModelSyncJob({
+    provider_id: 7, started_at: '2026-12-30T00:00:00+00:00', phase: 'writing', keys: [],
+    result: null, error: null,
+  })
+  assert.equal(writing.phase, 'writing')
   const finished = mapModelSyncJob({
     provider_id: 7, started_at: '2026-12-30T00:00:00+00:00', phase: 'done', keys: [],
     result: { added_models: 2, removed_models: 1, added_candidates: 1, removed_candidates: 0, models: ['a', 'b'], key_errors: [{ key_index: 2, message: 'revoked' }], status: { kind: 'partial', answered: 1, total: 2, failed: [2] } },
