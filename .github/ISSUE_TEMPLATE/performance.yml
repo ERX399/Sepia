@@ -1,0 +1,86 @@
+name: 性能问题
+description: 响应慢、资源占用高或查询效率低的场景
+title: "[Performance] "
+labels: ["performance"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请尽量给出可对比的数字（耗时、内存、数据库行数），便于复现与验证。
+        **切勿粘贴任何上游密钥、客户端密钥、Token 或其他敏感凭据。**
+  - type: dropdown
+    id: area
+    attributes:
+      label: 性能所在
+      options:
+        - 网关推理链路（协议 / 路由 / 故障转移）
+        - 控制台界面（Web UI）
+        - MCP 服务器（/mcp）
+        - 代理池 / 隧道节点
+        - 插件系统（WASM）
+        - 备份 / 恢复 / 数据库切换
+        - 主站 / 副站同步
+        - 请求观测 / 用量与费用
+        - 模型广场 / 模型元数据
+        - 应用内自更新
+        - 部署 / Docker / 打包
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Sepia 版本
+      description: 控制台「系统」页显示的版本，或 GET /api/v1/version 的返回值。
+      placeholder: "例如 0.3.10"
+    validations:
+      required: true
+  - type: dropdown
+    id: database
+    attributes:
+      label: 数据库类型
+      options:
+        - SQLite（默认）
+        - PostgreSQL
+        - MySQL
+        - 不确定
+    validations:
+      required: true
+  - type: textarea
+    id: scale
+    attributes:
+      label: 数据规模
+      description: 例如请求记录条数、密钥 / 渠道数量、并发数、部署规格（CPU / 内存）。
+      placeholder: |
+        请求记录：约 1,000,000 条
+        密钥：30 个，渠道：12 个
+        规格：4 核 8 GB
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: 实测结果
+      description: 哪个操作慢、耗时多少、资源占用多少；可附 EXPLAIN 输出或火焰图。
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望结果
+      description: 可以接受的耗时或资源上限，以及判断依据。
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: 复现步骤
+      description: 最小复现路径或脚本。
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认
+      options:
+        - label: 我已搜索现有 issue，未发现重复报告
+          required: true
+        - label: 我已移除日志与截图中的密钥、Token 等敏感信息
+          required: true

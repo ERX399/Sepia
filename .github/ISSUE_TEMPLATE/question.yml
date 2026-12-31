@@ -12,7 +12,7 @@ body:
     attributes:
       label: Sepia 版本（如相关）
       description: 控制台「系统」页显示的版本，或 GET /api/v1/version 的返回值。
-      placeholder: "0.2.7"
+      placeholder: "例如 0.3.10"
   - type: textarea
     id: question
     attributes:
