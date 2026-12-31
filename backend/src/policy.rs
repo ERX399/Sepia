@@ -37,29 +37,55 @@ pub struct ModelQuota {
     pub rpm: i64,
     pub tpm: i64,
 }
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PolicyWriteError {
+    #[error("client key not found")]
+    MissingKey,
+    #[error("{0}")]
+    Invalid(&'static str),
+    #[error("client key policy storage failed")]
+    Storage(#[from] sqlx::Error),
+    #[error("client key policy encoding failed")]
+    Encoding(#[from] serde_json::Error),
+}
+
 impl Store {
     pub async fn set_client_policy(
         &self,
         key_id: i64,
         policy: &ClientPolicy,
     ) -> Result<(), String> {
-        let mut tx = self
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
+        self.set_client_policy_checked(key_id, policy)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn set_client_policy_checked(
+        &self,
+        key_id: i64,
+        policy: &ClientPolicy,
+    ) -> Result<(), PolicyWriteError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         Self::set_client_policy_tx(&mut tx, key_id, policy).await?;
-        tx.commit().await.map_err(|e| e.to_string())
+        tx.commit().await?;
+        Ok(())
     }
 
     pub(crate) async fn set_client_policy_tx(
         tx: &mut crate::database::DatabaseTransaction<'_>,
         key_id: i64,
         policy: &ClientPolicy,
-    ) -> Result<(), String> {
+    ) -> Result<(), PolicyWriteError> {
+        // This transaction holds the same write reservation as both deletion stages.
+        sqlx::query("SELECT id FROM client_keys WHERE id = ? AND deleting_at IS NULL")
+            .bind(key_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(PolicyWriteError::MissingKey)?;
         for network in &policy.ip_whitelist {
             if network.parse::<IpAddr>().is_err() && ipnet::IpNet::from_str(network).is_err() {
-                return Err("invalid IP whitelist".into());
+                return Err(PolicyWriteError::Invalid("invalid IP whitelist"));
             }
         }
         for id in &policy.model_groups {
@@ -69,10 +95,9 @@ impl Store {
             let exists = sqlx::query("SELECT id FROM model_groups WHERE id = ?")
                 .bind(id)
                 .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| e.to_string())?;
+                .await?;
             if exists.is_none() {
-                return Err("model group not found".into());
+                return Err(PolicyWriteError::Invalid("model group not found"));
             }
         }
         if policy
@@ -80,9 +105,19 @@ impl Store {
             .values()
             .any(|quota| quota.rpm < 0 || quota.tpm < 0)
         {
-            return Err("model quotas must be non-negative (0 = unlimited)".into());
+            return Err(PolicyWriteError::Invalid(
+                "model quotas must be non-negative (0 = unlimited)",
+            ));
         }
-        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups").bind(key_id).bind(serde_json::to_string(&policy.ip_whitelist).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_quotas).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.allowed_groups).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.excluded_providers).map_err(|e| e.to_string())?).bind(serde_json::to_string(&policy.model_groups).map_err(|e| e.to_string())?).execute(&mut *tx).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO client_key_policies (client_key_id, ip_whitelist, model_quotas, allowed_groups, excluded_providers, model_groups) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(client_key_id) DO UPDATE SET ip_whitelist = excluded.ip_whitelist, model_quotas = excluded.model_quotas, allowed_groups = excluded.allowed_groups, excluded_providers = excluded.excluded_providers, model_groups = excluded.model_groups")
+            .bind(key_id)
+            .bind(serde_json::to_string(&policy.ip_whitelist)?)
+            .bind(serde_json::to_string(&policy.model_quotas)?)
+            .bind(serde_json::to_string(&policy.allowed_groups)?)
+            .bind(serde_json::to_string(&policy.excluded_providers)?)
+            .bind(serde_json::to_string(&policy.model_groups)?)
+            .execute(&mut *tx)
+            .await?;
         Ok(())
     }
     pub async fn client_policy(&self, key_id: i64) -> Result<ClientPolicy, String> {
