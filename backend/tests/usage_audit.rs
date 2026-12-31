@@ -514,6 +514,80 @@ async fn retained_logs_page_and_filter_before_limiting() {
 }
 
 #[tokio::test]
+async fn request_key_filter_is_exact_and_precedes_pagination() {
+    let (base, client, store, directory, _server, _state) = harness().await;
+    bootstrap(&client, &base, "admin-password").await;
+    let admin = login_cookie(&client, &base, "admin", "admin-password").await;
+    let selected = store.create_client_key(key_input("demo")).await.unwrap();
+    let peer = store.create_client_key(key_input("demo")).await.unwrap();
+    let pool = sqlx::sqlite::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("usage-audit.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO requests (id, client_key_id, protocol, model, status, created_at) VALUES
+         ('first', ?, 'openai', 'm1', 'success', '2020-01-01T00:00:00+00:00'),
+         ('peer', ?, 'openai', 'm1', 'success', '2020-01-02T00:00:00+00:00'),
+         ('second', ?, 'openai', 'm2', 'failed', '2020-01-03T00:00:00+00:00'),
+         ('detached', NULL, 'openai', 'demo-model', 'success', '2020-01-04T00:00:00+00:00')",
+    )
+    .bind(selected.id)
+    .bind(peer.id)
+    .bind(selected.id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let key = format!("key_id={}", selected.id);
+    for (query, page, more, expected) in [
+        // The ordinary substring search still matches either key name or model.
+        (
+            "search=EmO".to_string(),
+            1,
+            false,
+            vec!["detached", "second", "peer", "first"],
+        ),
+        (key.clone(), 1, false, vec!["second", "first"]),
+        (
+            format!("{key}&page_size=1&search=demo"),
+            1,
+            true,
+            vec!["second"],
+        ),
+        (
+            format!("{key}&page_size=1&page=2&search=demo"),
+            2,
+            false,
+            vec!["first"],
+        ),
+        (format!("{key}&search=m1"), 1, false, vec!["first"]),
+        (
+            format!("{key}&status=success&from=2020-01-02T00:00:00Z"),
+            1,
+            false,
+            vec![],
+        ),
+    ] {
+        let result: Value = get_as(&client, format!("{base}/api/v1/requests?{query}"), &admin)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(result["page"], page, "{query}");
+        assert_eq!(result["has_more"], more, "{query}");
+        let ids: Vec<_> = result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, expected, "{query}");
+    }
+}
+
+#[tokio::test]
 async fn viewer_role_reads_both_endpoints() {
     let (base, client, _store, _directory, _server, _state) = harness().await;
     bootstrap(&client, &base, "admin-password").await;
@@ -1253,7 +1327,7 @@ async fn upstream_model_grouping_and_key_filter_scope_every_aggregate() {
     assert_eq!(rows[0]["client_key_id"], alice.id);
     assert_eq!(rows[0]["requests"], 1);
     // Unknown key = 404, malformed = 400, on every filtered endpoint.
-    for endpoint in ["analytics", "usage", "usage/series"] {
+    for endpoint in ["analytics", "usage", "usage/series", "requests"] {
         let missing = get_as(
             &client,
             format!("{base}/api/v1/{endpoint}?key_id=999999"),

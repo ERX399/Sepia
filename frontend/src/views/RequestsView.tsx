@@ -137,10 +137,11 @@ export function RequestsTable({
 }
 
 export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => void }) {
-  const { requests: workspaceRequests, providers, notify, refresh, settings } = useWorkspace()
+  const { requests: workspaceRequests, providers, clientKeys, notify, refresh, settings } = useWorkspace()
   const t = useTranslation()
   const [query, setQuery] = useState('')
   const [provider, setProvider] = useState('')
+  const [keyId, setKeyId] = useState('')
   const [status, setStatus] = useState('')
   // A provider filter normally matches the provider that finally served a
   // request; with this on it also matches requests that merely tried it
@@ -148,7 +149,7 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
   const [attempted, setAttempted] = useState(false)
   const { result, loading, failed, timeFields, pagination, filtered, clearTime, setPage } = useLogPage<ApiRequestPage>(
     '/api/v1/requests', 8, {
-      search: query.trim(), provider, status,
+      search: query.trim(), provider, status, key_id: keyId,
       ...(provider && attempted ? { provider_attempted: '1' } : {}),
     }, workspaceRequests,
   )
@@ -298,10 +299,26 @@ export function RequestsView({ onSelect }: { onSelect: (row: RequestRecord) => v
           }}
         />
 
+        <Dropdown
+          className="filter-select request-key-filter"
+          variant="compact"
+          label={t('dashFilterByKeys')}
+          value={keyId}
+          options={[
+            { value: '', label: t('dashAllKeys') },
+            ...clientKeys.map(({ id, name }) => ({ value: String(id), label: `#${id} ${name}` })),
+          ]}
+          onChange={(value) => {
+            setKeyId(value)
+            setPage(1)
+          }}
+        />
+
         {timeFields}
         {filtered && <button type="button" className="button text-button" onClick={() => {
           setQuery('')
           setProvider('')
+          setKeyId('')
           setStatus('')
           setAttempted(false)
           clearTime()

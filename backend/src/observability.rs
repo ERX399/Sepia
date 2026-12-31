@@ -136,6 +136,7 @@ pub struct RequestFilters<'a> {
     pub from: Option<&'a str>,
     pub to: Option<&'a str>,
     pub search: Option<&'a str>,
+    pub key_id: Option<i64>,
     pub status: Option<&'a str>,
     pub provider: Option<&'a str>,
     /// Match requests with ANY attempt on the provider (failed legs included)
@@ -1136,6 +1137,9 @@ fn push_request_filters<'a>(
     }
     if let Some(to) = filters.to {
         query.push(" AND r.created_at <= ").push_bind(to);
+    }
+    if let Some(key_id) = filters.key_id {
+        query.push(" AND r.client_key_id = ").push_bind(key_id);
     }
     if let Some(status) = filters.status {
         query.push(" AND r.status = ").push_bind(status);

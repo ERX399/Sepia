@@ -1135,6 +1135,7 @@ kbd { font-family: var(--font-mono); }
 .request-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
 .request-filters .search-field { flex: 1; min-width: 160px; max-width: 520px; }
 .request-filters .filter-select { min-height: 40px; padding: 0; }
+.request-key-filter { flex-basis: 180px; grid-column: 1 / -1; }
 .request-attempted-filter { display: flex; align-items: center; gap: 6px; min-height: 40px; color: var(--text-secondary); font-size: 13px; cursor: pointer; }
 .request-attempted-filter input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); cursor: pointer; }
 .request-filters .filter-select .dropdown-trigger { height: 38px; min-height: 38px; padding: 0 11px; }
