@@ -795,7 +795,12 @@ const WRITABLE_SETTINGS: &[(&str, SettingKind, &str)] = &[
     (
         "body_retention_days",
         SettingKind::Integer,
-        "Days to keep request history and captured bodies, 0-3650; 0 keeps them forever",
+        "Days to keep request details (records, attempts and captured bodies), 0-3650; 0 keeps them forever. Hourly usage statistics are kept separately",
+    ),
+    (
+        "stats_retention_days",
+        SettingKind::Integer,
+        "Days to keep hourly usage statistics after request details are pruned, 0-3650; 0 keeps them forever",
     ),
     (
         "key_login_max_failed",
@@ -1917,7 +1922,8 @@ fn definitions() -> Vec<McpTool> {
                     return Err("pass at least one setting to change".into());
                 }
                 state.store.set_settings_batch(&entries).await?;
-                let retention_changed = entries.contains_key("body_retention_days");
+                let retention_changed = entries.contains_key("body_retention_days")
+                    || entries.contains_key("stats_retention_days");
                 publish(&state, &["settings"]).await?;
                 // A shorter retention window applies now, not at the next
                 // hourly sweep, exactly like a console save.

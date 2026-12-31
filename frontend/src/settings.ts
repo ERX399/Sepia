@@ -6,7 +6,7 @@ import { isSiteLocalSetting } from './site.ts'
 
 export const defaultSettings: Settings = {
   workspace: 'Personal workspace', language: 'English', telemetry: false, updates: true,
-  deployment: 'local', protocol: 'http', host: '127.0.0.1', port: '5000', allowLan: false, requestLogging: true, logBodies: false, bodyRetentionDays: '0',
+  deployment: 'local', protocol: 'http', host: '127.0.0.1', port: '5000', allowLan: false, requestLogging: true, logBodies: false, bodyRetentionDays: '0', statsRetentionDays: '0',
   retries: '3', connectTimeout: '10', firstByteTimeout: '60', streamIdleTimeout: '60', retryAfterCap: '5',
   providerMonitorInterval: '60', providerMonitorTimeout: '10', providerMonitorFailureThreshold: '1', providerMonitorRecoveryThreshold: '1', providerMonitorExemptStatusCodes: '',
   strategy: 'Failover', affinity: false, affinityTtl: '30', circuitBreaker: false,
@@ -85,6 +85,7 @@ export const serverSettingKeys = [
   'providerMonitorExemptStatusCodes',
   'logBodies',
   'bodyRetentionDays',
+  'statsRetentionDays',
   'normalizePrefixes',
   'normalizeSuffixes',
   'normalizeMappings',
@@ -123,6 +124,7 @@ const serverSettingWireKeys: Record<ServerSettingKey, string> = {
   providerMonitorExemptStatusCodes: 'provider_monitor_exempt_status_codes',
   logBodies: 'log_bodies',
   bodyRetentionDays: 'body_retention_days',
+  statsRetentionDays: 'stats_retention_days',
   normalizePrefixes: 'model_normalize_router_prefixes',
   normalizeSuffixes: 'model_normalize_functional_suffixes',
   normalizeMappings: 'model_normalize_explicit_mappings',
@@ -230,6 +232,8 @@ function serverSettingWireValue(key: ServerSettingKey, settings: Settings): unkn
       return parseProviderMonitorStatusCodes(settings.providerMonitorExemptStatusCodes)
     case 'bodyRetentionDays':
       return Number(settings.bodyRetentionDays)
+    case 'statsRetentionDays':
+      return Number(settings.statsRetentionDays)
     case 'keyLoginMaxFailed':
       return parseKeyLoginMaxFailed(settings.keyLoginMaxFailed)
     default:

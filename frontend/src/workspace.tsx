@@ -193,7 +193,10 @@ export type Settings = {
   allowLan: boolean
   requestLogging: boolean
   logBodies: boolean
+  /** Days the request details (records, attempts, bodies) are kept; 0 keeps them forever. Hourly statistics are kept separately. */
   bodyRetentionDays: string
+  /** Days the hourly usage statistics are kept; 0 keeps them forever. */
+  statsRetentionDays: string
   retries: string
   connectTimeout: string
   firstByteTimeout: string

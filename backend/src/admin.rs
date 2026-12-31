@@ -3922,7 +3922,8 @@ async fn update_settings(
     if let Err(message) = state.store.set_settings_batch(&input).await {
         return error(StatusCode::BAD_REQUEST, message);
     }
-    let retention_changed = input.contains_key("body_retention_days");
+    let retention_changed =
+        input.contains_key("body_retention_days") || input.contains_key("stats_retention_days");
     if let Some(response) = refresh_runtime_after_write(&state, &["settings"]).await {
         return response;
     }
@@ -4351,10 +4352,17 @@ async fn client_key_enabled(
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
-async fn clear_requests(State(state): State<AppState>) -> Response {
+async fn clear_requests(
+    State(state): State<AppState>,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
     // The rows go in batches off this request; a second call while the clear
-    // runs returns the running job.
-    let job = crate::request_clear::start_clear(&state);
+    // runs returns the running job. `keep_stats=1` clears the details only
+    // and keeps the hourly usage statistics (issue #34).
+    let keep_stats = query
+        .get("keep_stats")
+        .is_some_and(|value| value == "1" || value == "true");
+    let job = crate::request_clear::start_clear(&state, keep_stats);
     (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
 }
 

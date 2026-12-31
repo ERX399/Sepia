@@ -643,6 +643,7 @@ impl Store {
             "anthropic_fake_stream",
             "normalize_text_tool_calls",
             "body_retention_days",
+            "stats_retention_days",
             "model_normalize_router_prefixes",
             "model_normalize_functional_suffixes",
             "model_normalize_explicit_mappings",
@@ -689,11 +690,14 @@ impl Store {
                 }
             }
         }
-        // Retention also allows 0: keep forever.
-        if key == "body_retention_days" {
+        // Retention also allows 0: keep forever. `body_retention_days` keeps
+        // the request details, `stats_retention_days` the hourly statistics.
+        if key == "body_retention_days" || key == "stats_retention_days" {
             match value.as_u64() {
                 Some(number) if number <= 3650 => {}
-                _ => return Err("body_retention_days must be an integer between 0 and 3650".into()),
+                _ => {
+                    return Err(format!("{key} must be an integer between 0 and 3650"));
+                }
             }
         }
         let monitor_range = match key {
@@ -890,70 +894,93 @@ impl Store {
         sections: &AnalyticsSections,
     ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
-        // An unscoped window reads the hourly rollup; a key-scoped one keeps
-        // the raw aggregate (the rollup does not carry the key per group).
-        if key_id.is_none() {
+        // An unscoped window reads the hourly rollup. A key-scoped one reads
+        // its totals, comparison window and series from the rollup's `key_all`
+        // rows (every status, the unfiltered totals contract) so they survive
+        // a details prune (issue #34); the breakdown sections stay raw — the
+        // rollup carries no key×model or key×provider cross dimension, and
+        // after a prune they read empty (the console discloses the prune).
+        let Some(key_id) = key_id else {
             return self.analytics_from_rollup(&window, sections).await;
-        }
+        };
         let (time_predicates, time_binds) = window_predicates(&window, "r.created_at");
         let mut predicates = time_predicates;
         let mut binds = time_binds;
-        if let Some(key_id) = key_id {
-            predicates.push("r.client_key_id = ?".to_string());
-            binds.push(key_id.to_string());
+        predicates.push("r.client_key_id = ?".to_string());
+        binds.push(key_id.to_string());
+        let key_group = rollup::GroupFilter {
+            dimension: rollup::KEY_ALL,
+            id: key_id,
+        };
+        let mut response = serde_json::Map::new();
+        if sections.totals || sections.series {
+            let rows = self
+                .rollup_window(
+                    &[rollup::KEY_ALL],
+                    window.from.as_deref(),
+                    window.to.as_deref(),
+                    rollup::Bucket::of(window.bucket_seconds),
+                    Some(key_group),
+                )
+                .await?;
+            if sections.totals {
+                let totals = Self::totals_json(Self::fold_rows(&rows, rollup::KEY_ALL));
+                response.extend(totals.as_object().cloned().unwrap_or_default());
+            }
+            if sections.series {
+                let mut points: Vec<&rollup::RollupRow> =
+                    rows.iter().filter(|row| row.time.is_some()).collect();
+                points.sort_by(|a, b| a.time.cmp(&b.time));
+                let series = points
+                    .iter()
+                    .map(|row| {
+                        serde_json::json!({
+                            "time": row.time,
+                            "requests": row.requests,
+                            "successful": row.successful,
+                            "cost_micros": row.cost_micros,
+                            "tokens": row.input_tokens + row.output_tokens,
+                            "latency_ms": row.latency_ms(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                response.insert("series".to_string(), serde_json::json!(series));
+            }
+        }
+        if sections.previous_totals {
+            let previous_totals = match &window.previous {
+                Some((previous_from, previous_to)) => {
+                    let rows = self
+                        .rollup_window(
+                            &[rollup::KEY_ALL],
+                            Some(previous_from),
+                            Some(previous_to),
+                            rollup::Bucket::None,
+                            Some(key_group),
+                        )
+                        .await?;
+                    Self::totals_json(rows)
+                }
+                None => serde_json::Value::Null,
+            };
+            response.insert("previous_totals".to_string(), previous_totals);
         }
         // `latency_ms` averages every TERMINAL request (failed/cancelled
         // included; in-flight rows carry a placeholder 0 that would drag the
-        // mean down); `successful_latency_ms` is the success-only mean.
-        // Coverage follows the recorded settlement, never today's catalog.
-        // PostgreSQL cannot sum booleans and MySQL widens integer sums, so the
-        // boolean aggregates are explicit CASE expressions and every integer
-        // sum is pinned by `int_sum`; `avg_f64` pins the means for the same
-        // sqlx Any decoding reason.
+        // mean down). Coverage follows the recorded settlement, never today's
+        // catalog. PostgreSQL cannot sum booleans and MySQL widens integer
+        // sums, so the boolean aggregates are explicit CASE expressions and
+        // every integer sum is pinned by `int_sum`; `avg_f64` pins the means
+        // for the same sqlx Any decoding reason.
         let kind = self.pool.kind();
         let bucket = bucket_key(kind, "r.created_at", window.bucket_seconds);
         let sum = |expression: &str| int_sum(kind, expression);
         let avg = |expression: &str| avg_f64(kind, expression);
         let success = "CASE WHEN r.status = 'success' THEN 1 ELSE 0 END";
-        // The totals split arrivals into the categories the console shows:
-        // in-flight rows (`pending`/`routing`), cancelled requests, terminal
-        // failures (every other non-success terminal status), and successes.
-        let failed = "CASE WHEN r.status NOT IN ('success', 'cancelled', 'pending', 'routing') THEN 1 ELSE 0 END";
-        let cancelled = "CASE WHEN r.status = 'cancelled' THEN 1 ELSE 0 END";
-        let in_flight = "CASE WHEN r.status IN ('pending', 'routing') THEN 1 ELSE 0 END";
         // Provider success rates read the ATTEMPT status: an attempt that
         // failed on one channel and succeeded on another credits only the
         // channel that actually succeeded.
         let successful_attempt = "CASE WHEN a.status = 'success' THEN 1 ELSE 0 END";
-        let priced_exists = crate::quota::PRICED_EXISTS;
-        let totals_measures = format!(
-            "COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cost_micros} cost_micros, {successful} successful, {failed} failed, {cancelled} cancelled, {in_flight} in_flight, COALESCE({latency_ms}, 0.0) latency_ms, COALESCE({successful_latency_ms}, 0.0) successful_latency_ms, {priced_requests} priced_requests, {unpriced_requests} unpriced_requests",
-            input_tokens = sum("r.input_tokens"),
-            output_tokens = sum("r.output_tokens"),
-            cost_micros = sum("r.cost_micros"),
-            successful = sum(success),
-            failed = sum(failed),
-            cancelled = sum(cancelled),
-            in_flight = sum(in_flight),
-            latency_ms = avg(&format!("CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END")),
-            successful_latency_ms = avg("CASE WHEN r.status = 'success' THEN r.latency_ms END"),
-            priced_requests = sum(&format!("CASE WHEN {priced_exists} THEN 1 ELSE 0 END")),
-            unpriced_requests = sum(&format!(
-                "CASE WHEN NOT ({priced_exists}) THEN 1 ELSE 0 END"
-            )),
-        );
-        let totals_sql = format!(
-            "SELECT {totals_measures} FROM requests r{}",
-            where_clause(&predicates)
-        );
-        let series_sql = format!(
-            "SELECT {bucket} time, COUNT(*) requests, {successful} successful, {cost_micros} cost_micros, {tokens} tokens, COALESCE({latency_ms}, 0.0) latency_ms FROM requests r{} GROUP BY time ORDER BY time",
-            where_clause(&predicates),
-            successful = sum(success),
-            cost_micros = sum("r.cost_micros"),
-            tokens = sum("r.input_tokens + r.output_tokens"),
-            latency_ms = avg(&format!("CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END")),
-        );
         // Non-Gemini inbound requests store an empty `requests.model`; resolve it to
         // the final successful attempt's upstream model. Only successful requests are
         // counted: cancelled/failed records (often with no upstream attempt at all)
@@ -1015,75 +1042,6 @@ impl Store {
             tokens = sum("r.input_tokens + r.output_tokens"),
             latency_ms = avg(&format!("CASE WHEN {NOT_IN_FLIGHT} THEN r.latency_ms END")),
         );
-        let read_totals = |row: &sqlx::any::AnyRow| {
-            serde_json::json!({
-                "requests": row.get::<i64, _>("requests"),
-                "input_tokens": row.get::<i64, _>("input_tokens"),
-                "output_tokens": row.get::<i64, _>("output_tokens"),
-                "cost_micros": row.get::<i64, _>("cost_micros"),
-                "successful": row.get::<i64, _>("successful"),
-                "failed": row.get::<i64, _>("failed"),
-                "cancelled": row.get::<i64, _>("cancelled"),
-                "in_flight": row.get::<i64, _>("in_flight"),
-                "latency_ms": row.get::<f64, _>("latency_ms"),
-                "successful_latency_ms": row.get::<f64, _>("successful_latency_ms"),
-                "priced_requests": row.get::<i64, _>("priced_requests"),
-                "unpriced_requests": row.get::<i64, _>("unpriced_requests"),
-            })
-        };
-        let mut response = serde_json::Map::new();
-        if sections.totals {
-            let totals = read_totals(
-                &bind_strings(sqlx::query(&totals_sql), &binds)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| e.to_string())?,
-            );
-            // The totals are the response's own top-level fields.
-            response.extend(totals.as_object().cloned().unwrap_or_default());
-        }
-        // Period-over-period: the preceding comparison span (equal length for
-        // sliding/custom windows, the previous calendar segment for calendar
-        // periods). `all` has no previous window and reports null.
-        if sections.previous_totals {
-            let previous_totals = match &window.previous {
-                Some((previous_from, previous_to)) => {
-                    let mut previous_predicates = vec![
-                        "r.created_at >= ?".to_string(),
-                        "r.created_at < ?".to_string(),
-                    ];
-                    let mut previous_binds = vec![previous_from.clone(), previous_to.clone()];
-                    if let Some(key_id) = key_id {
-                        previous_predicates.push("r.client_key_id = ?".to_string());
-                        previous_binds.push(key_id.to_string());
-                    }
-                    let sql = format!(
-                        "SELECT {totals_measures} FROM requests r{}",
-                        where_clause(&previous_predicates)
-                    );
-                    read_totals(
-                        &bind_strings(sqlx::query(&sql), &previous_binds)
-                            .fetch_one(&self.pool)
-                            .await
-                            .map_err(|e| e.to_string())?,
-                    )
-                }
-                None => serde_json::Value::Null,
-            };
-            response.insert("previous_totals".to_string(), previous_totals);
-        }
-        if sections.series {
-            let series = bind_strings(sqlx::query(&series_sql), &binds)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|row| {
-                    serde_json::json!({"time":row.get::<String, _>("time"),"requests":row.get::<i64, _>("requests"),"successful":row.get::<i64, _>("successful"),"cost_micros":row.get::<i64, _>("cost_micros"),"tokens":row.get::<i64, _>("tokens"),"latency_ms":row.get::<f64, _>("latency_ms")})
-                })
-                .collect::<Vec<_>>();
-            response.insert("series".to_string(), serde_json::json!(series));
-        }
         if sections.by_model {
             let by_model = bind_strings(sqlx::query(&by_model_sql), &binds)
                 .fetch_all(&self.pool)
@@ -1135,30 +1093,37 @@ impl Store {
                 .collect::<Vec<_>>();
             response.insert("by_route".to_string(), serde_json::json!(by_route));
         }
-        // Coverage is gateway-wide (never period- or key-scoped): it answers
-        // "has this gateway ever served traffic" and gives the `all` window a
-        // start for RPM/TPM without a second `period=all` fetch. MIN/MAX walk
-        // the `requests_window` index; a COUNT(*) would scan the whole table.
         if sections.coverage {
-            let coverage = sqlx::query(
-                "SELECT (SELECT MIN(created_at) FROM requests) AS first_request_at, (SELECT MAX(created_at) FROM requests) AS latest_request_at",
-            )
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            // `requests.created_at` is NOT NULL, so the gateway has usage exactly when a row exists.
-            let first_request_at = coverage.get::<Option<String>, _>("first_request_at");
-            response.insert(
-                "coverage".to_string(),
-                serde_json::json!({
-                    "has_usage": first_request_at.is_some(),
-                    "first_request_at": first_request_at,
-                    "latest_request_at": coverage.get::<Option<String>, _>("latest_request_at"),
-                }),
-            );
+            response.insert("coverage".to_string(), self.coverage_json().await?);
         }
         response.insert("window".to_string(), window_json(&window));
         Ok(serde_json::Value::Object(response))
+    }
+
+    /// Coverage is gateway-wide (never period- or key-scoped): it answers
+    /// "has this gateway ever served traffic" and gives the `all` window a
+    /// start for RPM/TPM without a second `period=all` fetch. MIN/MAX walk
+    /// the `requests_window` index; a COUNT(*) would scan the whole table.
+    /// A details prune freezes the first instant in the rollup meta, so the
+    /// start survives the rows; `details_pruned_through` discloses the prune
+    /// (issue #34) and the gateway has usage when either source answers.
+    async fn coverage_json(&self) -> Result<serde_json::Value, String> {
+        let coverage = sqlx::query(
+            "SELECT (SELECT MIN(created_at) FROM requests) AS first_request_at, (SELECT MAX(created_at) FROM requests) AS latest_request_at",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        let first_request_at = self
+            .rollup_meta(rollup::FIRST_REQUEST_AT)
+            .await?
+            .or_else(|| coverage.get::<Option<String>, _>("first_request_at"));
+        Ok(serde_json::json!({
+            "has_usage": first_request_at.is_some(),
+            "first_request_at": first_request_at,
+            "latest_request_at": coverage.get::<Option<String>, _>("latest_request_at"),
+            "details_pruned_through": self.rollup_meta(rollup::DETAILS_PRUNED_THROUGH).await?,
+        }))
     }
     /// Token/cost usage over one window, grouped by key, route, provider,
     /// model, upstream_model or client (User-Agent). Attribution is per
@@ -1179,8 +1144,16 @@ impl Store {
     ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
         let (group_expr, group_filter, label) = usage_group(group_by)?;
-        if key_id.is_none() && rollup::dimension(group_by).is_some() {
-            return self.usage_from_rollup(&window, period, group_by).await;
+        // Unscoped reads use the rollup for every dimension it carries; a
+        // key-scoped read uses it for the key's own row and totals. The other
+        // key-scoped breakdowns stay raw (no cross dimension in the rollup).
+        if let Some(dimension) = rollup::dimension(group_by)
+            && (key_id.is_none() || group_by == "key")
+        {
+            let scope = key_id.map(|id| rollup::GroupFilter { dimension, id });
+            return self
+                .usage_from_rollup(&window, period, group_by, scope)
+                .await;
         }
         // Group by identity first and join the display label onto the grouped
         // rows, so the per-request `SERVED_PROVIDER` subquery never runs just
@@ -1326,9 +1299,12 @@ impl Store {
     ) -> Result<serde_json::Value, String> {
         let window = period_window(period, from, to)?;
         let (group_expr, group_filter, label) = usage_group(group_by)?;
-        if key_id.is_none() && rollup::dimension(group_by).is_some() {
+        if let Some(dimension) = rollup::dimension(group_by)
+            && (key_id.is_none() || group_by == "key")
+        {
+            let scope = key_id.map(|id| rollup::GroupFilter { dimension, id });
             return self
-                .usage_series_from_rollup(&window, period, group_by)
+                .usage_series_from_rollup(&window, period, group_by, scope)
                 .await;
         }
         let label_join = match group_by {
@@ -2025,21 +2001,7 @@ impl Store {
             response.insert("by_route".to_string(), serde_json::json!(by_route));
         }
         if sections.coverage {
-            let coverage = sqlx::query(
-                "SELECT (SELECT MIN(created_at) FROM requests) AS first_request_at, (SELECT MAX(created_at) FROM requests) AS latest_request_at",
-            )
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-            let first_request_at = coverage.get::<Option<String>, _>("first_request_at");
-            response.insert(
-                "coverage".to_string(),
-                serde_json::json!({
-                    "has_usage": first_request_at.is_some(),
-                    "first_request_at": first_request_at,
-                    "latest_request_at": coverage.get::<Option<String>, _>("latest_request_at"),
-                }),
-            );
+            response.insert("coverage".to_string(), self.coverage_json().await?);
         }
         response.insert("window".to_string(), window_json(window));
         Ok(serde_json::Value::Object(response))
@@ -2061,13 +2023,14 @@ impl Store {
     }
 
     /// `usage_for` over the hourly rollup (`rollup.rs`) for the dimensions it
-    /// carries; the client (User-Agent) dimension and key-scoped reads keep
-    /// the raw aggregate.
+    /// carries. `scope` narrows the read to one key's own rows (the key-scoped
+    /// `group_by=key` read); the nested per-key model breakdown stays raw.
     async fn usage_from_rollup(
         &self,
         window: &PeriodWindow,
         period: &str,
         group_by: &str,
+        scope: Option<rollup::GroupFilter>,
     ) -> Result<serde_json::Value, String> {
         let dimension = rollup::dimension(group_by).expect("checked by the caller");
         let rows = self
@@ -2076,7 +2039,7 @@ impl Store {
                 window.from.as_deref(),
                 window.to.as_deref(),
                 rollup::Bucket::None,
-                None,
+                scope,
             )
             .await?;
         let (label, deleted, labels) = match group_by {
@@ -2134,9 +2097,13 @@ impl Store {
             // index; only legacy rows with an empty model resolve the serving
             // attempt, so that per-row lookup never runs over a whole window.
             let kind = self.pool.kind();
-            let (mut predicates, binds) = window_predicates(window, "r.created_at");
+            let (mut predicates, mut binds) = window_predicates(window, "r.created_at");
             predicates.insert(0, "r.status != 'cancelled'".to_string());
             predicates.insert(1, NOT_IN_FLIGHT.to_string());
+            if let Some(scope) = scope {
+                predicates.push("r.client_key_id = ?".to_string());
+                binds.push(scope.id.to_string());
+            }
             let measures = format!(
                 "COUNT(*) requests, {input_tokens} input_tokens, {output_tokens} output_tokens, {cost_micros} cost_micros",
                 input_tokens = int_sum(kind, "r.input_tokens"),
@@ -2225,13 +2192,14 @@ impl Store {
         }))
     }
 
-    /// `usage_series` over the hourly rollup (`rollup.rs`); same dispatch as
-    /// `usage_from_rollup`.
+    /// `usage_series` over the hourly rollup (`rollup.rs`); same dispatch and
+    /// key scope as `usage_from_rollup`.
     async fn usage_series_from_rollup(
         &self,
         window: &PeriodWindow,
         period: &str,
         group_by: &str,
+        scope: Option<rollup::GroupFilter>,
     ) -> Result<serde_json::Value, String> {
         let dimension = rollup::dimension(group_by).expect("checked by the caller");
         let rows = self
@@ -2240,7 +2208,7 @@ impl Store {
                 window.from.as_deref(),
                 window.to.as_deref(),
                 rollup::Bucket::of(window.bucket_seconds),
-                None,
+                scope,
             )
             .await?;
         let (label, deleted, labels) = match group_by {

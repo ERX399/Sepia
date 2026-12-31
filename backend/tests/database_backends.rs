@@ -1684,6 +1684,6 @@ async fn backend_contract(backend: Backend) {
         "{analytics}"
     );
 
-    store.clear_requests(None).await.unwrap();
+    store.clear_requests(None, false).await.unwrap();
     assert!(store.requests().await.unwrap().is_empty());
 }

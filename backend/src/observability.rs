@@ -663,21 +663,38 @@ impl Store {
     /// sweep that keeps one cutoff for its whole run went on deleting after
     /// the operator had switched the history back to "keep forever"
     /// (issue #27).
+    ///
+    /// The prune removes request DETAILS only (issue #34): the hourly usage
+    /// statistics survive it. Before any row goes, the rollup coverage is
+    /// extended below the cutoff (`roll_history_down_to`), so every pruned
+    /// hour is already aggregated and reads stay exact at every moment —
+    /// a crash between the roll and the delete leaves the details present
+    /// and the coverage extended, a crash mid-delete leaves the pruned hours
+    /// covered by the rollup.
     async fn prune_requests_with(&self, days: u64, follow_setting: bool) -> Result<u64, String> {
         let mut days = days;
         let mut cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
-        // The cutoff of the last batch that deleted rows: the rollup is
-        // pruned with it. The setting may change while the sweep runs, and
-        // a later cutoff (retention switched to "keep forever") must not
-        // drop rollup hours whose requests are kept.
+        // The cutoff of the last batch that deleted rows: the prune disclosure
+        // is recorded with it. The setting may change while the sweep runs.
         let mut deleted_through: Option<chrono::DateTime<Utc>> = None;
         let mut deleted = 0;
+        // The oldest instant, captured before the first deletion: the first
+        // prune freezes it so `all` windows and coverage keep their start.
+        let mut first_request_at: Option<String> = None;
+        if days != 0 {
+            self.roll_history_down_to(crate::rollup::floor_hour(cutoff_time))
+                .await?;
+            first_request_at = sqlx::query_scalar("SELECT MIN(created_at) FROM requests")
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         while days != 0 {
             // Batches keep each write short, and the pause between batches hands the
             // write lock to inference: with multi-GiB captured bodies a back-to-back
             // loop outlasts sqlx's 5 s busy_timeout and every concurrent
             // `begin_request` fails with `database is locked` (production incident
-            // 2026-12-06). Each batch also marks the hours it emptied.
+            // 2026-12-06).
             let affected = self.prune_request_batch(&cutoff_time.to_rfc3339()).await?;
             deleted += affected;
             if affected > 0 {
@@ -689,22 +706,34 @@ impl Store {
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             if follow_setting {
                 days = self.retention_days().await?;
-                cutoff_time = Utc::now() - chrono::Duration::days(days as i64);
+                let next_cutoff = Utc::now() - chrono::Duration::days(days as i64);
+                // A changed cutoff hour needs its coverage extended too before
+                // the next batch deletes from it.
+                if days != 0
+                    && crate::rollup::floor_hour(next_cutoff)
+                        != crate::rollup::floor_hour(cutoff_time)
+                {
+                    self.roll_history_down_to(crate::rollup::floor_hour(next_cutoff))
+                        .await?;
+                }
+                cutoff_time = next_cutoff;
             }
         }
-        // Refresh the rolled hours through the cutoff, including any
-        // older hours that still contain in-flight requests.
         if let Some(cutoff) = deleted_through {
-            self.prune_usage_rollup(cutoff).await?;
+            self.record_details_pruned(
+                crate::rollup::floor_hour(cutoff),
+                first_request_at.as_deref(),
+            )
+            .await?;
         }
         Ok(deleted)
     }
 
-    // A sweep can stop after any commit. Persist every affected hour with
-    // the deletion so a restart or late history cannot hide a partial hour.
+    // One short batch of the details prune. No dirty markers: the rollup
+    // already covers every pruned hour (`roll_history_down_to` ran first) and
+    // is now the source of truth for them — re-aggregating from the emptied
+    // raw rows would zero the statistics the prune is meant to keep.
     async fn prune_request_batch(&self, cutoff: &str) -> Result<u64, String> {
-        use crate::rollup::{hour_key, hour_of, remember_dirty_hours};
-
         let mut tx = self
             .pool
             .begin_with("BEGIN IMMEDIATE")
@@ -712,8 +741,8 @@ impl Store {
             .map_err(|e| e.to_string())?;
         // In-flight parents are kept: deleting one would cascade to its open
         // realtime session and frames.
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT id, created_at FROM requests
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM requests
              WHERE created_at < ? AND status NOT IN ('pending', 'routing')
                AND NOT EXISTS (
                    SELECT 1 FROM realtime_sessions s
@@ -735,21 +764,14 @@ impl Store {
         let placeholders = vec!["?"; rows.len()].join(", ");
         let sql = format!("DELETE FROM requests WHERE id IN ({placeholders})");
         let mut query = sqlx::query(&sql);
-        let mut hours = std::collections::BTreeSet::new();
-        for (id, created_at) in &rows {
+        for id in &rows {
             query = query.bind(id);
-            // A row whose timestamp cannot be parsed still gets deleted; it
-            // only has no hour to mark dirty (the same rule as detach_rows).
-            if let Some(hour) = hour_of(created_at) {
-                hours.insert(hour_key(hour));
-            }
         }
         let affected = query
             .execute(&mut tx)
             .await
             .map_err(|e| e.to_string())?
             .rows_affected();
-        remember_dirty_hours(&mut tx, self.pool.kind(), hours).await?;
         tx.commit().await.map_err(|e| e.to_string())?;
         Ok(affected)
     }
@@ -796,6 +818,16 @@ impl Store {
             .settings()
             .await?
             .get("body_retention_days")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0))
+    }
+    /// `stats_retention_days`: how long the hourly usage statistics are kept,
+    /// independent of the request details. 0/unset keeps them forever.
+    async fn stats_retention_days(&self) -> Result<u64, String> {
+        Ok(self
+            .settings()
+            .await?
+            .get("stats_retention_days")
             .and_then(serde_json::Value::as_u64)
             .unwrap_or(0))
     }
@@ -905,7 +937,9 @@ impl Store {
         Ok(deleted)
     }
     /// Background retention sweep: reads `body_retention_days` (0/unset keeps
-    /// forever), prunes in batches and notifies open consoles when rows went.
+    /// the details forever), prunes in batches and notifies open consoles when
+    /// rows went. `stats_retention_days` independently trims the hourly usage
+    /// statistics; the details prune keeps them.
     pub async fn enforce_retention(&self, events: &crate::events::Events) -> Result<u64, String> {
         let Some(_activity) = self.maintenance().try_activity() else {
             return Ok(0);
@@ -928,6 +962,11 @@ impl Store {
         deleted += self.prune_requests_with(request_days, true).await?;
         let audit_days = self.retention_days().await?;
         deleted += self.prune_mcp_audit(audit_days, true).await?;
+        let stats_days = self.stats_retention_days().await?;
+        if stats_days > 0 {
+            let stats_cutoff = Utc::now() - chrono::Duration::days(stats_days as i64);
+            self.prune_usage_rollup(stats_cutoff).await?;
+        }
         if deleted > 0 {
             events.publish(crate::events::REQUESTS_CHANGED);
         }

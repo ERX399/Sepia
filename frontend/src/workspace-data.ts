@@ -80,6 +80,7 @@ export function mergeServerSettings(
     providerMonitorExemptStatusCodes: (server.provider_monitor_exempt_status_codes ?? []).join(', '),
     logBodies: server.log_bodies ?? defaultSettings.logBodies,
     bodyRetentionDays: String(server.body_retention_days ?? defaultSettings.bodyRetentionDays),
+    statsRetentionDays: String(server.stats_retention_days ?? defaultSettings.statsRetentionDays),
     normalizePrefixes: server.model_normalize_router_prefixes ?? defaultSettings.normalizePrefixes,
     normalizeSuffixes: server.model_normalize_functional_suffixes ?? defaultSettings.normalizeSuffixes,
     normalizeMappings: server.model_normalize_explicit_mappings ?? defaultSettings.normalizeMappings,

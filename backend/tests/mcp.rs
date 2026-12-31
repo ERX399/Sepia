@@ -2101,17 +2101,71 @@ async fn mcp_extended_tools_share_the_console_contracts() {
         .call(
             &writer.plaintext,
             "set_settings",
-            serde_json::json!({"max_attempts": 0, "log_bodies": true, "body_retention_days": 30}),
+            serde_json::json!({"max_attempts": 0, "log_bodies": true, "body_retention_days": 30, "stats_retention_days": 90}),
         )
         .await;
     assert_eq!(settings["result"]["isError"], false, "{settings:?}");
     assert_eq!(
         tool_payload(&settings)["updated"],
-        serde_json::json!(["body_retention_days", "log_bodies", "max_attempts"])
+        serde_json::json!([
+            "body_retention_days",
+            "log_bodies",
+            "max_attempts",
+            "stats_retention_days"
+        ])
     );
     let stored = gateway.store.settings().await.unwrap();
     assert_eq!(stored["max_attempts"], 0);
     assert_eq!(stored["log_bodies"], true);
+    assert_eq!(stored["stats_retention_days"], 90);
+    // A stats-retention save applies immediately, like a console save: an
+    // aged rolled hour is trimmed by the sweep the save spawns.
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(&format!(
+            "sqlite://{}",
+            gateway._directory.path().join("mcp-http.db").display()
+        ))
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO requests (id, protocol, model, status, created_at) VALUES ('mcp-old', 'openai', 'm', 'success', ?)",
+    )
+    .bind((chrono::Utc::now() - chrono::Duration::days(3)).to_rfc3339())
+    .execute(&pool)
+    .await
+    .unwrap();
+    while gateway.store.maintain_usage_rollup_step().await.unwrap() {}
+    let rolled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(rolled > 0, "the aged hour is rolled before the save");
+    let saved = gateway
+        .call(
+            &writer.plaintext,
+            "set_settings",
+            serde_json::json!({"stats_retention_days": 1}),
+        )
+        .await;
+    assert_eq!(saved["result"]["isError"], false, "{saved:?}");
+    let floor = (chrono::Utc::now() - chrono::Duration::days(1))
+        .format("%Y-%m-%dT%H:00:00Z")
+        .to_string();
+    let mut trimmed = false;
+    for _ in 0..200 {
+        let below: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM usage_hourly WHERE hour < ?")
+            .bind(&floor)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        if below == 0 {
+            trimmed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(trimmed, "the spawned sweep trimmed the aged statistics");
     for (args, needle) in [
         (serde_json::json!({"max_attempts": 65}), "max_attempts"),
         (
@@ -2133,6 +2187,14 @@ async fn mcp_extended_tools_share_the_console_contracts() {
         (
             serde_json::json!({"not_a_setting": 1}),
             "unsupported workspace setting",
+        ),
+        (
+            serde_json::json!({"stats_retention_days": 3651}),
+            "stats_retention_days must be an integer between 0 and 3650",
+        ),
+        (
+            serde_json::json!({"stats_retention_days": "90"}),
+            "stats_retention_days must be an integer",
         ),
         (serde_json::json!({}), "pass at least one setting"),
     ] {
