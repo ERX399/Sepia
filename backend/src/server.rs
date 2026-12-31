@@ -620,6 +620,7 @@ async fn gemini(
 pub struct ResponseLifecycle {
     pub client_key: i64,
     pub id: String,
+    pub created_at: i64,
     pub input_items: Vec<Value>,
     pub(crate) drain: Option<DrainWatch>,
 }
@@ -832,6 +833,7 @@ pub async fn relay(
         InboundProtocol::OpenAIResponses => crate::responses::decode_request_with_context(body)
             .map(|(request, mut context)| {
                 if let Some(lifecycle) = &response_state {
+                    context.created_at = Some(lifecycle.created_at);
                     context.input_items.clone_from(&lifecycle.input_items);
                 }
                 response_context = Some(context);
