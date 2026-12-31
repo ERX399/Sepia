@@ -310,8 +310,8 @@ export function Topbar({
 }) {
   const { settings, setSettings, session, run, notify } = useWorkspace()
   const t = useTranslation()
-  const updateHint = useUpdateHint()
-  const updateAvailable = updateHintAvailable(updateHint)
+  const { hint: updateHint, ignoredVersion, ignore: ignoreUpdate } = useUpdateHint()
+  const updateVersion = updateHintAvailable(updateHint, ignoredVersion) ? updateHint!.latest_version : null
   const isLight = resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'light'
   // A shared theme belongs to the gateway: only an administrator of a primary
   // gateway may switch its color mode.
@@ -365,16 +365,38 @@ export function Topbar({
         {session?.site_role === 'replica' && (
           <span className="site-replica-chip" title={t('siteBadgeReplicaTitle')}>{t('siteRoleReplica')}</span>
         )}
-        {updateAvailable && (
+        {updateVersion && (
+          <span className="top-update-group">
+            <button
+              type="button"
+              className="icon-button top-update-hint"
+              onClick={onOpenSystem}
+              aria-label={t('updateHintTitle', { version: formatVersion(updateVersion) })}
+              title={`${t('updateHintTitle', { version: formatVersion(updateVersion) })} · ${t('system')}`}
+            >
+              <CircleArrowUp size={18} aria-hidden="true" />
+              <span className="top-update-dot" aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="icon-button top-update-dismiss"
+              onClick={() => ignoreUpdate(updateVersion)}
+              aria-label={t('updateHintIgnore', { version: formatVersion(updateVersion) })}
+              title={t('updateHintIgnore', { version: formatVersion(updateVersion) })}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          </span>
+        )}
+        {ignoredVersion && !updateVersion && (
           <button
             type="button"
-            className="icon-button top-update-hint"
+            className="icon-button top-update-hint is-ignored"
             onClick={onOpenSystem}
-            aria-label={t('updateHintTitle', { version: formatVersion(updateHint!.latest_version!) })}
-            title={`${t('updateHintTitle', { version: formatVersion(updateHint!.latest_version!) })} · ${t('system')}`}
+            aria-label={t('updateHintIgnored', { version: formatVersion(ignoredVersion) })}
+            title={t('updateHintIgnored', { version: formatVersion(ignoredVersion) })}
           >
             <CircleArrowUp size={18} aria-hidden="true" />
-            <span className="top-update-dot" aria-hidden="true" />
           </button>
         )}
         <button type="button" className="top-search" onClick={onOpenSearch} aria-label={t('searchAnything')}>

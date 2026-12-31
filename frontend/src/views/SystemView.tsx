@@ -3,7 +3,7 @@ import { Check, ExternalLink, Github, RefreshCw, Server } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api } from '../api'
 import { formatBackupSize } from '../backup'
-import { UPDATE_HINT_EVENT } from '../use-update-hint'
+import { UPDATE_HINT_EVENT, useUpdateHint } from '../use-update-hint'
 import {
   followUpdate,
   formatVersion,
@@ -27,6 +27,9 @@ export function SystemView() {
   const { settings, version, session, providers, routes, plugins, clientKeys } = useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
+  // The hook's hint (the gateway's cached lookup) decides whether the ignored
+  // version is still the newest one; the page's own check is not needed for that.
+  const { hint: updateHint, ignoredVersion, restore: restoreUpdate } = useUpdateHint()
   const isAdmin = session?.role === 'admin' && session.can_edit
   const [updateCheck, setUpdateCheck] = useState<UpdateCheckResult | null>(null)
   const [updatePhase, setUpdatePhase] = useState<'idle' | 'checking' | 'applying' | 'restarting'>('idle')
@@ -340,6 +343,15 @@ export function SystemView() {
       </div>
 
       <SiteStatusCard />
+
+      {ignoredVersion && updateHint?.latest_version === ignoredVersion && (
+        <p className="setting-note">
+          {t('updateHintIgnoredNote', { version: formatVersion(ignoredVersion) })}
+          <button type="button" className="button text-button" onClick={restoreUpdate}>
+            {t('updateHintRestore')}
+          </button>
+        </p>
+      )}
 
       {updateCheck?.update_available && (
         <section className="settings-card glass-panel">

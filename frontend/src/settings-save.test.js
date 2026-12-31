@@ -57,6 +57,7 @@ async function mount(t, initial = {}, role = {}) {
     '../workspace': { useWorkspace: () => workspace, useTranslation: () => (key) => key, useLocale: () => 'en' },
     '../gateway': { gatewayPreviewUrl() {}, gatewayUrl() {} },
     '../self-update': { formatVersion: () => '', updateHintAvailable: () => false },
+    '../use-update-hint': { useUpdateHint: () => ({ hint: null, ignoredVersion: null, ignore: () => {}, restore: () => {} }), UPDATE_HINT_EVENT: 'sepia-update-hint' },
     '../model-normalize': { validateNormalizeRules: () => null },
     '../nav': {
       ...navigation,

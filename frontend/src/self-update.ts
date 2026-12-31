@@ -175,7 +175,30 @@ export function parseUpdateHint(value: unknown): UpdateHintRead {
   return { hint, refreshing: raw.refreshing === true }
 }
 
-/** Whether the topbar shows its update icon for this read: only a named newer release does. */
-export function updateHintAvailable(hint: UpdateHint | null): boolean {
-  return Boolean(hint?.update_available) && Boolean(hint?.latest_version)
+/** Browser-local version the operator chose not to be reminded about (a newer release still shows). */
+export const IGNORED_UPDATE_KEY = 'sepia.update-ignored.v1'
+
+export function readIgnoredUpdate(): string | null {
+  try {
+    const value = localStorage.getItem(IGNORED_UPDATE_KEY)
+    return value && /^[0-9A-Za-z.+-]{1,64}$/.test(value) ? value : null
+  } catch {
+    return null
+  }
+}
+
+/** `null` clears the ignored version. */
+export function writeIgnoredUpdate(version: string | null) {
+  try {
+    if (version) localStorage.setItem(IGNORED_UPDATE_KEY, version)
+    else localStorage.removeItem(IGNORED_UPDATE_KEY)
+  } catch {
+    // Storage unavailable: the hint stays as it is.
+  }
+}
+
+/** Whether the topbar shows its update icon for this read: a named newer release the operator has not ignored. */
+export function updateHintAvailable(hint: UpdateHint | null, ignoredVersion: string | null = null): boolean {
+  const latest = hint?.latest_version
+  return Boolean(hint?.update_available) && Boolean(latest) && latest !== ignoredVersion
 }
