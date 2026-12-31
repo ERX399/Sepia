@@ -67,6 +67,29 @@ struct Prepared {
     batch_tasks: Vec<String>,
 }
 impl Prepared {
+    /// Only after receiving a successful upstream response. A local 5xx can
+    /// otherwise cause clients to repeat an already billable submission.
+    fn error_after_success(&self, status: StatusCode, message: &str) -> Response {
+        let submission = self.task_kind.is_some()
+            || matches!(
+                self.path.as_str(),
+                "images/generations"
+                    | "images/edits"
+                    | "audio/speech"
+                    | "audio/transcriptions"
+                    | "audio/translations"
+            );
+        if self.get || !submission {
+            return error(status, message);
+        }
+        let mut response = crate::admin::coded_error(status, "upstream_outcome_unknown", message);
+        response.headers_mut().insert(
+            "x-should-retry",
+            axum::http::HeaderValue::from_static("false"),
+        );
+        response
+    }
+
     /// Sync the checked JSON before logging and estimating the outgoing body.
     /// Only the upstream copy uses provider task IDs.
     fn finalize_payload(
@@ -1601,7 +1624,8 @@ async fn forward_inner(
                                 )
                                 .await;
                                 let _ = guard.complete("failed", 0, 0, None).await;
-                                return error(StatusCode::BAD_GATEWAY, reason);
+                                return prepared
+                                    .error_after_success(StatusCode::BAD_GATEWAY, reason);
                             }
                             let reason = match cause {
                                 BoundedBodyError::Read => "upstream response body was interrupted",
@@ -1634,7 +1658,7 @@ async fn forward_inner(
                             )
                             .await;
                             let _ = guard.complete("failed", 0, 0, None).await;
-                            return error(StatusCode::BAD_GATEWAY, reason);
+                            return prepared.error_after_success(StatusCode::BAD_GATEWAY, reason);
                         }
                     };
                     let mut value: Option<Value> = serde_json::from_slice(&bytes).ok();
@@ -1741,7 +1765,7 @@ async fn forward_inner(
                         if let Some(binding_guard) = binding_guard.as_mut() {
                             binding_guard.rollback().await;
                         }
-                        return error(
+                        return prepared.error_after_success(
                             StatusCode::INTERNAL_SERVER_ERROR,
                             "request settlement unavailable",
                         );
@@ -1752,7 +1776,7 @@ async fn forward_inner(
                             if let Some(binding_guard) = binding_guard.as_mut() {
                                 binding_guard.rollback().await;
                             }
-                            return error(status, message);
+                            return prepared.error_after_success(status, message);
                         }
                     };
                     let bytes = if let Some(mapping) = mapping {
