@@ -70,6 +70,8 @@ pub struct AppState {
     /// Progress, phases and last failure of the in-app update, which runs
     /// off its apply request.
     pub self_update: crate::self_update::UpdateJobs,
+    /// The cached release lookup behind the console's topbar update hint.
+    pub update_hint: crate::self_update::UpdateHints,
     /// The remote uploads of backups created while this process runs; they
     /// continue after the create request has answered.
     pub backup_jobs: crate::backup::BackupJobs,
@@ -177,6 +179,7 @@ impl AppState {
             live: crate::live::LiveRequests::new(),
             response_tasks: Default::default(),
             self_update: Default::default(),
+            update_hint: Default::default(),
             backup_jobs: Default::default(),
             model_sync_jobs: Default::default(),
             metadata_sync_jobs: Default::default(),

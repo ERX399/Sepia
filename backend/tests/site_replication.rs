@@ -316,6 +316,36 @@ async fn replica_mirrors_primary_configuration_and_serves_with_its_own_key() {
     assert!(link["sync_error"].is_null(), "{link}");
     assert!(link["last_sync_version"].as_i64().unwrap() >= 1);
 
+    // Each side shows the other's state: the primary sees the replica's
+    // build and applied configuration version (reported on every request)
+    // and counts it online; the replica saw the primary answer and knows
+    // the build it runs.
+    let primary_site = primary.get("/api/v1/site").await;
+    let pairing = &primary_site["pairings"][0];
+    assert_eq!(pairing["name"], "office");
+    assert_eq!(pairing["online"], true, "{pairing}");
+    assert_eq!(pairing["replica_version"], sepia_gateway::self_update::CURRENT_VERSION);
+    assert_eq!(
+        pairing["sync_version"],
+        primary_site["config_version"],
+        "{pairing}"
+    );
+    assert!(!pairing["last_seen_at"].is_null());
+    assert_eq!(pairing["behind"], false, "{pairing}");
+    assert_eq!(pairing["outdated"], false, "{pairing}");
+    assert_eq!(primary_site["replicas"]["total"], 1);
+    assert_eq!(primary_site["replicas"]["online"], 1);
+    assert_eq!(primary_site["replicas"]["behind"], 0);
+    let replica_site = replica.get("/api/v1/site").await;
+    let seen = &replica_site["link"];
+    assert_eq!(seen["contact_state"], "online", "{seen}");
+    assert!(!seen["last_contact_at"].is_null(), "{seen}");
+    assert_eq!(
+        seen["primary_version"],
+        sepia_gateway::self_update::CURRENT_VERSION
+    );
+    assert!(seen["last_sync_error"].is_null(), "{seen}");
+
     // The configuration landed on the replica.
     let providers = replica.store.providers().await.unwrap();
     assert_eq!(providers.len(), 1);

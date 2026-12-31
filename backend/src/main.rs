@@ -308,6 +308,7 @@ async fn start_gateway(
         live: sepia_gateway::live::LiveRequests::new(),
         response_tasks: Default::default(),
         self_update: Default::default(),
+        update_hint: Default::default(),
         backup_jobs: Default::default(),
         model_sync_jobs: Default::default(),
         metadata_sync_jobs: Default::default(),

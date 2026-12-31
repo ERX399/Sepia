@@ -60,6 +60,125 @@ pub struct UpdateJob {
     pub error: Option<String>,
 }
 
+/// The newest release lookup the console's update hint (the topbar icon)
+/// reads. Every role sees it, so it never carries release notes or contact
+/// GitHub itself: the admin check, the MCP tool and a background refresh
+/// write it.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct UpdateHint {
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub platform_supported: bool,
+    /// RFC3339 time of the last lookup, successful or not.
+    pub checked_at: Option<String>,
+    pub error: Option<String>,
+}
+
+/// How long a release lookup serves before the next hint read refreshes it.
+const HINT_TTL: chrono::Duration = chrono::Duration::minutes(60);
+
+/// The console's cached release lookup; one refresh runs at a time.
+#[derive(Clone, Default)]
+pub struct UpdateHints(std::sync::Arc<HintState>);
+
+#[derive(Default)]
+struct HintState {
+    hint: std::sync::Mutex<UpdateHint>,
+    refreshing: std::sync::atomic::AtomicBool,
+}
+
+impl UpdateHints {
+    pub fn snapshot(&self) -> UpdateHint {
+        self.0
+            .hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record(&self, hint: UpdateHint) {
+        *self
+            .0
+            .hint
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hint;
+    }
+
+    /// Whether the stored lookup is absent or older than `HINT_TTL`.
+    fn stale(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.snapshot()
+            .checked_at
+            .as_deref()
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .is_none_or(|at| now - at.with_timezone(&chrono::Utc) > HINT_TTL)
+    }
+
+    /// Claims the one refresh slot; `false` while another lookup runs.
+    fn begin_refresh(&self) -> bool {
+        self.0
+            .refreshing
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn end_refresh(&self) {
+        self.0
+            .refreshing
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Records one release lookup outcome; a failure keeps the previously known
+/// release but still backs off, so an unreachable GitHub is not retried on
+/// every console read.
+fn record_hint(state: &AppState, outcome: Result<&Release, &str>) {
+    let now = chrono::Utc::now().to_rfc3339();
+    let hint = match outcome {
+        Ok(release) => UpdateHint {
+            latest_version: Some(release.version.to_string()),
+            update_available: release.version > current_version(),
+            platform_supported: platform_artifact().is_some(),
+            checked_at: Some(now),
+            error: None,
+        },
+        Err(message) => {
+            let mut hint = state.update_hint.snapshot();
+            hint.checked_at = Some(now);
+            hint.error = Some(message.to_string());
+            hint
+        }
+    };
+    state.update_hint.record(hint);
+}
+
+/// Refreshes the console's update hint in the background.
+async fn refresh_hint(state: AppState) {
+    let outcome = lookup_release(&state).await;
+    record_hint(&state, outcome.as_ref().map_err(String::as_str));
+    state.update_hint.end_refresh();
+}
+
+/// `GET /api/v1/update/hint`: the cached release lookup behind the topbar's
+/// update icon, for every console role. A stale lookup is refreshed in the
+/// background; this read answers what is already known.
+pub async fn update_hint(State(state): State<AppState>) -> axum::response::Response {
+    let refreshing = state.update_hint.stale(chrono::Utc::now()) && state.update_hint.begin_refresh();
+    if refreshing {
+        tokio::spawn(refresh_hint(state.clone()));
+    }
+    Json(json!({
+        "current_version": CURRENT_VERSION,
+        "refreshing": refreshing,
+        "hint": state.update_hint.snapshot(),
+    }))
+    .into_response()
+}
+
 /// The gateway's one in-app update, shared by the apply handler, the job it
 /// spawns and the console's status poll.
 #[derive(Clone, Default)]
@@ -1101,9 +1220,9 @@ pub async fn check_update(State(state): State<AppState>) -> axum::response::Resp
         Err(message) => error(StatusCode::BAD_GATEWAY, message),
     }
 }
-/// Latest-release lookup shared by the console System page and the MCP
-/// `check_update` tool. Reads GitHub only; nothing is downloaded or staged.
-pub(crate) async fn check_update_value(state: &AppState) -> Result<Value, String> {
+/// Reads the newest release from the configured source; nothing is
+/// downloaded or staged.
+async fn lookup_release(state: &AppState) -> Result<Release, String> {
     let client = github_client()?;
     let snapshot = state.snapshots.get();
     let client = state
@@ -1127,6 +1246,15 @@ pub(crate) async fn check_update_value(state: &AppState) -> Result<Value, String
             .await;
     }
     let release = checked?;
+    record_hint(state, Ok(&release));
+    Ok(release)
+}
+
+/// Latest-release lookup shared by the console System page and the MCP
+/// `check_update` tool. Reads GitHub only; nothing is downloaded or staged;
+/// the outcome also feeds the console's update hint.
+pub(crate) async fn check_update_value(state: &AppState) -> Result<Value, String> {
+    let release = lookup_release(state).await?;
     Ok(json!({
         "current_version": CURRENT_VERSION,
         "latest_version": release.version.to_string(),
@@ -1245,6 +1373,34 @@ async fn install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hint_is_stale_until_a_lookup_and_after_the_ttl_and_refreshes_once() {
+        let hints = UpdateHints::default();
+        let now = chrono::Utc::now();
+        assert!(hints.stale(now), "no lookup yet");
+
+        let stored = UpdateHint {
+            latest_version: Some("999.0.0".into()),
+            update_available: true,
+            platform_supported: true,
+            checked_at: Some(now.to_rfc3339()),
+            error: None,
+        };
+        hints.record(stored);
+        assert!(!hints.stale(now));
+        assert!(!hints.stale(now + HINT_TTL));
+        assert!(hints.stale(now + HINT_TTL + chrono::Duration::seconds(1)));
+        assert_eq!(hints.snapshot().latest_version.as_deref(), Some("999.0.0"));
+        assert_eq!(hints.snapshot().update_available, true);
+
+        // One refresh at a time: the second claim waits for the first to end.
+        assert!(hints.begin_refresh());
+        assert!(!hints.begin_refresh());
+        hints.end_refresh();
+        assert!(hints.begin_refresh());
+        hints.end_refresh();
+    }
 
     fn archive_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut builder = tar::Builder::new(Vec::new());

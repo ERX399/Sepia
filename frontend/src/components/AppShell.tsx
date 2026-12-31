@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronRight,
   CircleHelp,
+  CircleArrowUp,
   Command,
   ExternalLink,
   GitBranch,
@@ -31,6 +32,8 @@ import { useTranslation, useWorkspace } from '../workspace'
 import { api } from '../api'
 import { StatusDot } from './UI'
 import { gatewayDisplayHost } from '../gateway'
+import { formatVersion, updateHintAvailable } from '../self-update'
+import { useUpdateHint } from '../use-update-hint'
 import { resolveThemeMode, systemPrefersLight } from '../theme'
 import {
   allPages,
@@ -296,15 +299,19 @@ export function Topbar({
   onOpenMobile,
   onOpenSearch,
   onOpenWorkspace,
+  onOpenSystem,
 }: {
   page: Page
   themeSwitchPending: boolean
   onOpenMobile: () => void
   onOpenSearch: () => void
   onOpenWorkspace: () => void
+  onOpenSystem: () => void
 }) {
   const { settings, setSettings, session, run, notify } = useWorkspace()
   const t = useTranslation()
+  const updateHint = useUpdateHint()
+  const updateAvailable = updateHintAvailable(updateHint)
   const isLight = resolveThemeMode(settings.themeMode, systemPrefersLight()) === 'light'
   // A shared theme belongs to the gateway: only an administrator of a primary
   // gateway may switch its color mode.
@@ -357,6 +364,18 @@ export function Topbar({
       <div className="topbar-actions">
         {session?.site_role === 'replica' && (
           <span className="site-replica-chip" title={t('siteBadgeReplicaTitle')}>{t('siteRoleReplica')}</span>
+        )}
+        {updateAvailable && (
+          <button
+            type="button"
+            className="icon-button top-update-hint"
+            onClick={onOpenSystem}
+            aria-label={t('updateHintTitle', { version: formatVersion(updateHint!.latest_version!) })}
+            title={`${t('updateHintTitle', { version: formatVersion(updateHint!.latest_version!) })} · ${t('system')}`}
+          >
+            <CircleArrowUp size={18} aria-hidden="true" />
+            <span className="top-update-dot" aria-hidden="true" />
+          </button>
         )}
         <button type="button" className="top-search" onClick={onOpenSearch} aria-label={t('searchAnything')}>
           <Search size={15} />

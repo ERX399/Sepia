@@ -56,7 +56,7 @@ async function mount(t, initial = {}, role = {}) {
     react: React, 'react/jsx-runtime': jsx, '../settings': settings, '../site': site, '../theme': theme,
     '../workspace': { useWorkspace: () => workspace, useTranslation: () => (key) => key, useLocale: () => 'en' },
     '../gateway': { gatewayPreviewUrl() {}, gatewayUrl() {} },
-    '../self-update': { formatVersion: () => '' },
+    '../self-update': { formatVersion: () => '', updateHintAvailable: () => false },
     '../model-normalize': { validateNormalizeRules: () => null },
     '../nav': {
       ...navigation,

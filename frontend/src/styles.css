@@ -2225,6 +2225,15 @@ kbd { font-family: var(--font-mono); }
 .site-replica-chip { display: inline-flex; align-items: center; min-height: 26px; padding: 0 10px; border: 1px solid var(--warning); border-radius: 999px; color: var(--warning); font-size: 12px; font-weight: 500; white-space: nowrap; cursor: help; }
 .origin-site-badge { display: inline-flex; align-items: center; flex-shrink: 0; margin-left: 6px; padding: 1px 7px; border: 1px solid var(--border); border-radius: 6px; color: var(--text-muted); font-size: 12px; font-weight: 500; line-height: 1.5; white-space: nowrap; cursor: help; }
 .update-error { color: var(--danger); overflow-wrap: anywhere; }
+.top-update-hint { position: relative; border: 1px solid var(--accent-border); border-radius: 8px; background: var(--accent-soft); color: var(--accent); min-width: 36px; min-height: 36px; }
+.top-update-hint:hover { border-color: var(--select); color: var(--accent); background: var(--accent-soft); }
+.top-update-dot { position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: var(--warning); box-shadow: 0 0 0 2px var(--bg); }
+.system-site-list { display: grid; gap: 10px; margin: 14px 0 0; padding: 0; list-style: none; }
+.system-site-row { padding: 12px 14px; border: 1px solid var(--border); border-radius: 8px; }
+.system-site-row-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.system-site-row-head strong { color: var(--text); font-size: 14px; font-weight: 500; }
+.system-site-row .system-facts { margin-top: 10px; }
+.system-site-note { margin-left: 8px; color: var(--warning); font-size: 12px; }
 .release-notes { margin: 14px 0 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-recessed); color: var(--text); font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', monospace; font-size: 12px; line-height: 1.7; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; }
 .settings-card .release-notes + .text-button { margin-top: 10px; }
 .body-section { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--surface); }

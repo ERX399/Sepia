@@ -305,6 +305,28 @@ async fn check_reports_a_newer_release_from_the_configured_source() {
     assert_eq!(body["platform_supported"], true);
     assert_eq!(body["release_notes"], "self-update test release");
     assert_eq!(body["published_at"], "2026-11-19T00:00:00Z");
+
+    // The same lookup feeds the topbar hint, which every signed-in role
+    // reads without contacting the release source again.
+    let denied_hint = reqwest::Client::new()
+        .get(format!("http://{address}/api/v1/update/hint"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_hint.status(), 401);
+    let hint: Value = reqwest::Client::new()
+        .get(format!("http://{address}/api/v1/update/hint"))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(hint["refreshing"], false, "fresh from the check above");
+    assert_eq!(hint["hint"]["latest_version"], version);
+    assert_eq!(hint["hint"]["update_available"], true);
+    assert_eq!(hint["hint"]["error"], Value::Null);
 }
 
 #[tokio::test]

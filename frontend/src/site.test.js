@@ -2,10 +2,12 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
   comparisonRows,
+  contactTone,
   isSiteLocalSetting,
   normalizePairingName,
   normalizePairingToken,
   normalizePrimaryUrl,
+  replicaSyncState,
   siteErrorKey,
   siteHttpStatus,
   siteLocalSettingKeys,
@@ -94,4 +96,14 @@ test('comparison rows list channels, routes and keys in order', () => {
     ['siteCountRoutes', 2, 3],
     ['siteCountKeys', 0, 5],
   ])
+})
+
+test('replicaSyncState and contactTone read the primary-side status flags', () => {
+  assert.equal(replicaSyncState({ behind: true, sync_version: null }), 'never')
+  assert.equal(replicaSyncState({ behind: true, sync_version: 3 }), 'behind')
+  assert.equal(replicaSyncState({ behind: false, sync_version: 3 }), 'current')
+  assert.equal(contactTone('online'), 'positive')
+  assert.equal(contactTone('offline'), 'danger')
+  assert.equal(contactTone('never'), 'neutral')
+  assert.equal(contactTone(undefined), 'neutral')
 })

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 
 import {
-  followUpdate, formatVersion, parseUpdateStatus, restartFinished, resumedUpdatePhase,
+  followUpdate, formatVersion, parseUpdateHint, parseUpdateStatus, restartFinished, resumedUpdatePhase,
+  updateHintAvailable,
   updateActionEnabled, updateButtonLabel, updatePercent,
 } from './self-update.ts'
 
@@ -213,4 +214,22 @@ test('followUpdate discards a new version and status received after leaving the 
     onStatus: () => assert.fail('stale status'),
   })
   assert.deepEqual(outcome, { kind: 'cancelled' })
+})
+
+test('parseUpdateHint reads the cached lookup defensively and updateHintAvailable needs a named newer release', () => {
+  assert.deepEqual(parseUpdateHint(null), { hint: null, refreshing: false })
+  assert.deepEqual(parseUpdateHint('x'), { hint: null, refreshing: false })
+  const parsed = parseUpdateHint({
+    refreshing: true,
+    hint: { latest_version: '0.2.0', update_available: true, platform_supported: true, checked_at: '2026-12-31T00:00:00Z', error: null },
+  })
+  assert.equal(parsed.refreshing, true)
+  assert.equal(parsed.hint.latest_version, '0.2.0')
+  assert.equal(updateHintAvailable(parsed.hint), true)
+  const empty = parseUpdateHint({ hint: {} }).hint
+  assert.deepEqual(empty, { latest_version: null, update_available: false, platform_supported: false, checked_at: null, error: null })
+  assert.equal(updateHintAvailable(empty), false)
+  assert.equal(updateHintAvailable({ ...empty, update_available: true }), false, 'no version to name')
+  assert.equal(updateHintAvailable({ ...empty, latest_version: '0.2.0' }), false, 'not newer')
+  assert.equal(updateHintAvailable(null), false)
 })

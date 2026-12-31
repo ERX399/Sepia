@@ -273,10 +273,16 @@ pub struct ReplicaLink {
     /// time of the last one (`None` until the first batch).
     pub backfill_count: i64,
     pub backfill_through: Option<String>,
+    /// When the primary last answered this replica (`None` until the first
+    /// contact), and the build that primary runs as it announced it.
+    pub last_contact_at: Option<String>,
+    pub primary_version: Option<String>,
 }
 
 /// A pairing token this primary issued. The token is shown once when it is
-/// created; only its hash is stored.
+/// created; only its hash is stored. The replica's own build and applied
+/// configuration version are whatever it last reported; an older replica
+/// reports neither.
 #[derive(Clone, Debug, Serialize)]
 pub struct Pairing {
     pub id: i64,
@@ -284,6 +290,25 @@ pub struct Pairing {
     pub created_at: String,
     pub last_seen_at: Option<String>,
     pub last_ip: Option<String>,
+    pub replica_version: Option<String>,
+    pub sync_version: Option<i64>,
+}
+
+/// How long after its last request a replica counts as connected; the sync
+/// loop calls every [`SYNC_INTERVAL`], so three missed cycles mean offline.
+pub const PRESENCE_WINDOW: chrono::Duration = chrono::Duration::seconds(60);
+
+/// `never` without a timestamp, `online` inside [`PRESENCE_WINDOW`], else
+/// `offline`.
+pub fn presence(last_seen: Option<&str>, now: DateTime<Utc>) -> &'static str {
+    let Some(at) = last_seen.and_then(|value| DateTime::parse_from_rfc3339(value).ok()) else {
+        return "never";
+    };
+    if now - at.with_timezone(&Utc) <= PRESENCE_WINDOW {
+        "online"
+    } else {
+        "offline"
+    }
 }
 
 /// What stays on this site versus what the paired primary holds, shown before
@@ -365,9 +390,11 @@ struct SiteRow {
     /// RFC3339 creation time of the last uploaded request; empty until the
     /// first batch.
     backfill_through: String,
+    last_contact_at: Option<String>,
+    primary_version: Option<String>,
 }
 
-const SITE_COLUMNS: &str = "site_role, config_version, primary_url, primary_name, pairing_id, pairing_nonce, pairing_ciphertext, last_sync_at, last_sync_version, last_sync_error, sync_count, backfill_count, backfill_through";
+const SITE_COLUMNS: &str = "site_role, config_version, primary_url, primary_name, pairing_id, pairing_nonce, pairing_ciphertext, last_sync_at, last_sync_version, last_sync_error, sync_count, backfill_count, backfill_through, last_contact_at, primary_version";
 
 impl Store {
     async fn site_row(&self) -> Result<Option<SiteRow>, String> {
@@ -391,6 +418,8 @@ impl Store {
             sync_count: row.get("sync_count"),
             backfill_count: row.get("backfill_count"),
             backfill_through: row.get("backfill_through"),
+            last_contact_at: row.get("last_contact_at"),
+            primary_version: row.get("primary_version"),
         }))
     }
 
@@ -477,14 +506,15 @@ impl Store {
             // The backfill cursor starts at pairing: only requests served as a
             // replica of THIS primary are handed to it.
             "INSERT INTO site_replication (id, site_role, config_version, primary_url, primary_name, pairing_id, pairing_nonce, pairing_ciphertext, \
-                    last_sync_at, last_sync_version, last_sync_error, sync_count, backfill_through, backfill_count, updated_at) \
-             VALUES (1, 'replica', 0, ?, ?, ?, ?, ?, NULL, 0, NULL, 0, ?, 0, ?) \
+                    last_sync_at, last_sync_version, last_sync_error, sync_count, backfill_through, backfill_count, updated_at, \
+                    last_contact_at, primary_version) \
+             VALUES (1, 'replica', 0, ?, ?, ?, ?, ?, NULL, 0, NULL, 0, ?, 0, ?, NULL, NULL) \
              ON CONFLICT(id) DO UPDATE SET site_role = 'replica', primary_url = excluded.primary_url, \
                     primary_name = excluded.primary_name, pairing_id = excluded.pairing_id, \
                     pairing_nonce = excluded.pairing_nonce, pairing_ciphertext = excluded.pairing_ciphertext, \
                     last_sync_at = NULL, last_sync_version = 0, last_sync_error = NULL, sync_count = 0, \
                     backfill_through = excluded.backfill_through, backfill_count = 0, \
-                    updated_at = excluded.updated_at",
+                    last_contact_at = NULL, primary_version = NULL, updated_at = excluded.updated_at",
         )
         .bind(primary_url)
         .bind(primary_name)
@@ -511,7 +541,8 @@ impl Store {
             "UPDATE site_replication SET site_role = 'primary', primary_url = NULL, primary_name = NULL, \
                     pairing_id = NULL, pairing_nonce = NULL, pairing_ciphertext = NULL, \
                     last_sync_at = NULL, last_sync_version = 0, last_sync_error = NULL, sync_count = 0, \
-                    backfill_through = '', backfill_count = 0, updated_at = ? WHERE id = 1",
+                    backfill_through = '', backfill_count = 0, \
+                    last_contact_at = NULL, primary_version = NULL, updated_at = ? WHERE id = 1",
         )
         .bind(&now)
         .execute(&self.pool)
@@ -553,6 +584,8 @@ impl Store {
                 backfill_count: row.backfill_count,
                 backfill_through: (!row.backfill_through.is_empty())
                     .then_some(row.backfill_through.clone()),
+                last_contact_at: row.last_contact_at,
+                primary_version: row.primary_version,
             },
             token,
         )))
@@ -566,6 +599,24 @@ impl Store {
         )
         .bind(&now)
         .bind(version)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// The primary answered this replica's manifest read: the link is alive
+    /// and a sync problem recorded earlier is over. `primary_version` is the
+    /// build the primary announced.
+    pub async fn record_replica_contact(&self, primary_version: Option<&str>) -> Result<(), String> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE site_replication SET last_contact_at = ?, primary_version = ?, last_sync_error = NULL, \
+                    updated_at = ? WHERE id = 1",
+        )
+        .bind(&now)
+        .bind(primary_version)
         .bind(&now)
         .execute(&self.pool)
         .await
@@ -924,7 +975,8 @@ impl Store {
 
     pub async fn pairings(&self) -> Result<Vec<Pairing>, String> {
         let rows = sqlx::query(
-            "SELECT id, name, created_at, last_seen_at, last_ip FROM replica_pairings ORDER BY id",
+            "SELECT id, name, created_at, last_seen_at, last_ip, replica_version, sync_version \
+             FROM replica_pairings ORDER BY id",
         )
         .fetch_all(&self.pool)
         .await
@@ -937,6 +989,8 @@ impl Store {
                     created_at: row.get("created_at"),
                     last_seen_at: row.get("last_seen_at"),
                     last_ip: row.get("last_ip"),
+                    replica_version: row.get("replica_version"),
+                    sync_version: row.get("sync_version"),
                 })
             })
             .collect()
@@ -983,11 +1037,22 @@ impl Store {
             .map_err(|e| e.to_string())
     }
 
-    pub async fn touch_pairing(&self, id: i64, ip: &str) -> Result<(), String> {
+    pub async fn touch_pairing(
+        &self,
+        id: i64,
+        ip: &str,
+        replica_version: Option<&str>,
+        sync_version: Option<i64>,
+    ) -> Result<(), String> {
         let now = Utc::now().to_rfc3339();
-        sqlx::query("UPDATE replica_pairings SET last_seen_at = ?, last_ip = ? WHERE id = ?")
+        sqlx::query(
+            "UPDATE replica_pairings SET last_seen_at = ?, last_ip = ?, replica_version = ?, sync_version = ? \
+             WHERE id = ?",
+        )
             .bind(&now)
             .bind(ip)
+            .bind(replica_version)
+            .bind(sync_version)
             .bind(id)
             .execute(&self.pool)
             .await
@@ -1643,10 +1708,44 @@ pub fn validate_pairing_name(name: &str) -> Result<String, String> {
 static PRIMARY_CLIENT: LazyLock<reqwest::Client> =
     LazyLock::new(|| crate::relay::protected_http_client(10).unwrap_or_default());
 
-fn authorized(url: &str, token: &str) -> reqwest::RequestBuilder {
-    PRIMARY_CLIENT
+/// Headers a replica sends on every request to its primary: the build it
+/// runs and the configuration version it last applied. The primary stores
+/// them beside the pairing, so its console can show each replica's state.
+const REPLICA_VERSION_HEADER: &str = "x-sepia-replica-version";
+const REPLICA_SYNC_VERSION_HEADER: &str = "x-sepia-replica-sync-version";
+const MAX_VERSION_LENGTH: usize = 64;
+
+fn replica_headers(request: reqwest::RequestBuilder, link: &ReplicaLink) -> reqwest::RequestBuilder {
+    request
+        .header(REPLICA_VERSION_HEADER, crate::self_update::CURRENT_VERSION)
+        .header(REPLICA_SYNC_VERSION_HEADER, link.last_sync_version.to_string())
+}
+
+fn authorized(url: &str, token: &str, link: Option<&ReplicaLink>) -> reqwest::RequestBuilder {
+    let request = PRIMARY_CLIENT
         .get(url)
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+    match link {
+        Some(link) => replica_headers(request, link),
+        None => request,
+    }
+}
+
+/// What a replica announced in its request headers, if anything: a build
+/// name of at most [`MAX_VERSION_LENGTH`] characters and an applied
+/// configuration version. Both come from a paired replica.
+fn replica_announcement(
+    headers: &axum::http::HeaderMap,
+) -> (Option<String>, Option<i64>) {
+    let version = headers
+        .get(REPLICA_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.chars().take(MAX_VERSION_LENGTH).collect::<String>());
+    let sync_version = headers
+        .get(REPLICA_SYNC_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok());
+    (version, sync_version)
 }
 
 /// Reads a primary response incrementally and refuses bodies above the
@@ -1685,10 +1784,17 @@ struct Manifest {
     site_name: Option<String>,
     #[serde(default)]
     counts: BTreeMap<String, i64>,
+    /// The build the primary runs, so the replica can show it.
+    #[serde(default)]
+    gateway_version: Option<String>,
 }
 
-async fn fetch_manifest(primary_url: &str, token: &str) -> Result<Manifest, SyncFailure> {
-    let response = authorized(&format!("{primary_url}/api/v1/replica/manifest"), token)
+async fn fetch_manifest(
+    primary_url: &str,
+    token: &str,
+    link: Option<&ReplicaLink>,
+) -> Result<Manifest, SyncFailure> {
+    let response = authorized(&format!("{primary_url}/api/v1/replica/manifest"), token, link)
         .timeout(MANIFEST_TIMEOUT)
         .send()
         .await
@@ -1701,8 +1807,12 @@ async fn fetch_manifest(primary_url: &str, token: &str) -> Result<Manifest, Sync
     serde_json::from_slice::<Manifest>(&body).map_err(|_| SyncFailure::InvalidResponse)
 }
 
-async fn fetch_snapshot(primary_url: &str, token: &str) -> Result<ConfigSnapshot, SyncFailure> {
-    let response = authorized(&format!("{primary_url}/api/v1/replica/snapshot"), token)
+async fn fetch_snapshot(
+    primary_url: &str,
+    token: &str,
+    link: Option<&ReplicaLink>,
+) -> Result<ConfigSnapshot, SyncFailure> {
+    let response = authorized(&format!("{primary_url}/api/v1/replica/snapshot"), token, link)
         .timeout(SNAPSHOT_TIMEOUT)
         .send()
         .await
@@ -1764,9 +1874,18 @@ pub async fn sync_once(
     if let Some(job) = job {
         job.set_phase("manifest");
     }
-    let manifest = fetch_manifest(&link.primary_url, &token).await?;
+    let manifest = fetch_manifest(&link.primary_url, &token, Some(&link)).await?;
     if manifest.site_role != SiteRole::Primary.as_str() {
         return Err(SyncFailure::NotAPrimary);
+    }
+    // The primary answered: the link is alive and an earlier sync problem
+    // is over, whether or not anything needed mirroring.
+    if let Err(error) = state
+        .store
+        .record_replica_contact(manifest.gateway_version.as_deref())
+        .await
+    {
+        eprintln!("replica contact could not be recorded: {error}");
     }
     let local_counts = state
         .store
@@ -1789,7 +1908,7 @@ pub async fn sync_once(
     if let Some(job) = job {
         job.set_phase("snapshot");
     }
-    let snapshot = fetch_snapshot(&link.primary_url, &token).await?;
+    let snapshot = fetch_snapshot(&link.primary_url, &token, Some(&link)).await?;
     if let Some(job) = job {
         job.set_phase("apply");
     }
@@ -1811,6 +1930,18 @@ pub async fn sync_once(
         .await
     {
         eprintln!("replica sync could not record its result: {error}");
+    }
+    // The primary heard the applied version of the PREVIOUS cycle with the
+    // manifest read above; one more read tells it the version just applied,
+    // so its console does not show this replica behind until the next cycle.
+    if let Ok(Some((link, _))) = state.store.replica_link(&state.keys).await
+        && let Ok(announced) = fetch_manifest(&link.primary_url, &token, Some(&link)).await
+        && let Err(error) = state
+            .store
+            .record_replica_contact(announced.gateway_version.as_deref())
+            .await
+    {
+        eprintln!("replica contact could not be recorded: {error}");
     }
     Ok(Some(applied))
 }
@@ -2164,9 +2295,12 @@ async fn send_backfill(
     token: &str,
     batch: &BackfillBatch,
 ) -> Result<u64, SyncFailure> {
-    let response = PRIMARY_CLIENT
-        .post(format!("{}/api/v1/replica/requests", link.primary_url))
-        .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"))
+    let response = replica_headers(
+        PRIMARY_CLIENT
+            .post(format!("{}/api/v1/replica/requests", link.primary_url))
+            .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}")),
+        link,
+    )
         .timeout(SNAPSHOT_TIMEOUT)
         .json(batch)
         .send()
@@ -2301,7 +2435,12 @@ async fn replica_access(
     match state.store.pairing_id_for_token_hash(&hash).await {
         Ok(Some(id)) => {
             let ip = crate::client_ip::client_ip(headers, peer.ip(), state.trusted_proxy);
-            if let Err(error) = state.store.touch_pairing(id, &ip.to_string()).await {
+            let (replica_version, sync_version) = replica_announcement(headers);
+            if let Err(error) = state
+                .store
+                .touch_pairing(id, &ip.to_string(), replica_version.as_deref(), sync_version)
+                .await
+            {
                 eprintln!("pairing last-seen update failed: {error}");
             }
             Ok(id)
@@ -2347,6 +2486,7 @@ pub async fn replica_manifest_handler(
         "version": version,
         "pairing_id": pairing_id,
         "site_name": site_name,
+        "gateway_version": crate::self_update::CURRENT_VERSION,
         "counts": counts,
     }))
     .into_response()
@@ -2383,7 +2523,7 @@ pub async fn pair_with_primary(
     if token.is_empty() || token.len() > 512 || token.contains(char::is_whitespace) {
         return Err(PairError::InvalidToken);
     }
-    let manifest = fetch_manifest(&primary_url, token)
+    let manifest = fetch_manifest(&primary_url, token, None)
         .await
         .map_err(PairError::Primary)?;
     if manifest.site_role != SiteRole::Primary.as_str() {
@@ -2609,7 +2749,7 @@ mod tests {
         .await;
 
         let manifest =
-            tokio::time::timeout(Duration::from_secs(3), fetch_manifest(&base, "test-token"))
+            tokio::time::timeout(Duration::from_secs(3), fetch_manifest(&base, "test-token", None))
                 .await
                 .expect("manifest response reader timed out")
                 .unwrap_or_else(|error| panic!("manifest sync failed: {error:?}"));

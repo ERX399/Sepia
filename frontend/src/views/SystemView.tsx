@@ -3,6 +3,7 @@ import { Check, ExternalLink, Github, RefreshCw, Server } from 'lucide-react'
 import { useLocale, useTranslation, useWorkspace } from '../workspace'
 import { api } from '../api'
 import { formatBackupSize } from '../backup'
+import { UPDATE_HINT_EVENT } from '../use-update-hint'
 import {
   followUpdate,
   formatVersion,
@@ -17,6 +18,7 @@ import {
   type UpdateStatus,
 } from '../self-update'
 import { SectionHeading, StatusText } from '../components/UI'
+import { SiteStatusCard } from '../components/SiteStatusCard'
 
 // System information is its own destination (the reference console lists it
 // under Control): the gateway build, the self-update flow and the workspace
@@ -41,6 +43,8 @@ export function SystemView() {
     setUpdateError('')
     try {
       setUpdateCheck(await api<UpdateCheckResult>('/api/v1/update/check'))
+      // The check also refreshed the gateway's cached lookup behind the topbar's update icon.
+      window.dispatchEvent(new Event(UPDATE_HINT_EVENT))
     } catch (cause) {
       setUpdateError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -334,6 +338,8 @@ export function SystemView() {
           </div>
         </section>
       </div>
+
+      <SiteStatusCard />
 
       {updateCheck?.update_available && (
         <section className="settings-card glass-panel">

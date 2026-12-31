@@ -137,3 +137,45 @@ export async function followUpdate(
     if (deadline !== null && now() >= deadline) return { kind: 'timeout' }
   }
 }
+
+// The topbar's update hint (`GET /api/v1/update/hint`): the gateway's cached
+// release lookup, readable by every console role. The gateway refreshes a
+// stale lookup in the background, so a read may come back with `refreshing`.
+export type UpdateHint = {
+  latest_version: string | null
+  update_available: boolean
+  platform_supported: boolean
+  checked_at: string | null
+  error: string | null
+}
+
+export type UpdateHintRead = { hint: UpdateHint | null; refreshing: boolean }
+
+const UNKNOWN_HINT: UpdateHint = {
+  latest_version: null,
+  update_available: false,
+  platform_supported: false,
+  checked_at: null,
+  error: null,
+}
+
+export function parseUpdateHint(value: unknown): UpdateHintRead {
+  if (!value || typeof value !== 'object') return { hint: null, refreshing: false }
+  const raw = value as Record<string, unknown>
+  const source = raw.hint
+  const hint: UpdateHint = source && typeof source === 'object'
+    ? {
+        latest_version: typeof (source as UpdateHint).latest_version === 'string' ? (source as UpdateHint).latest_version : null,
+        update_available: (source as UpdateHint).update_available === true,
+        platform_supported: (source as UpdateHint).platform_supported === true,
+        checked_at: typeof (source as UpdateHint).checked_at === 'string' ? (source as UpdateHint).checked_at : null,
+        error: typeof (source as UpdateHint).error === 'string' ? (source as UpdateHint).error : null,
+      }
+    : UNKNOWN_HINT
+  return { hint, refreshing: raw.refreshing === true }
+}
+
+/** Whether the topbar shows its update icon for this read: only a named newer release does. */
+export function updateHintAvailable(hint: UpdateHint | null): boolean {
+  return Boolean(hint?.update_available) && Boolean(hint?.latest_version)
+}

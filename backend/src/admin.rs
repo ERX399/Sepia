@@ -700,8 +700,52 @@ async fn site_value(state: &AppState, session: &AdminSession) -> Result<Value, S
         "local": {"providers": providers, "routes": routes, "keys": keys},
         "sync_interval_seconds": crate::replication::SYNC_INTERVAL.as_secs(),
     });
+    let now = chrono::Utc::now();
+    if let Some(link) = &link
+        && let Some(object) = value.get_mut("link").and_then(Value::as_object_mut)
+    {
+        // The primary's state as this replica last saw it: `never` before the
+        // first answer, `online` while it keeps answering, else `offline`.
+        object.insert(
+            "contact_state".into(),
+            json!(crate::replication::presence(
+                link.last_contact_at.as_deref(),
+                now
+            )),
+        );
+    }
+    // Each replica's state as this primary last saw it. Every role gets the
+    // counts; only administrators see which replicas they belong to.
+    let config_version = value["config_version"].as_i64().unwrap_or(0);
+    let pairings = state.store.pairings().await?;
+    let (mut online, mut behind, mut outdated) = (0, 0, 0);
+    let mut described = Vec::with_capacity(pairings.len());
+    for pairing in &pairings {
+        let is_online = crate::replication::presence(pairing.last_seen_at.as_deref(), now) == "online";
+        let is_behind = pairing
+            .sync_version
+            .is_none_or(|version| version < config_version);
+        let is_outdated = pairing
+            .replica_version
+            .as_deref()
+            .is_some_and(|version| version != crate::self_update::CURRENT_VERSION);
+        online += usize::from(is_online);
+        behind += usize::from(is_behind);
+        outdated += usize::from(is_outdated);
+        let mut entry = serde_json::to_value(pairing).map_err(|e| e.to_string())?;
+        entry["online"] = json!(is_online);
+        entry["behind"] = json!(is_behind);
+        entry["outdated"] = json!(is_outdated);
+        described.push(entry);
+    }
+    value["replicas"] = json!({
+        "total": pairings.len(),
+        "online": online,
+        "behind": behind,
+        "outdated": outdated,
+    });
     if session.role == UserRole::Admin {
-        value["pairings"] = json!(state.store.pairings().await?);
+        value["pairings"] = json!(described);
     }
     Ok(value)
 }
@@ -4997,6 +5041,7 @@ pub fn router(state: AppState) -> Router<AppState> {
         )
         .route("/update/check", get(crate::self_update::check_update))
         .route("/update/status", get(crate::self_update::update_status))
+        .route("/update/hint", get(crate::self_update::update_hint))
         .route("/update", post(crate::self_update::apply_update))
         .route("/users", get(users).post(create_user))
         .route("/users/{id}/role", post(set_user_role))
