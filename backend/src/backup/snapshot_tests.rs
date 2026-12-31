@@ -363,7 +363,8 @@ async fn s7_archive_failure_cleans_only_our_file_and_cleanup_failure_keeps_the_r
         hex::encode(b"report")
     );
     let archive = directory.join(format!("{id}.sepia"));
-    let output = archive.clone();
+    let staged = directory.join(format!(".{id}.sepia.tmp"));
+    let output = staged.clone();
     let (_, held, warning) =
         archive_snapshot(build().await.unwrap(), guards(&maintenance), move |path| {
             fs::write(output, b"report").unwrap();
@@ -378,7 +379,7 @@ async fn s7_archive_failure_cleans_only_our_file_and_cleanup_failure_keeps_the_r
         id: id.clone(),
         ..BackupRecord::default()
     };
-    assert!(record_local_archive(dir.path(), &mut record, warning).is_err());
+    assert!(record_local_archive(dir.path(), &staged, &mut record, warning).is_err());
     assert!(
         read_record(dir.path(), &id)
             .unwrap()

@@ -1431,6 +1431,60 @@ pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     atomic_write(path, bytes)
 }
 
+/// Startup only, before background writers start. Leave recent files alone
+/// in case another process is still finishing a configuration write.
+pub(crate) fn remove_stale_atomic_writes(directory: &Path) {
+    const GRACE: Duration = Duration::from_secs(5 * 60);
+    const TARGETS: &[&str] = &[
+        CONFIG_FILE,
+        TRANSITION_FILE,
+        "backup-config.json",
+        "backup-remote.json",
+        "backup-recovery-key.json",
+        "backup-schedule.json",
+        "bootstrap-token",
+        "restore-staged-master-key",
+        "restore-transition.json",
+        "development-master-key",
+        "master-key",
+    ];
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some((target, random)) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('.'))
+            .and_then(|name| name.strip_suffix(".tmp"))
+            .and_then(|name| name.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if !TARGETS.contains(&target)
+            || random.len() != 16
+            || !random
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_file()
+            && metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.elapsed().ok())
+                .is_some_and(|age| age >= GRACE)
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            eprintln!("interrupted {target} write could not be removed: {error}");
+        }
+    }
+}
+
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()

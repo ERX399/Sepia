@@ -1123,7 +1123,11 @@ struct BackupImportChunkQuery {
 const BACKUP_IMPORT_LIMIT: u64 = 64 << 30;
 
 fn valid_upload_id(id: &str) -> bool {
-    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+    // One spelling per file, including on case-insensitive filesystems.
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 fn upload_part_path(directory: &std::path::Path, id: &str) -> std::path::PathBuf {
     directory.join("backups").join(format!(".upload-{id}.part"))
@@ -1292,6 +1296,11 @@ async fn backup_import_chunk(
     if !valid_upload_id(&query.upload_id) {
         return error(StatusCode::NOT_FOUND, "backup upload not found");
     }
+    // Declare the guard before the file so the descriptor closes first, even
+    // on an early return. Never queue a chunk behind a pending finish.
+    let Some(_writer) = state.backup_import_jobs.try_writer(&query.upload_id) else {
+        return error(StatusCode::CONFLICT, "backup upload busy or sealed");
+    };
     let part = upload_part_path(&state.data_directory, &query.upload_id);
     let Ok(current) = std::fs::metadata(&part) else {
         return error(StatusCode::NOT_FOUND, "backup upload not found");
@@ -1326,19 +1335,29 @@ async fn backup_import_finish(
         return error(StatusCode::NOT_FOUND, "backup upload not found");
     }
     let part = upload_part_path(&state.data_directory, &input.upload_id);
-    if !part.is_file() {
-        return error(StatusCode::NOT_FOUND, "backup upload not found");
-    }
     // Decrypting the whole archive to validate it takes as long as the
     // archive is large, so it runs as a job the console follows by upload id.
-    let job = crate::backup_import::start_import(
+    match crate::backup_import::start_import(
         &state,
         &input.upload_id,
         part,
         &input.recovery_password,
         caller == ImportCaller::Recovery,
-    );
-    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+    )
+    .await
+    {
+        Ok(job) => (StatusCode::ACCEPTED, Json(job.snapshot())).into_response(),
+        Err(err) => match err.kind() {
+            std::io::ErrorKind::AlreadyExists => {
+                error(StatusCode::CONFLICT, "backup import already running")
+            }
+            std::io::ErrorKind::NotFound => error(StatusCode::NOT_FOUND, "backup upload not found"),
+            _ => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "backup upload unavailable",
+            ),
+        },
+    }
 }
 
 /// `GET /backups/import/{import_id}` — the import job by its random upload

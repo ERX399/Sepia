@@ -1387,6 +1387,7 @@ pub fn clear_staged_master_key(directory: &Path) -> Result<(), String> {
 /// upload. None of them is ever resumed after a restart, and the decrypted
 /// ones hold the whole database, so a start removes them.
 pub fn remove_interrupted_work(directory: &Path) {
+    crate::db_settings::remove_stale_atomic_writes(directory);
     let Ok(entries) = fs::read_dir(directory.join("backups")) else {
         return;
     };
@@ -1409,6 +1410,8 @@ pub fn remove_interrupted_work(directory: &Path) {
             let _ = fs::remove_file(entry.path());
         }
     }
+    let _serial = lock_records();
+    recover_unrecorded_archives(directory);
 }
 
 // Older archive creation used the staging name with .tmp replaced by .verify.
@@ -1425,8 +1428,8 @@ fn is_legacy_verification_copy(name: &str) -> bool {
 
 /// Registers an archive uploaded from another gateway as a local backup.
 ///
-/// The file is moved into place under a fresh id and decrypted once with the
-/// supplied phrase, so an unreadable or foreign archive is rejected before it
+/// The file is decrypted once with the supplied phrase before publication
+/// under a fresh id, so an unreadable or foreign archive is rejected before it
 /// appears in the list. `watch` follows the validating decrypt's bytes.
 pub async fn import_archive(
     directory: &Path,
@@ -1449,22 +1452,15 @@ pub async fn import_archive(
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
         hex::encode(rand::random::<[u8; 6]>())
     );
-    let archive = dir.join(format!("{id}.sepia"));
-    fs::rename(upload, &archive).map_err(|_| "uploaded backup could not be stored")?;
+    drop(file);
     let check = dir.join(format!(".{id}.import-check.db"));
     let guard = Cleanup(Some(check.clone()));
-    let outcome = decrypt_on_worker(&archive, &check, recovery_password, watch)
-        .await
-        .map(|_| ());
+    decrypt_on_worker(upload, &check, recovery_password, watch).await?;
     drop(guard);
-    if let Err(message) = outcome {
-        let _ = fs::remove_file(&archive);
-        return Err(message);
-    }
     let record = BackupRecord {
         id: id.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
-        bytes: fs::metadata(&archive)
+        bytes: fs::metadata(upload)
             .map_err(|_| "backup archive unavailable")?
             .len(),
         sha256: String::new(),
@@ -1474,7 +1470,7 @@ pub async fn import_archive(
         remotes: Vec::new(),
         error: String::new(),
     };
-    write_record(directory, &record)?;
+    publish_archive(directory, upload, &record)?;
     Ok(record)
 }
 
@@ -1636,11 +1632,81 @@ pub fn validate_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 fn write_record(directory: &Path, record: &BackupRecord) -> Result<(), String> {
+    write_record_to(&record_path(directory, &record.id)?, record)
+}
+fn write_record_to(path: &Path, record: &BackupRecord) -> Result<(), String> {
     crate::db_settings::write_private_file(
-        &record_path(directory, &record.id)?,
+        path,
         &serde_json::to_vec(record).map_err(|_| "backup record encoding failed")?,
     )
 }
+
+/// Prepare both files privately. Only the two renames need to exclude
+/// deletion and orphan recovery, never encryption or validation.
+fn publish_archive(directory: &Path, staged: &Path, record: &BackupRecord) -> Result<(), String> {
+    let json = record_path(directory, &record.id)?;
+    let archive = json.with_extension("sepia");
+    let (pending, _cleanup) = staging_path(&json)?;
+    write_record_to(&pending, record)?;
+    let _serial = lock_records();
+    if archive.exists() || json.is_file() {
+        return Err("backup destination already exists".into());
+    }
+    fs::rename(staged, &archive).map_err(|_| "backup publish failed")?;
+    if let Err(error) = fs::rename(pending, json) {
+        fs::remove_file(archive).map_err(|rollback| {
+            format!(
+                "backup {} record publish failed: {error}; rollback failed: {rollback}",
+                record.id
+            )
+        })?;
+        return Err(format!("backup record publish failed: {error}"));
+    }
+    Ok(())
+}
+
+const RECOVERED_RECORD: &str = "backup record was missing; verify this archive before use";
+
+/// A crash between renames can leave the only copy of an archive. Make it
+/// visible for verification or deletion without claiming it was verified.
+/// Called under lock_records, so an in-flight publication cannot look orphaned.
+fn recover_unrecorded_archives(directory: &Path) {
+    let Ok(entries) = fs::read_dir(directory.join("backups")) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".sepia")) else {
+            continue;
+        };
+        if validate_id(id).is_err()
+            || !matches!(entry.path().with_extension("json").symlink_metadata(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let record = BackupRecord {
+            id: id.to_owned(),
+            created_at: chrono::DateTime::<chrono::Utc>::from(
+                metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
+            )
+            .to_rfc3339(),
+            bytes: metadata.len(),
+            error: RECOVERED_RECORD.into(),
+            ..Default::default()
+        };
+        if let Err(error) = write_record(directory, &record) {
+            eprintln!("backup {id} record recovery failed: {error}");
+        }
+    }
+}
+
 fn read_record(directory: &Path, id: &str) -> Result<BackupRecord, String> {
     let bytes = fs::read(record_path(directory, id)?).map_err(|_| "backup not found")?;
     let record: BackupRecord =
@@ -1965,7 +2031,7 @@ async fn run_backup(
     .await
 }
 
-/// Both guards travel with the blocking reader. Only a published archive
+/// Both guards travel with the blocking reader. Only a completed archive
 /// can return a cleanup warning instead of failing before record creation.
 async fn archive_snapshot<T: Send + 'static>(
     snapshot: OwnedSnapshot,
@@ -1988,16 +2054,19 @@ async fn archive_snapshot<T: Send + 'static>(
 
 fn record_local_archive(
     directory: &Path,
+    staged: &Path,
     record: &mut BackupRecord,
     warning: Option<String>,
 ) -> Result<(), String> {
-    if let Some(warning) = warning {
+    if let Some(warning) = &warning {
         record.error = format!("archive {} published, {warning}", record.id);
+    }
+    publish_archive(directory, staged, record)?;
+    if warning.is_some() {
         eprintln!("{}", record.error);
-        write_record(directory, record)?;
         return Err(record.error.clone());
     }
-    write_record(directory, record)
+    Ok(())
 }
 
 /// Runs one backup in two stages with the guards its caller took (see
@@ -2026,7 +2095,7 @@ async fn run_local_backup(
         chrono::Utc::now().format("%Y%m%dT%H%M%SZ"),
         hex::encode(rand::random::<[u8; 6]>())
     );
-    let archive = dir.join(format!("{id}.sepia"));
+    let archive = dir.join(format!(".{id}.sepia.tmp"));
     let source = if state.store.pool.kind() == crate::database::DatabaseKind::Sqlite {
         let db_config = crate::db_settings::effective_config(&state.data_directory)?.0;
         let url = crate::db_settings::resolve_url(&db_config, &state.data_directory)?;
@@ -2054,6 +2123,7 @@ async fn run_local_backup(
         })
         .await?
     };
+    let mut staged = Cleanup(Some(archive.clone()));
     let mut record = BackupRecord {
         id: id.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
@@ -2069,14 +2139,15 @@ async fn run_local_backup(
         error: String::new(),
     };
     let directory = &state.data_directory;
-    record_local_archive(directory, &mut record, warning)?;
+    record_local_archive(directory, &archive, &mut record, warning)?;
+    staged.disarm();
     let Ok(destinations) = plan_remote_copies(directory, &mut record) else {
         record.remote = "failed".into();
         record.error = "backup status could not be saved".into();
         return Ok((record, None));
     };
     if destinations.is_empty() {
-        let _ = apply_retention(directory, &config(directory));
+        run_retention(directory);
         return Ok((record, None));
     }
     // The copies leave the request: the operator gets the archive now and
@@ -2154,7 +2225,7 @@ async fn upload_remote_copies(
         );
         jobs.keep_unsaved(record.clone(), reason);
     }
-    let _ = apply_retention(&directory, &config(&directory));
+    run_retention(&directory);
     jobs.finish(&record.id);
     record
 }
@@ -2246,12 +2317,9 @@ async fn restore_preflight_checked(
 ) -> Result<serde_json::Value, String> {
     let job = worker.map(|worker| &worker.0);
     let directory = &state.data_directory;
-    validate_id(id)?;
-    let record = list(directory)
-        .into_iter()
-        .find(|record| record.id == id)
-        .ok_or("backup not found")?;
+    let record = read_record(directory, id)?;
     let archive = download_remote(directory, &state.keys, id, &record).await?;
+    let original = archive_stamp(&archive)?;
     if let Some(job) = job {
         // A fetch cannot be cut short; a cancel is honoured once it has left
         // a local copy of the archive.
@@ -2312,6 +2380,7 @@ async fn restore_preflight_checked(
     {
         return Err(CANCELLED.into());
     }
+    finish_check(directory, &record, original, CheckKind::RestoreCheck)?;
     Ok(
         serde_json::json!({"id":id,"bytes":metadata.bytes,"sha256":metadata.sha256,"verified":true,"key_compatible":true,"restore_supported":true}),
     )
@@ -2375,6 +2444,12 @@ async fn download_remote(
                         ));
                         continue;
                     }
+                }
+                // Retention may have removed the record during the fetch.
+                let _serial = lock_records();
+                current_generation(directory, record)?;
+                if path.is_file() {
+                    return Ok(path);
                 }
                 fs::rename(&staging, &path).map_err(|_| "remote download publish failed")?;
                 cleanup.disarm();
@@ -2457,8 +2532,9 @@ async fn verify_archive_checked(
     worker: Option<&Arc<CheckWorker>>,
 ) -> Result<BackupRecord, String> {
     let job = worker.map(|worker| &worker.0);
-    read_record(directory, id)?;
+    let record = read_record(directory, id)?;
     let archive = directory.join("backups").join(format!("{id}.sepia"));
+    let original = archive_stamp(&archive)?;
     let temp = directory.join("backups").join(format!(".{id}.verify.db"));
     let (metadata, guard) = decrypt_check(&archive, &temp, password, worker).await?;
     if let Some(job) = job {
@@ -2502,7 +2578,74 @@ async fn verify_archive_checked(
     {
         return Err(CANCELLED.into());
     }
-    update_record(directory, id, |record| record.verified = true)
+    finish_check(directory, &record, original, CheckKind::Verify)
+}
+
+/// Remote status can change during a check. Only compare the immutable
+/// fields and use the latest record for any write under lock_records.
+fn current_generation(directory: &Path, initial: &BackupRecord) -> Result<BackupRecord, String> {
+    let latest = read_record(directory, &initial.id)?;
+    if latest.created_at != initial.created_at
+        || latest.bytes != initial.bytes
+        || latest.sha256 != initial.sha256
+        || latest.include_bodies != initial.include_bodies
+    {
+        return Err("backup record changed during check".into());
+    }
+    Ok(latest)
+}
+
+#[derive(PartialEq, Eq)]
+struct ArchiveStamp {
+    bytes: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(not(unix))]
+    created: Option<std::time::SystemTime>,
+}
+
+fn archive_stamp(path: &Path) -> Result<ArchiveStamp, String> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|_| "backup archive unavailable")?;
+    if !metadata.is_file() {
+        return Err("backup archive unavailable".into());
+    }
+    Ok(ArchiveStamp {
+        bytes: metadata.len(),
+        modified: metadata
+            .modified()
+            .map_err(|_| "backup archive time unavailable")?,
+        #[cfg(unix)]
+        identity: (metadata.dev(), metadata.ino()),
+        #[cfg(not(unix))]
+        created: metadata.created().ok(),
+    })
+}
+
+fn finish_check(
+    directory: &Path,
+    initial: &BackupRecord,
+    original: ArchiveStamp,
+    kind: CheckKind,
+) -> Result<BackupRecord, String> {
+    let _serial = lock_records();
+    let mut latest = current_generation(directory, initial)?;
+    let archive = record_path(directory, &initial.id)?.with_extension("sepia");
+    if archive_stamp(&archive)? != original {
+        return Err("backup archive changed during check".into());
+    }
+    if kind == CheckKind::Verify {
+        latest.verified = true;
+        if latest.error == RECOVERED_RECORD {
+            latest.error.clear();
+        }
+        write_record(directory, &latest)?;
+    }
+    Ok(latest)
 }
 
 /// Manual deletion and retention share a lock per backup directory from
@@ -2535,20 +2678,40 @@ pub fn delete(directory: &Path, id: &str) -> Result<(), String> {
     if rec.verified && records.iter().filter(|r| r.verified).count() <= 2 {
         return Err("last two verified backups are protected".into());
     }
-    fs::remove_file(directory.join("backups").join(format!("{id}.sepia")))
-        .map_err(|_| "backup delete failed")?;
-    let _ = fs::remove_file(record_path(directory, id)?);
-    Ok(())
+    remove_backup(directory, id)
 }
+
+/// Both callers hold the record lock. Keep the record discoverable until
+/// the archive is gone, including on a retry after record removal failed.
+fn remove_backup(directory: &Path, id: &str) -> Result<(), String> {
+    let record = record_path(directory, id)?;
+    if let Err(error) = fs::remove_file(record.with_extension("sepia"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(format!("backup {id} archive delete failed: {error}"));
+    }
+    fs::remove_file(record).map_err(|error| format!("backup {id} record delete failed: {error}"))
+}
+
+fn run_retention(directory: &Path) {
+    if let Err(error) = apply_retention(directory, &config(directory)) {
+        eprintln!("backup retention failed: {error}");
+    }
+}
+
 pub fn apply_retention(directory: &Path, cfg: &BackupConfig) -> Result<(), String> {
     let lock = removal_lock(directory);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let _serial = lock_records();
     let records = list(directory);
-    let mut keep = std::collections::HashSet::new();
-    for r in records.iter().take(2) {
-        keep.insert(r.id.clone());
-    }
+    // An unverified recovery must not displace a protected verified backup.
+    let protected = records
+        .iter()
+        .take(2)
+        .chain(records.iter().filter(|r| r.verified).take(2))
+        .map(|r| r.id.clone())
+        .collect::<std::collections::HashSet<_>>();
+    let mut keep = protected.clone();
     let now = chrono::Utc::now().date_naive();
     let mut weeks = Vec::new();
     let mut months = Vec::new();
@@ -2580,21 +2743,26 @@ pub fn apply_retention(directory: &Path, cfg: &BackupConfig) -> Result<(), Strin
         .map(|r| r.bytes)
         .sum::<u64>();
     for r in records.iter().rev() {
-        if total > cfg.max_bytes
-            && keep.contains(&r.id)
-            && !records.iter().take(2).any(|x| x.id == r.id)
-        {
+        if total > cfg.max_bytes && keep.contains(&r.id) && !protected.contains(&r.id) {
             total = total.saturating_sub(r.bytes);
             keep.remove(&r.id);
         }
     }
+    let mut failures = Vec::new();
     for r in records {
-        if !keep.contains(&r.id) {
-            let _ = fs::remove_file(directory.join("backups").join(format!("{}.sepia", r.id)));
-            let _ = fs::remove_file(record_path(directory, &r.id)?);
+        if !keep.contains(&r.id)
+            && let Err(error) = remove_backup(directory, &r.id)
+        {
+            failures.push(error);
         }
     }
-    Ok(())
+    // Give newly recovered records a chance to be inspected before pruning.
+    recover_unrecorded_archives(directory);
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -2749,6 +2917,165 @@ mod tests {
     }
 
     #[test]
+    fn failed_record_publication_rolls_back_created_and_imported_archives() {
+        for source in [".new.sepia.tmp", ".import-upload.part"] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path();
+            let record = BackupRecord {
+                id: "20260101T000000Z-0123456789ab".into(),
+                ..Default::default()
+            };
+            let json = record_path(path, &record.id).unwrap();
+            let archive = json.with_extension("sepia");
+            let staged = path.join("backups").join(source);
+            // Block only the final JSON rename, after the archive has landed.
+            fs::create_dir_all(&json).unwrap();
+            fs::write(&staged, b"archive").unwrap();
+            let error = publish_archive(path, &staged, &record).unwrap_err();
+            assert!(error.contains("record publish failed"), "{error}");
+            assert!(!staged.exists());
+            assert!(!archive.exists());
+            assert_eq!(fs::read_dir(path.join("backups")).unwrap().count(), 1);
+
+            fs::remove_dir(&json).unwrap();
+            fs::write(&staged, b"retry").unwrap();
+            publish_archive(path, &staged, &record).unwrap();
+            assert_eq!(fs::read(archive).unwrap(), b"retry");
+            assert!(read_record(path, &record.id).is_ok());
+        }
+    }
+
+    #[test]
+    fn restart_and_retention_recover_only_unrecorded_archives_as_unverified() {
+        for restart in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path();
+            let backups = path.join("backups");
+            fs::create_dir(&backups).unwrap();
+            let id = "20260101T000000Z-0123456789ab";
+            let archive = backups.join(format!("{id}.sepia"));
+            fs::write(&archive, b"archive").unwrap();
+            fs::write(backups.join("other.sepia"), b"other").unwrap();
+            let existing = backups.join("20260102T000000Z-0123456789ab.json");
+            fs::write(&existing, b"unreadable").unwrap();
+            fs::write(existing.with_extension("sepia"), b"existing").unwrap();
+
+            if restart {
+                remove_interrupted_work(path);
+            } else {
+                apply_retention(path, &BackupConfig::default()).unwrap();
+            }
+            let recovered = read_record(path, id).unwrap();
+            assert!(!recovered.verified);
+            assert!(!recovered.error.is_empty());
+            assert_eq!(recovered.bytes, 7);
+            assert_eq!(fs::read(archive).unwrap(), b"archive");
+            assert_eq!(fs::read(existing).unwrap(), b"unreadable");
+            assert!(!backups.join("other.json").exists());
+            delete(path, id).unwrap();
+            assert!(list(path).is_empty());
+        }
+    }
+
+    #[test]
+    fn recovering_an_archive_does_not_displace_the_last_two_verified_backups() {
+        check_record_cleanup(|path, id, cleanup| {
+            cleanup(path, id);
+            let archive = record_path(path, id).unwrap().with_extension("sepia");
+            fs::write(archive, b"orphan").unwrap();
+            remove_interrupted_work(path);
+            let cfg = BackupConfig {
+                max_bytes: 0,
+                ..Default::default()
+            };
+            apply_retention(path, &cfg).unwrap();
+            assert_eq!(list(path).iter().filter(|r| r.verified).count(), 2);
+            delete(path, id).unwrap();
+        });
+    }
+
+    #[test]
+    fn failed_archive_removal_preserves_the_record_until_retry() {
+        check_record_cleanup(|path, id, cleanup| {
+            let archive = record_path(path, id).unwrap().with_extension("sepia");
+            fs::remove_file(&archive).unwrap();
+            // A directory makes remove_file fail even when running as root.
+            fs::create_dir(&archive).unwrap();
+            let cfg = BackupConfig {
+                keep_daily: 0,
+                keep_weekly: 0,
+                keep_monthly: 0,
+                ..Default::default()
+            };
+            assert!(apply_retention(path, &cfg).unwrap_err().contains(id));
+            assert!(read_record(path, id).is_ok());
+            assert!(delete(path, id).unwrap_err().contains(id));
+            assert!(read_record(path, id).is_ok());
+            fs::remove_dir(&archive).unwrap();
+            fs::write(&archive, b"archive").unwrap();
+            cleanup(path, id);
+        });
+    }
+
+    #[test]
+    fn record_removal_failure_is_reported_and_retryable() {
+        check_record_cleanup(|path, id, cleanup| {
+            let record = read_record(path, id).unwrap();
+            let file = record_path(path, id).unwrap();
+            fs::remove_file(&file).unwrap();
+            fs::create_dir(&file).unwrap();
+            let error = remove_backup(path, id).unwrap_err();
+            assert!(error.contains("record delete failed"));
+            assert!(!file.with_extension("sepia").exists());
+            fs::remove_dir(&file).unwrap();
+            write_record(path, &record).unwrap();
+            cleanup(path, id);
+        });
+    }
+
+    #[test]
+    fn a_check_finishing_after_delete_or_retention_does_not_recreate_the_record() {
+        check_record_cleanup(|path, id, cleanup| {
+            let initial = read_record(path, id).unwrap();
+            let json = record_path(path, id).unwrap();
+            let original = archive_stamp(&json.with_extension("sepia")).unwrap();
+            cleanup(path, id);
+            assert!(finish_check(path, &initial, original, CheckKind::Verify).is_err());
+            assert!(!json.exists());
+        });
+    }
+
+    #[test]
+    fn check_completion_rejects_missing_or_replaced_archives_and_records() {
+        for kind in [CheckKind::Verify, CheckKind::RestoreCheck] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path();
+            let initial = BackupRecord {
+                id: "20260101T000000Z-0123456789ab".into(),
+                ..Default::default()
+            };
+            write_record(path, &initial).unwrap();
+            let archive = record_path(path, &initial.id)
+                .unwrap()
+                .with_extension("sepia");
+            fs::write(&archive, b"archive").unwrap();
+            let missing = archive_stamp(&archive).unwrap();
+            let replaced = archive_stamp(&archive).unwrap();
+            fs::remove_file(&archive).unwrap();
+            assert!(finish_check(path, &initial, missing, kind).is_err());
+            fs::write(&archive, b"replacement").unwrap();
+            assert!(finish_check(path, &initial, replaced, kind).is_err());
+
+            let stamp = archive_stamp(&archive).unwrap();
+            let mut newer = initial.clone();
+            newer.created_at = "2026-01-02T00:00:00Z".into();
+            write_record(path, &newer).unwrap();
+            assert!(finish_check(path, &initial, stamp, kind).is_err());
+            assert!(!read_record(path, &initial.id).unwrap().verified);
+        }
+    }
+
+    #[test]
     fn cleanup_before_update_does_not_recreate_the_record() {
         check_record_cleanup(|path, id, cleanup| {
             let mut stale = read_record(path, id).unwrap();
@@ -2798,6 +3125,68 @@ mod tests {
         }
         clear_staged_master_key(directory.path()).unwrap();
         assert_eq!(read_staged_master_key(directory.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn restart_removes_only_stale_known_atomic_writes_even_without_backups() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let stale = |name: &str| {
+            let file = File::create(root.join(name)).unwrap();
+            file.set_modified(old).unwrap();
+        };
+        let targets = [
+            "backup-config.json",
+            "backup-remote.json",
+            "backup-recovery-key.json",
+            "backup-schedule.json",
+            "bootstrap-token",
+            "restore-staged-master-key",
+            "restore-transition.json",
+            "database-config.json",
+            "database-transition.json",
+            "development-master-key",
+            "master-key",
+        ];
+        for target in targets {
+            stale(target);
+            stale(&format!(".{target}.0123456789abcdef.tmp"));
+        }
+        let unrelated = [
+            ".other.json.0123456789abcdef.tmp",
+            ".bootstrap-token.extra.0123456789abcdef.tmp",
+            ".backup-config.json.0123456789abcdeg.tmp",
+            ".backup-config.json.0123456789abcde.tmp",
+            ".backup-config.json.extra.0123456789abcdef.tmp",
+            "backup-config.json.0123456789abcdef.tmp",
+        ];
+        for name in unrelated {
+            stale(name);
+        }
+        let fresh = root.join(".backup-config.json.aaaaaaaaaaaaaaaa.tmp");
+        fs::write(&fresh, b"in progress").unwrap();
+        let fresh_bootstrap = root.join(".bootstrap-token.aaaaaaaaaaaaaaaa.tmp");
+        fs::write(&fresh_bootstrap, b"in progress").unwrap();
+        let folder = root.join(".backup-remote.json.aaaaaaaaaaaaaaaa.tmp");
+        fs::create_dir(&folder).unwrap();
+
+        remove_interrupted_work(root);
+        remove_interrupted_work(root);
+        for target in targets {
+            assert!(
+                !root
+                    .join(format!(".{target}.0123456789abcdef.tmp"))
+                    .exists()
+            );
+            assert!(root.join(target).is_file());
+        }
+        for name in unrelated {
+            assert!(root.join(name).is_file());
+        }
+        assert_eq!(fs::read(fresh).unwrap(), b"in progress");
+        assert_eq!(fs::read(fresh_bootstrap).unwrap(), b"in progress");
+        assert!(folder.is_dir());
     }
 
     #[test]

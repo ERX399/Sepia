@@ -26,7 +26,8 @@ const MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
 /// The child waits for the parent to exit before binding the listen port, so
 /// the handoff cannot lose a bind race against the process it replaces.
 pub const HANDOFF_PARENT_PID_ENV: &str = "SEPIA_HANDOFF_PARENT_PID";
-/// Maximum wait for the archive response headers or the next body chunk.
+/// Maximum wait for response headers, a complete small metadata/checksum
+/// body, or the next chunk of a large archive.
 const DOWNLOAD_IDLE: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(250)
 } else {
@@ -201,10 +202,19 @@ pub fn parse_release(body: &Value) -> Result<Release, String> {
         assets,
     })
 }
-async fn capped_body(response: reqwest::Response, cap: u64) -> Result<Vec<u8>, String> {
+async fn capped_body(
+    response: reqwest::Response,
+    cap: u64,
+    source: &str,
+) -> Result<Vec<u8>, String> {
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
+    // A trickle of bytes must not keep the maintenance operation indefinitely.
+    let deadline = tokio::time::Instant::now() + DOWNLOAD_IDLE;
+    while let Some(chunk) = tokio::time::timeout_at(deadline, stream.next())
+        .await
+        .map_err(|_| format!("{source} stalled: response body timed out after {DOWNLOAD_IDLE:?}"))?
+    {
         let chunk = chunk.map_err(|error| format!("update source unreadable: {error}"))?;
         if body.len() as u64 + chunk.len() as u64 > cap {
             return Err("update source response too large".into());
@@ -219,7 +229,7 @@ pub async fn capped_body_for_tunnel(
     response: reqwest::Response,
     cap: u64,
 ) -> Result<Vec<u8>, String> {
-    capped_body(response, cap).await
+    capped_body(response, cap, "sing-box release").await
 }
 /// Fetch the latest release through one caller-selected proxy. The second
 /// element is the proxy-health verdict (Some(true) reached response,
@@ -236,7 +246,14 @@ pub async fn fetch_release(
     if let Some(token) = token {
         request = request.bearer_auth(token);
     }
-    let sent = request.send().await;
+    let Ok(sent) = tokio::time::timeout(DOWNLOAD_IDLE, request.send()).await else {
+        return (
+            Err(format!(
+                "update release stalled: no response headers for {DOWNLOAD_IDLE:?}"
+            )),
+            None,
+        );
+    };
     let proxy_health = match &sent {
         Ok(response) => Some(response.status().as_u16() != 407),
         Err(error) => error.is_connect().then_some(false),
@@ -244,7 +261,7 @@ pub async fn fetch_release(
     let result = async {
         let response = sent.map_err(|error| format!("update source unreachable: {error}"))?;
         let status = response.status();
-        let bytes = capped_body(response, MAX_API_BYTES).await?;
+        let bytes = capped_body(response, MAX_API_BYTES, "update release").await?;
         if !status.is_success() {
             let detail = serde_json::from_slice::<Value>(&bytes)
                 .ok()
@@ -963,7 +980,8 @@ pub async fn stage_release(
                 checksum_response.status()
             ));
         }
-        let checksum_bytes = capped_body(checksum_response, MAX_SHA_BYTES).await?;
+        let checksum_bytes =
+            capped_body(checksum_response, MAX_SHA_BYTES, "checksum download").await?;
         let expected = parse_sha256_sidecar(&String::from_utf8_lossy(&checksum_bytes))?;
         let temporary = updates.join(format!(".download-{}.tar.gz", uuid::Uuid::new_v4()));
         let result = async {
@@ -1354,9 +1372,52 @@ mod tests {
         (result, reported.into_inner().unwrap())
     }
 
+    fn stalled_body() -> axum::body::Body {
+        let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(b"0".to_vec())])
+            .chain(futures_util::stream::pending());
+        axum::body::Body::from_stream(chunks)
+    }
+
+    #[tokio::test]
+    async fn stalled_release_headers_and_partial_body_have_bounded_waits() {
+        use axum::{Router, routing::get};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new()
+            .route("/headers", get(std::future::pending::<()>))
+            .route("/body", get(|| async { stalled_body() }));
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let client = github_client().unwrap();
+        for (path, expected, health) in [
+            ("headers", "no response headers", None),
+            ("body", "response body timed out", Some(true)),
+        ] {
+            let (result, verdict) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                fetch_release(&client, &format!("{base}/{path}"), None),
+            )
+            .await
+            .expect("release lookup did not time out");
+            let error = result.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert_eq!(verdict, health);
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_checksum_body_releases_maintenance_without_starting_the_archive() {
+        check_stalled_update(true).await;
+    }
+
     #[tokio::test]
     async fn stalled_archive_headers_retry_then_release_the_maintenance_operation() {
-        use axum::{Router, routing::get};
+        check_stalled_update(false).await;
+    }
+
+    async fn check_stalled_update(stall_checksum: bool) {
+        use axum::{Router, body::Body, routing::get};
 
         let directory = tempfile::tempdir().unwrap();
         let store = crate::Store::connect(&directory.path().join("update.db"))
@@ -1365,11 +1426,22 @@ mod tests {
         let mut state = AppState::for_testing(store).await;
         state.data_directory = directory.path().to_owned();
         let maintenance = state.maintenance().clone();
+        let checksum_maintenance = maintenance.clone();
         let (attempts, locked) = std::sync::mpsc::channel();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new()
-            .route("/checksum", get(|| async { "0".repeat(64) }))
+            .route(
+                "/checksum",
+                get(move || async move {
+                    assert!(checksum_maintenance.try_operation().is_err());
+                    if stall_checksum {
+                        stalled_body()
+                    } else {
+                        Body::from("0".repeat(64))
+                    }
+                }),
+            )
             .route(
                 "/archive",
                 get(move || {
@@ -1396,21 +1468,28 @@ mod tests {
             install_update(state.clone(), client, release, operation),
         )
         .await
-        .expect("stalled response headers must exhaust the download retries");
+        .expect("a stalled update must release the maintenance operation");
         server.abort();
 
         assert_eq!(
             locked.try_iter().collect::<Vec<_>>(),
-            vec![true; DOWNLOAD_ATTEMPTS]
+            vec![true; if stall_checksum { 0 } else { DOWNLOAD_ATTEMPTS }]
         );
         let job = state.self_update.snapshot();
         assert_eq!(job.phase, UpdatePhase::Failed);
         assert_eq!(job.downloaded_bytes, 0);
         let error = job.error.unwrap();
-        assert!(
-            error.contains("stalled") && error.contains("response headers"),
-            "{error}"
-        );
+        if stall_checksum {
+            assert!(
+                error.contains("checksum download stalled") && error.contains("response body"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                error.contains("stalled") && error.contains("response headers"),
+                "{error}"
+            );
+        }
         assert!(state.maintenance().try_operation().is_ok());
         assert!(read_marker(directory.path()).is_none());
     }
