@@ -26,6 +26,12 @@ const MAX_API_BYTES: u64 = 2 * 1024 * 1024;
 const RECONCILE_SECONDS: u64 = 5;
 // Leave room for a bounded stop and cleanup within a 60s maintenance drain.
 const RECONCILE_TIMEOUT: Duration = Duration::from_secs(55);
+/// Resolve result while a detached archive download is running or was just
+/// started: reconcile must report `downloading`, not an error.
+const DOWNLOAD_PENDING: &str = "sing-box download in progress";
+/// Interrupted transfer leftovers (`.download-*`/`.staged-*`) younger than
+/// this are left alone; anything older belongs to no live download.
+const STALE_DOWNLOAD_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// What the console shows about the sidecar. `state` is one of
 /// idle / downloading / running / error; `ready` counts live inlets.
@@ -69,7 +75,12 @@ struct SupervisorState {
     /// Binary path the running child was actually spawned with. A changed
     /// `sing_box_path` setting must restart the child, not just relabel status.
     running_binary: String,
-    downloading: bool,
+    /// The detached sing-box archive download, if one was ever started.
+    /// "A download is running" = the handle is present and not finished; a
+    /// finished handle is simply replaced by the next download. Detached so
+    /// the transfer is bounded only by the per-chunk idle limit and the size
+    /// cap, never by the 5 s reconcile cadence or its total budget.
+    download: Option<tokio::task::JoinHandle<()>>,
     /// Terminal flag set by `shutdown()`: once true no reconcile may ever
     /// spawn again (self-update exec/exit does not run destructors, so a
     /// post-shutdown respawn would orphan sing-box holding the inlet ports).
@@ -96,7 +107,6 @@ pub struct TunnelSupervisor {
     release_api: Arc<str>,
     release_header_timeout: Duration,
     release_timeout: Duration,
-    archive_timeout: Duration,
     #[cfg(test)]
     before_probe: Arc<crate::job_test::Pause>,
 }
@@ -110,7 +120,6 @@ impl Default for TunnelSupervisor {
             release_api: RELEASE_API.into(),
             release_header_timeout: Duration::from_secs(8),
             release_timeout: Duration::from_secs(10),
-            archive_timeout: Duration::from_secs(45),
             #[cfg(test)]
             before_probe: Default::default(),
         }
@@ -301,7 +310,13 @@ impl TunnelSupervisor {
                 // stop it instead of letting it serve (and keep decrypted
                 // credentials in memory) until the next successful resolve.
                 self.clear_inlets(proxies, data_directory).await;
-                self.set_status("error", &message);
+                // A download in flight is progress, not a failure: the next
+                // reconcile finds the installed binary and spawns the child.
+                if message == DOWNLOAD_PENDING {
+                    self.set_status("downloading", "");
+                } else {
+                    self.set_status("error", &message);
+                }
                 return;
             }
         };
@@ -541,6 +556,12 @@ impl TunnelSupervisor {
             inner.shutting_down = true;
             inner.sweep_stop.clone()
         };
+        // A detached archive download must not outlive this process: abort
+        // it (its Drop guards and the blocking extractor remove their temp
+        // files; a Windows handle still held open is swept by the next start).
+        if let Some(download) = self.inner.lock().unwrap().download.take() {
+            download.abort();
+        }
         if let Some(stop) = stop {
             stop.store(true, std::sync::atomic::Ordering::SeqCst);
             // The sweep checks the flag between reconciles and after each
@@ -629,24 +650,93 @@ impl TunnelSupervisor {
         if path.is_file() {
             return Ok(path);
         }
-        // Serialize downloads: only one reconcile may fetch at a time.
+        // Never sweep under a running download: its own temp files must stay.
+        if !self.downloading() {
+            remove_stale_downloads(data_directory).await;
+        }
+        // Serialize downloads: only one may run at a time (re-checked under
+        // the lock because the sweep yielded). The terminal and handoff
+        // latches are re-checked here too, because this is the last point
+        // where a download (a write into the data directory) starts; the task
+        // itself never spawns a child, so shutdown only has to stop it.
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.downloading {
-                return Err("sing-box download already in progress".into());
+            if inner.download_running() {
+                return Err(DOWNLOAD_PENDING.into());
             }
-            inner.downloading = true;
-        }
-        struct Download<'a>(&'a TunnelSupervisor);
-        impl Drop for Download<'_> {
-            fn drop(&mut self) {
-                self.0.inner.lock().unwrap().downloading = false;
+            if inner.shutting_down || inner.handoff_paused {
+                return Err("sing-box download deferred: gateway is stopping".into());
             }
+            // The task reports its own outcome; claim the slot and the status
+            // under the same lock so the task can never publish over a stale
+            // "idle"/"error" label set after it started.
+            inner.status.state = "downloading".into();
+            inner.status.error.clear();
+            let supervisor = self.clone();
+            let directory = data_directory.to_path_buf();
+            let destination = path.clone();
+            inner.download = Some(tokio::spawn(async move {
+                match download_binary(&supervisor, &directory, &destination).await {
+                    // The binary is installed; the next reconcile spawns it.
+                    Ok(()) => supervisor.set_status("downloading", ""),
+                    Err(message) => supervisor.set_status("error", &message),
+                }
+            }));
         }
-        let _download = Download(self);
-        self.set_status("downloading", "");
-        download_binary(self, data_directory, &path).await?;
-        Ok(path)
+        Err(DOWNLOAD_PENDING.into())
+    }
+
+    /// Whether a detached sing-box archive download is still running.
+    fn downloading(&self) -> bool {
+        self.inner.lock().unwrap().download_running()
+    }
+}
+
+impl SupervisorState {
+    /// "A download is running": the handle exists and its task has not
+    /// finished. A finished handle stays until the next download replaces it.
+    fn download_running(&self) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+    }
+}
+
+/// Best-effort removal of interrupted sing-box transfer leftovers: partial
+/// archives (`.download-*`) and extracted binaries (`.staged-*`) whose owner
+/// was cancelled or aborted (e.g. an aborted download cannot always unlink
+/// its still-open temp file on Windows). Files younger than
+/// `STALE_DOWNLOAD_AFTER` are left alone, as are the config and the binary.
+async fn remove_stale_downloads(data_directory: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(sing_box_directory(data_directory)).await else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let is_temporary = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".download-") || name.starts_with(".staged-"));
+        // Creation covers a file written once and then left open: NTFS may
+        // not publish its last-write time until the handle closes.
+        if !is_temporary {
+            continue;
+        }
+        // Without a readable timestamp the file is treated as stale.
+        let touched = entry.metadata().await.ok().and_then(|metadata| {
+            metadata
+                .modified()
+                .ok()
+                .into_iter()
+                .chain(metadata.created().ok())
+                .max()
+        });
+        let is_fresh = touched.is_some_and(|touched| {
+            now.duration_since(touched).unwrap_or_default() < STALE_DOWNLOAD_AFTER
+        });
+        if !is_fresh {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
     }
 }
 
@@ -873,7 +963,9 @@ async fn download_binary(
     destination: &Path,
 ) -> Result<(), String> {
     let client = crate::self_update::github_client_for_tunnel()?;
-    // Shorter network limits also apply within the reconcile deadline.
+    // Shorter metadata limits: a dead release API must not hold the download
+    // slot for long. The archive transfer itself is bounded only by the
+    // per-chunk idle limit and the size cap inside `download_archive`.
     let metadata = async {
         let request = client
             .get(supervisor.release_api.as_ref())
@@ -931,12 +1023,7 @@ async fn download_binary(
         .await
         .map_err(|e| format!("sing-box directory: {e}"))?;
     let archive = RemoveOnDrop(directory.join(format!(".download-{}", uuid::Uuid::new_v4())));
-    let digest = tokio::time::timeout(
-        supervisor.archive_timeout,
-        crate::self_update::download_archive_for_tunnel(&client, url, &archive.0),
-    )
-    .await
-    .map_err(|_| "sing-box archive download timed out")??;
+    let digest = crate::self_update::download_archive_for_tunnel(&client, url, &archive.0).await?;
     if digest != expected {
         return Err(format!(
             "sing-box archive SHA256 mismatch: expected {expected}, got {digest}"
@@ -1167,11 +1254,23 @@ mod tests {
                 .maintenance()
                 .enter(limit)
                 .await
-                .expect("metadata download blocked maintenance")
+                .expect("metadata download blocked maintenance");
+            // The download is detached now: keep the connection open until it
+            // has reported, or dropping the socket would turn the stall into
+            // a connection error instead of the header/body timeout.
+            timeout(limit, async {
+                while supervisor.status().state == "downloading" {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("detached download did not report the stall");
         };
-        let ((), freeze) = timeout(limit * 2, async { tokio::join!(reconcile(), stall) })
+        timeout(limit * 2, async { tokio::join!(reconcile(), stall) })
             .await
             .unwrap();
+        // Reconcile has left; the detached download reports the stall itself.
+        wait_for_download(&supervisor, limit).await;
         assert_eq!(supervisor.status().state, "error");
         assert_eq!(
             supervisor.status().error,
@@ -1181,8 +1280,7 @@ mod tests {
                 "sing-box release response headers timed out"
             }
         );
-        assert!(!supervisor.inner.lock().unwrap().downloading);
-        drop(freeze);
+        assert!(!supervisor.downloading());
 
         timeout(limit, supervisor.pause_for_handoff())
             .await
@@ -1200,12 +1298,23 @@ mod tests {
         timeout(limit, async { tokio::join!(reconcile(), retry) })
             .await
             .unwrap();
+        wait_for_download(&supervisor, limit).await;
         assert!(supervisor.status().error.contains("HTTP 503"));
     }
 
+    /// Waits for the supervisor's detached download task to finish.
+    async fn wait_for_download(supervisor: &TunnelSupervisor, limit: Duration) {
+        let task = supervisor.inner.lock().unwrap().download.take();
+        tokio::time::timeout(limit, task.unwrap())
+            .await
+            .expect("download task did not finish")
+            .expect("download task panicked");
+    }
+
     #[tokio::test]
-    async fn trickling_archive_hits_total_deadline_and_removes_partial_file() {
+    async fn stalled_archive_fails_by_idle_limit_and_removes_partial_file() {
         use axum::{Json, Router, body::Body, routing::get};
+        use futures_util::StreamExt;
         let Some((asset, _)) = platform_asset("1.2.3") else {
             return;
         };
@@ -1226,28 +1335,41 @@ mod tests {
             .route("/", get(move || async move { Json(metadata) }))
             .route(
                 "/archive",
+                // One byte, then silence: the stream never idles between chunks
+                // of a real transfer, so only the per-chunk idle limit can end it.
                 get(|| async {
-                    Body::from_stream(futures_util::stream::unfold((), |()| async {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        Some((Ok::<_, std::io::Error>(vec![1u8]), ()))
-                    }))
+                    Body::from_stream(
+                        futures_util::stream::once(async { Ok::<_, std::io::Error>(vec![1u8]) })
+                            .chain(futures_util::stream::pending()),
+                    )
                 }),
             );
         let server = tokio::spawn(axum::serve(listener, router).into_future());
         let supervisor = TunnelSupervisor {
             release_api: base.into(),
-            archive_timeout: Duration::from_millis(400),
             ..shared()
         };
+        // The resolve returns at once: the transfer runs detached from the
+        // reconcile budget, so a slow route is never restarted every 5 s.
         let result = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(1),
             supervisor.resolve_binary("", directory.path()),
         )
         .await
         .unwrap();
+        assert_eq!(result.unwrap_err(), DOWNLOAD_PENDING);
+        assert_eq!(supervisor.status().state, "downloading");
+        assert!(supervisor.downloading());
+        wait_for_download(&supervisor, Duration::from_secs(10)).await;
         server.abort();
-        assert_eq!(result.unwrap_err(), "sing-box archive download timed out");
-        assert!(!supervisor.inner.lock().unwrap().downloading);
+        assert!(!supervisor.downloading());
+        let status = supervisor.status();
+        assert_eq!(status.state, "error");
+        assert!(
+            status.error.contains("update download stalled"),
+            "status: {:?}",
+            status
+        );
         assert_eq!(
             std::fs::read_dir(sing_box_directory(directory.path()))
                 .unwrap()
