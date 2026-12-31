@@ -13,6 +13,7 @@ import {
   MessageSquareText,
   Music2,
   RefreshCw,
+  Ruler,
   Search,
   ShieldCheck,
   Sparkles,
@@ -28,6 +29,7 @@ import { Dropdown } from '../components/Dropdown'
 import { PlazaReference } from '../components/PlazaReference'
 import { PlazaPriceEditor, type PriceTarget } from '../components/PlazaPriceEditor'
 import { ModelFingerprintDialog, type ModelFingerprintTarget } from '../components/ModelFingerprintDialog'
+import { ContextProbeDialog, type ContextProbeTarget } from '../components/ContextProbeDialog'
 import {
   catalogTimestamp,
   channelPriceRange,
@@ -243,6 +245,7 @@ export function PlazaView() {
   const [loading, setLoading] = useState(true)
   const [priceTarget, setPriceTarget] = useState<PriceTarget | null>(null)
   const [fingerprintTarget, setFingerprintTarget] = useState<ModelFingerprintTarget | null>(null)
+  const [contextTarget, setContextTarget] = useState<ContextProbeTarget | null>(null)
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
   const [selectedBase, setSelectedBase] = useState<string | null>(null)
 
@@ -865,6 +868,7 @@ export function PlazaView() {
         onClose={() => {
           setPriceTarget(null)
           setFingerprintTarget(null)
+          setContextTarget(null)
           setSelectedModel(null)
           setSelectedBase(null)
         }}
@@ -952,6 +956,23 @@ export function PlazaView() {
                     {session?.can_edit && (
                       <button
                         type="button"
+                        className="button secondary plaza-fingerprint-button"
+                        onClick={() => setContextTarget({
+                          providerId: channel.providerId,
+                          provider: channel.provider,
+                          model: variant.model,
+                          advertisedTokens: variant.metadata?.contextLength ?? null,
+                          inputPriceMicros: channel.inputPriceMicros,
+                        })}
+                        title={t('plazaContextProbeHint')}
+                      >
+                        <Ruler size={15} aria-hidden="true" />
+                        {t('plazaContextProbe')}
+                      </button>
+                    )}
+                    {session?.can_edit && (
+                      <button
+                        type="button"
                         className="button secondary plaza-edit-channel-price"
                         onClick={() => setPriceTarget({ channel })}
                       >
@@ -998,6 +1019,13 @@ export function PlazaView() {
           <ModelFingerprintDialog
             target={fingerprintTarget}
             onClose={() => setFingerprintTarget(null)}
+          />
+        )}
+        {contextTarget && (
+          <ContextProbeDialog
+            target={contextTarget}
+            onClose={() => setContextTarget(null)}
+            onNotify={notify}
           />
         )}
       </Modal>

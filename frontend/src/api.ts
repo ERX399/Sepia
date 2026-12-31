@@ -492,6 +492,54 @@ export function mapMetadataSyncAnswer(raw: ApiMetadataSyncJob | ApiMetadataSyncR
   if ('phase' in raw) return mapMetadataSyncJob(raw)
   return { startedAt: '', phase: 'done', sources: [], warnings: raw.warnings ?? [], result: raw, error: '' }
 }
+/** One filler probe in a context-probe job, as the gateway reports it. */
+export type ApiContextProbeStep = { tokens: number; outcome: 'accepted' | 'rejected_overflow' | 'error'; latency_ms: number; error: string | null }
+/** The measured window of a finished context probe. */
+export type ApiContextProbeResult = { fits_advertised: boolean; lower_bound: number; upper_bound: number | null }
+/** A context probe job (`/api/v1/providers/{id}/context-probe`): the probe ladder so far and, once the job ends, the measured window or why nothing was measured. One job runs gateway-wide; the snapshot names its provider and model. */
+export type ApiContextProbeJob = { started_at: string; provider_id: number; model: string; phase: 'probing' | 'done' | 'failed' | 'cancelled'; advertised_tokens: number; probes: ApiContextProbeStep[]; result: ApiContextProbeResult | null; error: string | null }
+export type ContextProbeStep = { tokens: number; outcome: ApiContextProbeStep['outcome']; latencyMs: number; error: string }
+export type ContextProbeResult = { fitsAdvertised: boolean; lowerBound: number; upperBound: number | null }
+export type ContextProbeJob = { startedAt: string; providerId: number; model: string; phase: ApiContextProbeJob['phase']; advertisedTokens: number; probes: ContextProbeStep[]; result: ContextProbeResult | null; error: string }
+export function mapContextProbeJob(raw: ApiContextProbeJob): ContextProbeJob {
+  return {
+    startedAt: raw.started_at,
+    providerId: raw.provider_id,
+    model: raw.model,
+    phase: raw.phase,
+    advertisedTokens: raw.advertised_tokens,
+    probes: (raw.probes ?? []).map((step) => ({ tokens: step.tokens, outcome: step.outcome, latencyMs: step.latency_ms, error: step.error ?? '' })),
+    result: raw.result
+      ? { fitsAdvertised: raw.result.fits_advertised, lowerBound: raw.result.lower_bound, upperBound: raw.result.upper_bound }
+      : null,
+    error: raw.error ?? '',
+  }
+}
+export type ContextProbeTone = 'positive' | 'warning' | 'danger' | 'neutral'
+/** Visible label and tone of one probe-ladder row. */
+export function contextProbeOutcomeInfo(outcome: ApiContextProbeStep['outcome']): { key: TranslationKey; tone: ContextProbeTone } {
+  switch (outcome) {
+    case 'accepted':
+      return { key: 'plazaContextProbeAccepted', tone: 'positive' }
+    case 'rejected_overflow':
+      return { key: 'plazaContextProbeOverflow', tone: 'warning' }
+    default:
+      return { key: 'plazaContextProbeError', tone: 'danger' }
+  }
+}
+/** The verdict of a finished probe: the advertised window fit, or the real window is a narrower measured range. Null while probing or without a result. */
+export function contextProbeVerdict(job: ContextProbeJob): { key: TranslationKey; tone: ContextProbeTone; lower: number; upper: number | null; advertised: number } | null {
+  const result = job.result
+  if (!result) return null
+  return result.fitsAdvertised
+    ? { key: 'plazaContextProbeFits', tone: 'positive', lower: result.lowerBound, upper: null, advertised: job.advertisedTokens }
+    : { key: 'plazaContextProbeNarrower', tone: 'warning', lower: result.lowerBound, upper: result.upperBound, advertised: job.advertisedTokens }
+}
+/** Rough input-cost upper bound of a probe ladder in currency micros: the advertised window billed once at the channel's per-million input rate. Null without a usable price. */
+export function contextProbeCostMicros(advertisedTokens: number, inputPriceMicros: number | null): number | null {
+  if (inputPriceMicros == null || inputPriceMicros <= 0 || advertisedTokens <= 0) return null
+  return Math.round((advertisedTokens * inputPriceMicros) / 1_000_000)
+}
 export function routeInput(route: RouteRule, providers: Provider[]) {
   const enabled = (route.candidates || []).filter((candidate) => candidate.enabled)
   const candidates = enabled.map((candidate, index) => {

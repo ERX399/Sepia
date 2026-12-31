@@ -333,6 +333,12 @@ struct FingerprintInput {
     model: String,
 }
 #[derive(Deserialize)]
+struct ContextProbeInput {
+    model: String,
+    #[serde(default)]
+    key_id: Option<i64>,
+}
+#[derive(Deserialize)]
 pub struct RouteInput {
     slug: String,
     name: String,
@@ -3549,6 +3555,102 @@ async fn fingerprint_history(
         Err(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
+/// Starts (or joins) the gateway's single context probe job for one provider
+/// model. Validation is synchronous; the filler probes run in the background
+/// and the console follows them through the GET below. Like the fingerprint
+/// diagnostic this publishes no SSE domain and writes no request records.
+async fn start_context_probe(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Json(input): Json<ContextProbeInput>,
+) -> Response {
+    let model = input.model.trim();
+    if model.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "model is required");
+    }
+    let provider = match state.store.provider(id).await {
+        Ok(provider) => provider,
+        Err(message) if message == "provider not found" => {
+            return error(StatusCode::NOT_FOUND, message);
+        }
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    };
+    if !provider.models.iter().any(|candidate| candidate == model) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "provider does not serve this model",
+        );
+    }
+    if let Some(key_id) = input.key_id {
+        let keys = match state.store.provider_keys(id).await {
+            Ok(keys) => keys,
+            Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+        };
+        let Some(key) = keys.iter().find(|key| key.id == key_id) else {
+            return error(StatusCode::BAD_REQUEST, "provider key not found");
+        };
+        if key
+            .models
+            .as_ref()
+            .is_some_and(|models| !models.iter().any(|item| item == model))
+        {
+            return error(StatusCode::BAD_REQUEST, crate::probe::NO_KEY_SERVES_MODEL);
+        }
+    }
+    // The advertised window comes from the same synced metadata the
+    // context-fit strategy reads; without it there is nothing to probe against.
+    let advertised = state
+        .snapshots
+        .get()
+        .contexts
+        .get(&crate::metadata::bare_id(model))
+        .copied();
+    let Some(advertised) = advertised else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "no synced context length for this model; sync model metadata first",
+        );
+    };
+    if advertised <= crate::context_probe::ADVERTISED_HEADROOM {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "synced context length is too small to probe",
+        );
+    }
+    let job = crate::context_probe::start(
+        &state,
+        provider,
+        model.to_string(),
+        advertised,
+        input.key_id,
+    );
+    (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+}
+/// The gateway's newest context probe job, running or finished; `null` when
+/// this process has not probed. The snapshot names its provider and model.
+async fn context_probe_job(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
+    match state.store.provider(id).await {
+        Ok(_) => {}
+        Err(message) if message == "provider not found" => {
+            return error(StatusCode::NOT_FOUND, message);
+        }
+        Err(message) => return error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+    match state.context_probe_jobs.get() {
+        Some(job) => Json(job.snapshot()).into_response(),
+        None => Json(Value::Null).into_response(),
+    }
+}
+/// Cancels the running context probe: the in-flight probe finishes, but no
+/// further probe is sent and no result is reported.
+async fn cancel_context_probe(State(state): State<AppState>, Path(_id): Path<i64>) -> Response {
+    match state.context_probe_jobs.running() {
+        Some(job) if job.try_cancel() => {
+            (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
+        }
+        _ => error(StatusCode::CONFLICT, "no context probe in progress"),
+    }
+}
 async fn test_route(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
     let route = match state.store.routes().await {
         Ok(routes) => match routes.into_iter().find(|route| route.id == id) {
@@ -4771,6 +4873,7 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if !group_write
         && (path.ends_with("/test")
             || path.ends_with("/probe")
+            || path.ends_with("/context-probe")
             || path.ends_with("/refresh")
             || path.ends_with("/fingerprint"))
     {
@@ -4899,6 +5002,12 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route(
             "/providers/{id}/fingerprint/history",
             get(fingerprint_history),
+        )
+        .route(
+            "/providers/{id}/context-probe",
+            post(start_context_probe)
+                .get(context_probe_job)
+                .delete(cancel_context_probe),
         )
         .route(
             "/providers/{id}/model-sync",
@@ -5908,6 +6017,7 @@ mod mutation_domain_tests {
             "/providers/test",
             "/providers/7/test",
             "/providers/7/probe",
+            "/providers/7/context-probe",
             "/providers/7/fingerprint",
             "/routes/7/test",
             "/keys/7/copy",
@@ -5918,6 +6028,7 @@ mod mutation_domain_tests {
         }
         for path in [
             "/models/metadata/sync",
+            "/providers/7/context-probe",
             "/proxy-pools/7/subscriptions/8/refresh",
         ] {
             assert_eq!(mutation_domains(path, &Method::DELETE), None, "{path}");

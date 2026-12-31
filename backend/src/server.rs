@@ -91,6 +91,9 @@ pub struct AppState {
     /// The clear-request-history job started in this process; the console
     /// follows the deleted row count while the clear runs off the request.
     pub request_clear_jobs: crate::request_clear::RequestClearJobs,
+    /// The context probe job started in this process; the console follows
+    /// its probe ladder while the job runs off the probe request.
+    pub context_probe_jobs: crate::context_probe::ContextProbeJobs,
     /// The plugin installation started last in this process; the console
     /// follows its phases while the WASM is validated, migrated, stored and
     /// reloaded off the install request.
@@ -186,6 +189,7 @@ impl AppState {
             proxy_refresh_jobs: Default::default(),
             site_sync_jobs: Default::default(),
             request_clear_jobs: Default::default(),
+            context_probe_jobs: Default::default(),
             plugin_install_jobs: Default::default(),
             backup_import_jobs: Default::default(),
         }
