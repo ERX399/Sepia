@@ -1347,15 +1347,18 @@ mod tests {
             .execute(&app.store.pool)
             .await
             .unwrap();
+        // Another pooled SQLite connection can cache the old trigger name
+        // after DROP. Give each fault injection its own name.
         for table in ["quota_model_usage", "realtime_sessions"] {
             let guard = app.reserve().await;
-            sqlx::query(&format!("CREATE TRIGGER stop_insert BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'unavailable'); END"))
+            let trigger = format!("stop_insert_{table}");
+            sqlx::query(&format!("CREATE TRIGGER {trigger} BEFORE INSERT ON {table} BEGIN SELECT RAISE(FAIL, 'unavailable'); END"))
                 .execute(&app.store.pool).await.unwrap();
             assert_eq!(
                 app.admit(&guard).await.unwrap_err().status(),
                 StatusCode::INTERNAL_SERVER_ERROR
             );
-            sqlx::query("DROP TRIGGER stop_insert")
+            sqlx::query(&format!("DROP TRIGGER {trigger}"))
                 .execute(&app.store.pool)
                 .await
                 .unwrap();
