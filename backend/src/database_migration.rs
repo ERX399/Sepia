@@ -101,13 +101,29 @@ pub(crate) const OPTIONAL_TABLES: &[&str] = &[
     "model_fingerprint_runs",
 ];
 
-/// Destination columns added after older source databases were created. They
-/// are nullable, so an old source imports NULL for them instead of failing the
-/// schema preflight.
-const ADDED_NULLABLE_COLUMNS: &[(&str, &str)] = &[
+/// `copy_table` inserts only the source columns. Omit an added column only
+/// when PostgreSQL's implicit NULL or explicit default matches SQLite's
+/// upgrade of an existing row. Never infer compatibility from a name alone.
+const LEGACY_OMISSIONS: &[(&str, &str)] = &[
+    // Nullable columns.
     ("client_keys", "client_key_nonce"),
     ("client_keys", "client_key_ciphertext"),
     ("requests", "priced"),
+    ("requests", "privacy"),
+    ("requests", "reasoning_effort"),
+    ("client_keys", "deleting_at"),
+    ("providers", "deleting_at"),
+    // SQLite 0058/0059 and PostgreSQL 0022/0023 leave older rows NULL.
+    ("attempts", "protocol"),
+    ("replica_pairings", "replica_version"),
+    ("replica_pairings", "sync_version"),
+    ("site_replication", "last_contact_at"),
+    ("site_replication", "primary_version"),
+    // NOT NULL with matching defaults (PostgreSQL 0017 and 0019).
+    ("requests", "origin_site"),
+    ("site_replication", "backfill_through"),
+    ("site_replication", "backfill_count"),
+    ("requests", "backfill_hold"),
 ];
 
 /// SQLite INTEGER columns that are BOOLEAN in the PostgreSQL schema.
@@ -196,6 +212,8 @@ pub(crate) struct SourceColumn {
     pub(crate) integer_primary_key: i64,
 }
 
+type SourceSchema = BTreeMap<String, Vec<SourceColumn>>;
+
 /// Import every application table from `source_path` into `target`.
 ///
 /// The destination must be PostgreSQL and every application table must be
@@ -263,19 +281,34 @@ where
     result
 }
 
-/// Checks the original key before any target data is written.
+/// CLI and console source preflight. Check schema, marker and SQLite integrity
+/// on one read-only snapshot. Only fixed diagnostics and identifiers from
+/// shipped migrations may reach the caller.
 pub async fn verify_source_key(path: &Path, keys: &crate::KeyStore) -> Result<(), String> {
-    let source = open_source(path).await?;
+    let source = open_source(path)
+        .await
+        .map_err(|_| "source database could not be opened")?;
     let result = async {
+        let mut snapshot = source
+            .begin()
+            .await
+            .map_err(|_| "cannot read SQLite source")?;
+        let schema = check_source_tables(&mut snapshot).await?;
         let marker: (String, String) =
             sqlx::query_as("SELECT nonce, ciphertext FROM keystore_metadata WHERE id = 1")
-                .fetch_one(&source)
+                .fetch_one(&mut *snapshot)
                 .await
                 .map_err(|_| "source keystore marker unavailable")?;
         match keys.decrypt(&marker.0, &marker.1) {
             Ok(value) if &*value == "sepia-key-check-v1" => Ok(()),
             _ => Err("master key cannot decrypt source credentials".to_string()),
-        }
+        }?;
+        check_sqlite_integrity(&mut snapshot)
+            .await
+            .map_err(|_| "source database integrity check failed")?;
+        check_sqlite_foreign_keys(&mut snapshot, &schema)
+            .await
+            .map_err(|_| "source database foreign-key check failed".to_string())
     }
     .await;
     source.close().await;
@@ -316,8 +349,8 @@ where
         .await
         .map_err(|error| format!("cannot open the SQLite read snapshot: {error}"))?;
 
-    verify_source_integrity(&mut snapshot).await?;
-    let schema = validate_schema(&mut snapshot, target).await?;
+    let schema = verify_source_integrity(&mut snapshot).await?;
+    validate_schema(&schema, target).await?;
 
     let mut transaction = target
         .pool
@@ -347,44 +380,91 @@ where
     Ok(summary)
 }
 
-async fn verify_source_integrity(source: &mut SqliteConnection) -> Result<(), String> {
-    let check: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
-        .fetch_all(&mut *source)
-        .await
-        .map_err(|error| format!("cannot run SQLite integrity_check: {error}"))?;
-    if check.len() != 1 || check[0] != "ok" {
-        let detail = check.into_iter().take(5).collect::<Vec<_>>().join("; ");
-        return Err(format!("SQLite integrity_check failed: {detail}"));
-    }
+const UPGRADE_SOURCE: &str = "Back up SQLite, upgrade a copy with this Sepia version, then stop \
+    Sepia and retry with the copy and an empty PostgreSQL database.";
 
-    let violations: Option<String> =
-        sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1")
-            .fetch_optional(&mut *source)
-            .await
-            .map_err(|error| format!("cannot run SQLite foreign_key_check: {error}"))?;
-    if let Some(table) = violations {
-        return Err(format!(
-            "SQLite foreign_key_check failed (first offending table: {table})"
-        ));
-    }
-    Ok(())
+// Child table, child column, parent table, parent column.
+type ForeignKey = (String, String, String, String);
+
+struct ReferenceSchema {
+    columns: SourceSchema,
+    foreign_keys: BTreeSet<ForeignKey>,
 }
 
-async fn validate_schema(
-    source: &mut SqliteConnection,
-    target: &Store,
-) -> Result<BTreeMap<String, Vec<SourceColumn>>, String> {
-    let mut issues = Vec::new();
-    let expected: BTreeSet<&str> = IMPORT_TABLE_ORDER.iter().copied().collect();
+/// Derive the expected layout from the shipped migrations, never by running
+/// them on the source. Only the immutable reference layout is cached.
+async fn reference_schema() -> Result<&'static ReferenceSchema, String> {
+    use sqlx::Connection;
 
-    let source_tables: Vec<String> =
+    static SCHEMA: tokio::sync::OnceCell<ReferenceSchema> = tokio::sync::OnceCell::const_new();
+    const UNAVAILABLE: &str = "cannot load the SQLite reference schema";
+    SCHEMA
+        .get_or_try_init(|| async {
+            let mut db = SqliteConnection::connect("sqlite::memory:")
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            crate::MIGRATIONS
+                .run_direct(&mut db)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            let mut schema = SourceSchema::new();
+            for &table in IMPORT_TABLE_ORDER {
+                let columns = read_source_columns(&mut db, table)
+                    .await
+                    .map_err(|_| UNAVAILABLE)?;
+                if columns.is_empty() {
+                    return Err(UNAVAILABLE.to_string());
+                }
+                schema.insert(table.to_string(), columns);
+            }
+            Ok(ReferenceSchema {
+                columns: schema,
+                foreign_keys: single_column_foreign_keys(&mut db).await?,
+            })
+        })
+        .await
+}
+
+async fn check_source_tables(source: &mut SqliteConnection) -> Result<SourceSchema, String> {
+    let tables: Vec<String> =
         sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
             .fetch_all(&mut *source)
             .await
-            .map_err(|error| format!("cannot list SQLite source tables: {error}"))?;
+            .map_err(|_| "cannot list SQLite source tables")?;
+    let has = |name: &str| tables.iter().any(|table| table == name);
+    for table in IMPORT_TABLE_ORDER {
+        if !has(table) && !is_optional_table(table) {
+            return Err(format!(
+                "SQLite source is missing table \"{table}\". {UPGRADE_SOURCE}"
+            ));
+        }
+    }
 
-    let mut present = BTreeSet::new();
-    for table in source_tables {
+    // PostgreSQL 0011 already ran on an empty target. SQLite 0046 would
+    // insert only absent settings, and only if there is a monitor to copy.
+    if has("provider_monitor") {
+        let unverified = || {
+            format!(
+                "Cannot verify SQLite migration 0046 (provider_monitor settings). {UPGRADE_SOURCE}"
+            )
+        };
+        let would_insert: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM provider_monitor) AND \
+             (SELECT COUNT(DISTINCT key) FROM workspace_settings WHERE key IN (\
+             'provider_monitor_interval_seconds', 'provider_monitor_timeout_seconds', \
+             'provider_monitor_failure_threshold', 'provider_monitor_recovery_threshold')) < 4",
+        )
+        .fetch_one(&mut *source)
+        .await
+        .map_err(|_| unverified())?;
+        if would_insert && (!has("_sqlx_migrations") || !monitor_settings_migrated(source).await) {
+            return Err(unverified());
+        }
+    }
+
+    let reference = reference_schema().await?;
+    let mut schema = SourceSchema::new();
+    for table in &tables {
         if table.starts_with("sqlite_")
             || table == "_sqlx_migrations"
             || table == "sepia_write_lock"
@@ -392,46 +472,153 @@ async fn validate_schema(
         {
             continue;
         }
-        if !expected.contains(table.as_str()) {
-            issues.push(format!("source has unexpected table \"{table}\""));
-            continue;
+        // Never forward source-supplied identifiers, type text or driver errors.
+        let Some((table, expected)) = reference.columns.get_key_value(table) else {
+            return Err(format!("Unexpected SQLite source table. {UPGRADE_SOURCE}"));
+        };
+        let incompatible =
+            || format!("Incompatible SQLite columns in \"{table}\". {UPGRADE_SOURCE}");
+        let columns = read_source_columns(source, table)
+            .await
+            .map_err(|_| incompatible())?;
+        let mut missing: BTreeMap<_, _> = expected
+            .iter()
+            .map(|column| (column.name.as_str(), column.kind))
+            .collect();
+        for column in &columns {
+            // The Boolean conversion is selected by name, so also check the
+            // underlying SQLite affinity, even when the table has no rows.
+            if missing.remove(column.name.as_str()) != Some(column.kind)
+                || (column.kind == ColumnKind::Boolean
+                    && !matches!(
+                        classify_declared_type(&column.declared_type),
+                        Ok(ColumnKind::Integer)
+                    ))
+            {
+                return Err(incompatible());
+            }
         }
-        if !present.insert(table.clone()) {
-            issues.push(format!("source lists table \"{table}\" more than once"));
+        for name in missing.keys() {
+            check_legacy_omission(table, name)
+                .map_err(|_| format!("SQLite source lacks {table}.{name}. {UPGRADE_SOURCE}"))?;
+        }
+        if columns.is_empty() || schema.insert(table.clone(), columns).is_some() {
+            return Err(incompatible());
         }
     }
-    for table in IMPORT_TABLE_ORDER {
-        if !present.contains(*table) && !is_optional_table(table) {
-            issues.push(format!("source is missing table \"{table}\""));
-        }
+    Ok(schema)
+}
+
+async fn monitor_settings_migrated(source: &mut SqliteConnection) -> bool {
+    let Some(step) = crate::MIGRATIONS.iter().find(|m| m.version == 46) else {
+        return false;
+    };
+    // Later versions don't prove this data-only migration ran. A verified
+    // upgrade, even on an empty table, must not be replayed on newer rows.
+    sqlx::query_scalar::<_, bool>(
+        "SELECT success = 1 AND checksum = ? FROM _sqlx_migrations WHERE version = ? LIMIT 2",
+    )
+    .bind(step.checksum.as_ref())
+    .bind(step.version)
+    .fetch_all(source)
+    .await
+    .is_ok_and(|matches| matches == [true])
+}
+
+async fn verify_source_integrity(source: &mut SqliteConnection) -> Result<SourceSchema, String> {
+    // Recheck on the actual import snapshot, including for direct callers.
+    let schema = check_source_tables(source).await?;
+    check_sqlite_integrity(source).await?;
+    check_sqlite_foreign_keys(source, &schema).await?;
+    Ok(schema)
+}
+
+async fn check_sqlite_integrity(source: &mut SqliteConnection) -> Result<(), String> {
+    let check: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_all(source)
+        .await
+        .map_err(|error| format!("cannot run SQLite integrity_check: {error}"))?;
+    if check.len() != 1 || !check[0].eq_ignore_ascii_case("ok") {
+        let detail = check.into_iter().take(5).collect::<Vec<_>>().join("; ");
+        return Err(format!("SQLite integrity_check failed: {detail}"));
+    }
+    Ok(())
+}
+
+// All shipped relationships name one parent column. A component of a
+// composite source FK is not equivalent: a NULL sibling can exempt the row.
+async fn single_column_foreign_keys(
+    source: &mut SqliteConnection,
+) -> Result<BTreeSet<ForeignKey>, String> {
+    sqlx::query_as::<_, ForeignKey>(
+        r#"SELECT m.name, fk."from", fk."table", fk."to"
+           FROM sqlite_master AS m CROSS JOIN pragma_foreign_key_list(m.name) AS fk
+           WHERE m.type = 'table'
+           GROUP BY m.name, fk.id HAVING COUNT(*) = 1 AND fk."to" IS NOT NULL"#,
+    )
+    .fetch(source)
+    .try_collect()
+    .await
+    .map_err(|_| "cannot read SQLite foreign keys".to_string())
+}
+
+async fn check_sqlite_foreign_keys(
+    source: &mut SqliteConnection,
+    schema: &SourceSchema,
+) -> Result<(), String> {
+    let violation =
+        |table: &str| format!("SQLite foreign_key_check failed (first offending table: {table})");
+    let violations: Option<String> =
+        sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1")
+            .fetch_optional(&mut *source)
+            .await
+            .map_err(|_| "cannot run SQLite foreign_key_check")?;
+    if let Some(table) = violations {
+        return Err(violation(&table));
     }
 
+    // SQLite checks only declared FKs. Probe just the missing relationships,
+    // once per affected table, using only identifiers from shipped migrations.
+    let reference = reference_schema().await?;
+    let declared = single_column_foreign_keys(source).await?;
+    let mut probes = BTreeMap::<&str, Vec<String>>::new();
+    for (table, column, parent, key) in reference.foreign_keys.difference(&declared) {
+        let Some(columns) = schema.get(table) else {
+            continue; // An absent optional table has no rows to import.
+        };
+        if !columns.iter().any(|c| c.name == *column) {
+            continue; // Already validated as a legacy omission.
+        }
+        let column = quote_identifier(column);
+        probes.entry(table).or_default().push(format!(
+            "(c.{column} IS NOT NULL AND NOT EXISTS \
+             (SELECT 1 FROM {} AS p WHERE p.{} = c.{column} COLLATE BINARY))",
+            quote_identifier(parent),
+            quote_identifier(key)
+        ));
+    }
+    for (table, conditions) in probes {
+        let sql = format!(
+            "SELECT 1 FROM {} AS c WHERE {} LIMIT 1",
+            quote_identifier(table),
+            conditions.join(" OR ")
+        );
+        if sqlx::query(&sql)
+            .fetch_optional(&mut *source)
+            .await
+            .map_err(|_| "cannot verify SQLite foreign keys")?
+            .is_some()
+        {
+            return Err(violation(table));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_schema(schema: &SourceSchema, target: &Store) -> Result<(), String> {
+    let mut issues = Vec::new();
+    let expected: BTreeSet<&str> = IMPORT_TABLE_ORDER.iter().copied().collect();
     let target_columns = read_target_columns(target).await?;
-
-    let mut schema = BTreeMap::new();
-    for table in IMPORT_TABLE_ORDER {
-        if !present.contains(*table) {
-            continue;
-        }
-        let columns = read_source_columns(source, table).await?;
-        if columns.is_empty() {
-            issues.push(format!("source table \"{table}\" has no columns"));
-            continue;
-        }
-        if let Some(column) = columns.iter().find(|column| {
-            column.kind == ColumnKind::Boolean
-                && !matches!(
-                    classify_declared_type(&column.declared_type),
-                    Ok(ColumnKind::Integer)
-                )
-        }) {
-            issues.push(format!(
-                "source column \"{table}.{}\" must be SQLite INTEGER for a PostgreSQL BOOLEAN",
-                column.name
-            ));
-        }
-        schema.insert(table.to_string(), columns);
-    }
 
     for table in IMPORT_TABLE_ORDER {
         let Some(columns) = schema.get(*table) else {
@@ -450,12 +637,9 @@ async fn validate_schema(
             ));
         }
         for extra in target_names.difference(&source_names) {
-            if is_added_nullable_column(table, extra) {
-                continue;
+            if let Err(issue) = check_legacy_omission(table, extra) {
+                issues.push(issue);
             }
-            issues.push(format!(
-                "destination table \"{table}\" has extra column \"{extra}\" with no source data"
-            ));
         }
         for column in columns {
             let Some(target_type) = target_table.get(&column.name) else {
@@ -510,7 +694,7 @@ async fn validate_schema(
     }
 
     if issues.is_empty() {
-        Ok(schema)
+        Ok(())
     } else {
         Err(format!(
             "schema mismatch between SQLite source and PostgreSQL destination:\n- {}",
@@ -627,7 +811,7 @@ async fn ensure_destination_empty(transaction: &mut DatabaseTransaction<'_>) -> 
 
 async fn copy_tables<F>(
     source: &mut SqliteConnection,
-    schema: &BTreeMap<String, Vec<SourceColumn>>,
+    schema: &SourceSchema,
     transaction: &mut DatabaseTransaction<'_>,
     mut on_table: F,
 ) -> Result<ImportSummary, String>
@@ -856,10 +1040,486 @@ pub(crate) fn is_optional_table(table: &str) -> bool {
     OPTIONAL_TABLES.contains(&table)
 }
 
-fn is_added_nullable_column(table: &str, column: &str) -> bool {
-    ADDED_NULLABLE_COLUMNS
-        .iter()
-        .any(|(known_table, known_column)| *known_table == table && *known_column == column)
+fn check_legacy_omission(table: &str, column: &str) -> Result<(), String> {
+    if LEGACY_OMISSIONS.contains(&(table, column)) {
+        return Ok(());
+    }
+    Err(format!(
+        "destination table \"{table}\" has extra column \"{column}\" with no source data; \
+         the SQLite source may be outdated. {UPGRADE_SOURCE}"
+    ))
+}
+
+#[cfg(test)]
+mod migration_preflight_legacy {
+    use super::*;
+    use sqlx::{Connection, migrate::Migrate};
+
+    async fn historical_source(version: i64) -> SqliteConnection {
+        let mut db = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        migrate_through(&mut db, version).await;
+        db
+    }
+
+    async fn migrate_through(db: &mut SqliteConnection, version: i64) {
+        db.ensure_migrations_table().await.unwrap();
+        for step in crate::MIGRATIONS
+            .iter()
+            .take_while(|m| m.version <= version)
+        {
+            db.apply(step).await.unwrap();
+        }
+    }
+
+    async fn add_monitors(db: &mut SqliteConnection) {
+        sqlx::raw_sql(
+            "INSERT INTO providers (id, name, protocol, endpoint) VALUES \
+             (2, 'second', 'openai', 'https://second.invalid'), \
+             (1, 'first', 'openai', 'https://first.invalid'); \
+             INSERT INTO provider_monitor (provider_id, enabled, interval_seconds, timeout_seconds, \
+                 failure_threshold, recovery_threshold) VALUES (2, 1, 90, 15, 4, 5), (1, 1, 20, 7, 2, 3)",
+        )
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sources_before_attempt_protocol_and_site_presence_remain_compatible() {
+        for version in [57, 58, 59] {
+            let mut db = historical_source(version).await;
+            let schema = verify_source_integrity(&mut db).await.unwrap();
+            for (table, name, introduced) in [
+                ("attempts", "protocol", 58),
+                ("replica_pairings", "replica_version", 59),
+                ("replica_pairings", "sync_version", 59),
+                ("site_replication", "last_contact_at", 59),
+                ("site_replication", "primary_version", 59),
+            ] {
+                assert_eq!(
+                    schema[table].iter().any(|column| column.name == name),
+                    version >= introduced,
+                    "SQLite {version}: {table}.{name}"
+                );
+            }
+        }
+    }
+
+    async fn marked_source_0052(path: &Path) -> (SqliteConnection, crate::KeyStore) {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true);
+        let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+        migrate_through(&mut db, 52).await;
+        let keys = crate::KeyStore::testing();
+        let (nonce, ciphertext) = keys.encrypt("sepia-key-check-v1").unwrap();
+        sqlx::query("INSERT INTO keystore_metadata VALUES (1, ?, ?)")
+            .bind(nonce)
+            .bind(ciphertext)
+            .execute(&mut db)
+            .await
+            .unwrap();
+        (db, keys)
+    }
+
+    #[tokio::test]
+    async fn cli_rejects_orphan_attempt_before_target_preflight() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.db");
+        let (mut db, keys) = marked_source_0052(&path).await;
+        let target = crate::db_settings::DatabaseConfig {
+            kind: DatabaseKind::Postgres,
+            url: String::new(),
+        };
+        // A healthy 0052 source reaches target URL validation, never a connection.
+        let control = migrate_database_cli(&path, &target, directory.path(), &keys)
+            .await
+            .unwrap_err();
+        assert_eq!(control, "database URL is empty or malformed");
+
+        sqlx::raw_sql(
+            "PRAGMA foreign_keys = OFF; \
+             INSERT INTO attempts (request_id, model, status, created_at) \
+             VALUES ('missing-request', 'test', 'failed', '2026-01-01 00:00:00'); \
+             PRAGMA foreign_keys = ON;",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let source = open_source(&path).await.unwrap();
+        let unused = Store::connect(&directory.path().join("unused.db"))
+            .await
+            .unwrap();
+        let recheck = run_import(&source, &unused, |_, _, _| panic!("copy started"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            recheck,
+            "SQLite foreign_key_check failed (first offending table: attempts)"
+        );
+        let error = migrate_database_cli(&path, &target, directory.path(), &keys)
+            .await
+            .unwrap_err();
+        assert_eq!(error, "source database foreign-key check failed");
+        assert_eq!(verify_source_key(&path, &keys).await.unwrap_err(), error);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn missing_attempt_fk_cannot_hide_an_orphan_from_preflight_or_import() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.db");
+        let (mut db, keys) = marked_source_0052(&path).await;
+        let target = crate::db_settings::DatabaseConfig {
+            kind: DatabaseKind::Postgres,
+            url: String::new(),
+        };
+        // Rebuild the empty 0052 table without just this relationship. Keep
+        // the original columns, types and the separate FK to providers.
+        let ddl: String =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE name = 'attempts'")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+        let rebuilt = ddl.replace(" REFERENCES requests(id) ON DELETE CASCADE", "");
+        assert!(ddl != rebuilt);
+        sqlx::query("DROP TABLE attempts")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        sqlx::query(&rebuilt).execute(&mut db).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO requests (id, protocol, model, status, created_at) \
+             VALUES ('present', 'test', 'test', 'failed', '2026-01-01 00:00:00'); \
+             INSERT INTO attempts (request_id, model, status, created_at) \
+             VALUES ('present', 'test', 'failed', '2026-01-01 00:00:00');",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        // A missing declaration alone does not invalidate matching data.
+        let control = migrate_database_cli(&path, &target, directory.path(), &keys)
+            .await
+            .unwrap_err();
+        assert_eq!(control, "database URL is empty or malformed");
+
+        sqlx::query(
+            "INSERT INTO attempts (request_id, model, status, created_at) \
+             VALUES ('missing-request', 'test', 'failed', '2026-01-01 00:00:00')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        assert!(
+            sqlx::query("PRAGMA foreign_key_check")
+                .fetch_optional(&mut db)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let before = std::fs::read(&path).unwrap();
+        let cli = migrate_database_cli(&path, &target, directory.path(), &keys)
+            .await
+            .unwrap_err();
+        let shared = verify_source_key(&path, &keys).await;
+        let source = open_source(&path).await.unwrap();
+        let unused = Store::connect(&directory.path().join("unused.db"))
+            .await
+            .unwrap();
+        let import = run_import(&source, &unused, |_, _, _| panic!("copy started"))
+            .await
+            .unwrap_err();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let expected = "source database foreign-key check failed";
+        assert_eq!(
+            (cli.as_str(), shared, import.as_str()),
+            (
+                expected,
+                Err(expected.to_string()),
+                "SQLite foreign_key_check failed (first offending table: attempts)"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn a_different_parent_does_not_cover_a_nullable_reference() {
+        let mut db = historical_source(43).await;
+        sqlx::raw_sql(
+            "ALTER TABLE mcp_audit DROP COLUMN client_key_id; \
+             ALTER TABLE mcp_audit ADD COLUMN client_key_id INTEGER REFERENCES providers(id); \
+             INSERT INTO providers (id, name, protocol, endpoint) VALUES (1, 'test', 'test', ''); \
+             INSERT INTO mcp_audit (key_name, tool, ok, created_at) \
+             VALUES ('test', 'test', 1, '2026-01-01 00:00:00');",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        verify_source_integrity(&mut db).await.unwrap(); // NULL is valid.
+        sqlx::query("UPDATE mcp_audit SET client_key_id = 1")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_source_integrity(&mut db).await.unwrap_err(),
+            "SQLite foreign_key_check failed (first offending table: mcp_audit)"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_and_import_snapshot_reject_a_missing_required_column() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.db");
+        let (mut db, keys) = marked_source_0052(&path).await;
+        let before = std::fs::read(&path).unwrap();
+        verify_source_key(&path, &keys).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+
+        // Schema drift after a successful preflight must also stop run_import
+        // on its own snapshot, before it tries to read the PostgreSQL catalog.
+        sqlx::query("ALTER TABLE mcp_audit DROP COLUMN client_key_id")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let source = open_source(&path).await.unwrap();
+        let unused = Store::connect(&directory.path().join("unused.db"))
+            .await
+            .unwrap();
+        let recheck = run_import(&source, &unused, |_, _, _| panic!("copy started"))
+            .await
+            .unwrap_err();
+        // An empty URL fails locally if the CLI reaches target preflight.
+        let target = crate::db_settings::DatabaseConfig {
+            kind: DatabaseKind::Postgres,
+            url: String::new(),
+        };
+        let error = migrate_database_cli(&path, &target, directory.path(), &keys)
+            .await
+            .unwrap_err();
+        assert!(error.contains("mcp_audit.client_key_id"), "{error}");
+        assert!(error.contains("upgrade a copy") && error.chars().count() <= 200);
+        assert_eq!(recheck, error);
+    }
+
+    #[tokio::test]
+    async fn empty_monitor_tables_still_require_compatible_declared_types() {
+        let mut db = historical_source(44).await;
+        for (column, declared) in [
+            ("enabled", "BOOLEAN"),
+            ("enabled", "TEXT"),
+            ("interval_seconds", "TEXT"),
+            ("interval_seconds", "arbitrary_source_type"),
+        ] {
+            let mut tx = db.begin().await.unwrap();
+            sqlx::raw_sql(&format!(
+                "ALTER TABLE provider_monitor DROP COLUMN {column}; \
+                 ALTER TABLE provider_monitor ADD COLUMN {column} {declared}"
+            ))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            let error = check_source_tables(&mut tx).await.unwrap_err();
+            assert!(error.contains("provider_monitor") && error.contains("upgrade a copy"));
+            assert!(!error.contains("arbitrary_source_type") && error.chars().count() <= 200);
+            tx.rollback().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn source_preflight_keeps_table_exemptions_and_compatible_affinities() {
+        let mut db = historical_source(52).await;
+        sqlx::raw_sql(
+            "CREATE TABLE sepia_write_lock (id INTEGER); \
+             ALTER TABLE provider_monitor DROP COLUMN enabled; \
+             ALTER TABLE provider_monitor ADD COLUMN enabled BIGINT; \
+             ALTER TABLE meta DROP COLUMN value; ALTER TABLE meta ADD COLUMN value VARCHAR(50)",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        check_source_tables(&mut db).await.unwrap();
+        sqlx::query("CREATE TABLE arbitrary_source_table (id INTEGER)")
+            .execute(&mut db)
+            .await
+            .unwrap();
+        let error = check_source_tables(&mut db).await.unwrap_err();
+        assert!(error.contains("upgrade a copy") && !error.contains("arbitrary_source_table"));
+    }
+
+    #[tokio::test]
+    async fn missing_required_table_has_upgrade_guidance() {
+        let mut db = historical_source(42).await;
+        let error = verify_source_integrity(&mut db).await.unwrap_err();
+        assert!(error.contains("realtime_sessions"), "{error}");
+        assert!(error.contains("upgrade a copy"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn preserves_settings_after_0046_even_when_globals_are_absent() {
+        verify_source_integrity(&mut historical_source(43).await)
+            .await
+            .unwrap(); // No provider_monitor table yet.
+        for version in [46, 47, 51, 52] {
+            let mut db = historical_source(version).await;
+            add_monitors(&mut db).await; // Created after 0046 ran on an empty table.
+            sqlx::query(
+                "INSERT INTO workspace_settings VALUES ('provider_monitor_interval_seconds', '42')",
+            )
+            .execute(&mut db)
+            .await
+            .unwrap();
+            verify_source_integrity(&mut db).await.unwrap();
+            let values: Vec<String> = sqlx::query_scalar("SELECT value FROM workspace_settings")
+                .fetch_all(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(values, ["42"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_or_invalid_0046_history_cannot_be_inferred_from_later_migrations() {
+        let mut db = historical_source(47).await;
+        add_monitors(&mut db).await;
+        for statement in [
+            "UPDATE _sqlx_migrations SET success = 0 WHERE version = 46",
+            "UPDATE _sqlx_migrations SET success = 1, checksum = X'00' WHERE version = 46",
+            "DELETE FROM _sqlx_migrations WHERE version = 46",
+            "DROP TABLE _sqlx_migrations",
+        ] {
+            sqlx::query(statement).execute(&mut db).await.unwrap();
+            let error = verify_source_integrity(&mut db).await.unwrap_err();
+            assert!(error.contains("0046"), "{error}");
+        }
+        // With every key present INSERT OR IGNORE would change nothing.
+        sqlx::query(
+            "INSERT INTO workspace_settings VALUES ('provider_monitor_interval_seconds', '42'), \
+             ('provider_monitor_timeout_seconds', '12'), ('provider_monitor_failure_threshold', '6')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        assert!(verify_source_integrity(&mut db).await.is_err());
+        sqlx::query(
+            "INSERT INTO workspace_settings VALUES ('provider_monitor_recovery_threshold', '7')",
+        )
+        .execute(&mut db)
+        .await
+        .unwrap();
+        verify_source_integrity(&mut db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuses_to_skip_0046_monitor_settings_conversion() {
+        for version in [44, 45] {
+            let mut db = historical_source(version).await;
+            verify_source_integrity(&mut db).await.unwrap(); // No monitor to convert.
+            add_monitors(&mut db).await;
+            let error = verify_source_integrity(&mut db).await.unwrap_err();
+            for detail in ["0046", "Back up SQLite", "upgrade a copy"] {
+                assert!(error.contains(detail), "{error}");
+            }
+            assert!(error.chars().count() <= 200, "{error}");
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspace_settings")
+                .fetch_one(&mut db)
+                .await
+                .unwrap();
+            assert_eq!(count, 0, "preflight must not upgrade the source");
+            // A normal upgrade takes the lowest provider id, not its sibling's 90s.
+            crate::MIGRATIONS.run(&mut db).await.unwrap();
+            let interval: String = sqlx::query_scalar(
+                "SELECT value FROM workspace_settings WHERE key = 'provider_monitor_interval_seconds'",
+            )
+            .fetch_one(&mut db)
+            .await
+            .unwrap();
+            assert_eq!(interval, "20");
+            verify_source_integrity(&mut db).await.unwrap();
+        }
+    }
+}
+
+#[test]
+fn migration_preflight_supports_non_nullable_legacy_defaults() {
+    // The INSERT omits these columns to use PostgreSQL's defaults, not NULL.
+    for (table, column) in [
+        ("requests", "backfill_hold"),
+        ("requests", "origin_site"),
+        ("site_replication", "backfill_through"),
+        ("site_replication", "backfill_count"),
+    ] {
+        check_legacy_omission(table, column).unwrap();
+    }
+}
+
+#[test]
+fn migration_preflight_accepts_only_known_legacy_omissions() {
+    for (table, column) in [
+        ("client_keys", "client_key_nonce"),
+        ("client_keys", "client_key_ciphertext"),
+        ("requests", "priced"),
+        ("client_keys", "deleting_at"),
+        ("providers", "deleting_at"),
+        ("requests", "privacy"),
+        ("requests", "reasoning_effort"),
+    ] {
+        check_legacy_omission(table, column).unwrap();
+    }
+    for (table, column) in [
+        ("requests", "deleting_at"),
+        ("providers", "backfill_hold"),
+        ("requests", "id"),
+        ("requests", "unknown_column"),
+        ("mcp_audit", "client_key_id"),
+    ] {
+        let error = check_legacy_omission(table, column).unwrap_err();
+        assert!(error.contains(table) && error.contains(column));
+        assert!(error.contains("upgrade a copy"));
+    }
+}
+
+#[tokio::test]
+async fn migration_preflight_copy_omits_missing_columns_and_preserves_present_values() {
+    use sqlx::Connection;
+
+    crate::database::install_drivers();
+    let mut source = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    let pool = sqlx::any::AnyPoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let target = crate::database::DatabasePool::new(pool, DatabaseKind::Sqlite);
+    // Exercise the actual INSERT with a synthetic subset of PostgreSQL's
+    // defaults on in-memory SQLite. A present column must not be discarded.
+    sqlx::query("CREATE TABLE requests (id TEXT PRIMARY KEY, origin_site TEXT NOT NULL)")
+        .execute(&mut source)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO requests VALUES ('legacy', 'replica')")
+        .execute(&mut source)
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE requests (id TEXT PRIMARY KEY, origin_site TEXT NOT NULL DEFAULT '', \
+         backfill_hold INTEGER NOT NULL DEFAULT 0, privacy TEXT)",
+    )
+    .execute(&target)
+    .await
+    .unwrap();
+    let columns = read_source_columns(&mut source, "requests").await.unwrap();
+    let mut tx = target.begin().await.unwrap();
+    let copied = copy_table(&mut source, "requests", &columns, &mut tx)
+        .await
+        .unwrap();
+    assert_eq!(copied, 1);
+    let row = sqlx::query("SELECT origin_site, backfill_hold, privacy FROM requests")
+        .fetch_one(&mut tx)
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>(0), "replica");
+    assert_eq!(row.get::<i64, _>(1), 0);
+    assert_eq!(row.get::<Option<String>, _>(2), None);
 }
 
 /// `format_type` appends modifiers (`character varying(255)`); compare the

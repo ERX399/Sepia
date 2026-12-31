@@ -29,7 +29,6 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::{
     database::DatabaseKind,
@@ -787,38 +786,7 @@ async fn precheck_source(state: &AppState, source: &DatabaseConfig) -> Result<()
     if !path.is_file() {
         return Err("source database file is unavailable".into());
     }
-    crate::database_migration::verify_source_key(&path, &state.keys)
-        .await
-        .map_err(|_| "master key cannot decrypt the source database credentials".to_string())?;
-    let options = SqliteConnectOptions::new()
-        .filename(&path)
-        .read_only(true)
-        .create_if_missing(false);
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(options)
-        .await
-        .map_err(|_| "source database could not be opened".to_string())?;
-    let result = async {
-        let integrity: Vec<String> = sqlx::query_scalar("PRAGMA integrity_check")
-            .fetch_all(&pool)
-            .await
-            .map_err(|_| "source database integrity check failed".to_string())?;
-        if integrity.len() != 1 || !integrity[0].eq_ignore_ascii_case("ok") {
-            return Err("source database integrity check failed".to_string());
-        }
-        let violations = sqlx::query("PRAGMA foreign_key_check")
-            .fetch_all(&pool)
-            .await
-            .map_err(|_| "source database foreign-key check failed".to_string())?;
-        if !violations.is_empty() {
-            return Err("source database foreign-key check failed".into());
-        }
-        Ok(())
-    }
-    .await;
-    pool.close().await;
-    result
+    crate::database_migration::verify_source_key(&path, &state.keys).await
 }
 
 /// Filesystem path of the current SQLite source. The UI gate only allows a
@@ -987,6 +955,27 @@ mod tests {
             kind,
             url: url.into(),
         }
+    }
+
+    #[tokio::test]
+    async fn migration_preflight_rejects_unknown_columns_without_echoing_source_text() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.db");
+        let store = crate::Store::connect(&path).await.unwrap();
+        let mut state = AppState::for_testing(store).await;
+        state.data_directory = directory.path().to_owned();
+        state.store.verify_keystore(&state.keys).await.unwrap();
+        let source = config(DatabaseKind::Sqlite, "sqlite://source.db");
+        precheck_source(&state, &source).await.unwrap();
+
+        sqlx::query("ALTER TABLE meta ADD COLUMN arbitrary_source_label TEXT")
+            .execute(&state.store.pool)
+            .await
+            .unwrap();
+        let error = precheck_source(&state, &source).await.unwrap_err();
+        assert!(error.contains("meta") && error.contains("upgrade a copy"));
+        assert!(!error.contains("arbitrary_source_label"));
+        assert_eq!(sanitized_text(&error), error);
     }
 
     #[test]
