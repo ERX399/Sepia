@@ -139,6 +139,45 @@ async fn mcp_server_enabled_setting_round_trips_and_defaults_on() {
     );
 }
 
+#[test]
+fn mcp_audit_masks_privacy_and_rewrite_values_before_truncating() {
+    use serde_json::json;
+    let args = json!({
+        "id": 7,
+        "nested": [{"access_token":"fixture-token", "PaSsWoRd":"fixture-password"}],
+        "privacy_allowlist": ["fixture-allow"],
+        "privacy_custom_rules": [{"kind":"account", "pattern":"fixture-pattern"}],
+        "rewrite": {
+            "headers": [{"name":"x-demo", "value":"fixture-header"}],
+            "param_defaults": [{"field":"meta", "value":{"nested":["fixture-".repeat(200)]}}],
+            "param_replace": [{"field":"model", "pattern":"fixture-match", "replacement":"fixture-param"}],
+            "prompt_replace": [{"pattern":"fixture-prompt", "replacement":"fixture-text"}]
+        }
+    });
+    let summary = sepia_gateway::mcp::args_summary(&args);
+    assert!(!summary.contains("fixture-"));
+    let masked: serde_json::Value = serde_json::from_str(&summary).unwrap();
+    assert_eq!(masked["id"], 7);
+    assert_eq!(masked["nested"][0]["access_token"], "***");
+    assert_eq!(masked["nested"][0]["PaSsWoRd"], "***");
+    assert_eq!(masked["privacy_allowlist"], "***");
+    assert_eq!(masked["privacy_custom_rules"], "***");
+    assert_eq!(masked["rewrite"]["headers"][0]["name"], "x-demo");
+    assert_eq!(masked["rewrite"]["headers"][0]["value"], "***");
+    for name in ["param_defaults", "param_replace", "prompt_replace"] {
+        assert_eq!(masked["rewrite"][name], "***");
+    }
+    // Rejected inputs are audited too, even when the rule shape is invalid.
+    for args in [
+        json!({"rewrite":"fixture-invalid"}),
+        json!({"rewrite":{"headers":{"value":"fixture-header"}}}),
+        json!({"headers":[{"name":"x-demo", "value":"x", "extra":{"token":"fixture-token"}}]}),
+        json!({"nested":[{"PRIVACY_ALLOWLIST":"fixture-literal", "rewrite":{"Param_Replace":"fixture-invalid"}}]}),
+    ] {
+        assert!(!sepia_gateway::mcp::args_summary(&args).contains("fixture-"));
+    }
+}
+
 #[tokio::test]
 async fn mcp_audit_records_and_prunes_with_retention() {
     use sepia_gateway::observability::McpCall;
@@ -861,6 +900,335 @@ async fn mcp_http_honours_the_key_ip_whitelist() {
 }
 
 #[tokio::test]
+async fn mcp_audit_persists_only_masked_config_even_for_validation_errors() {
+    use serde_json::json;
+    let mut gateway = McpGateway::start().await;
+    let writer = gateway
+        .store
+        .create_client_key_with_mcp(key_input("writer"), Some(true), Some(true))
+        .await
+        .unwrap();
+    gateway.handshake(&writer.plaintext).await;
+    let saved = gateway
+        .call(
+            &writer.plaintext,
+            "set_settings",
+            json!({
+                "privacy_allowlist":["fixture-allow"],
+                "privacy_custom_rules":[{"kind":"account", "pattern":"fixture-pattern"}]
+            }),
+        )
+        .await;
+    assert_eq!(saved["result"]["isError"], false);
+    let rejected = gateway
+        .call(
+            &writer.plaintext,
+            "set_settings",
+            json!({"privacy_allowlist":["fixture-invalid/cidr"]}),
+        )
+        .await;
+    assert_eq!(rejected["result"]["isError"], true);
+    let provider = gateway
+        .store
+        .create_provider_without_keys(sepia_gateway::NewProvider {
+            name: "demo".into(),
+            protocol: sepia_gateway::ProviderProtocol::OpenAI,
+            endpoint: "http://127.0.0.1:9/v1".into(),
+            models: vec!["m".into()],
+            plugin_id: None,
+            mode: "single".into(),
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let rewritten = gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            json!({"id":provider.id, "rewrite": {
+                "param_defaults":[{"field":"meta", "value":{"nested":"fixture-default"}}],
+                "param_replace":[{"field":"model", "pattern":"m", "replacement":"fixture-param"}],
+                "prompt_replace":[{"pattern":"fixture-match", "replacement":"fixture-prompt"}]
+            }}),
+        )
+        .await;
+    assert_eq!(rewritten["result"]["isError"], false);
+    let bad_rule = gateway
+        .call(
+            &writer.plaintext,
+            "update_provider",
+            json!({"id":provider.id, "rewrite": {
+                "prompt_replace":[{"pattern":"fixture-regex(", "replacement":"fixture-replacement"}]
+            }}),
+        )
+        .await;
+    assert_eq!(bad_rule["result"]["isError"], true);
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+    gateway.handshake(&reader.plaintext).await;
+    let denied = gateway
+        .call(
+            &reader.plaintext,
+            "set_settings",
+            json!({"privacy_allowlist":["fixture-denied"]}),
+        )
+        .await;
+    assert_eq!(denied["result"]["isError"], true);
+    let db = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        gateway._directory.path().join("mcp-http.db").display()
+    ))
+    .await
+    .unwrap();
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT args_summary, error FROM mcp_audit ORDER BY id")
+            .fetch_all(&db)
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 5);
+    assert!(rows[0].1.is_none());
+    assert!(rows[1].1.as_ref().unwrap().contains("invalid CIDR"));
+    assert!(rows[2].1.is_none());
+    assert!(rows[3].1.is_some());
+    assert!(rows[4].1.as_ref().unwrap().contains("read-only"));
+    assert!(rows[0].0.contains("privacy_allowlist"));
+    assert!(rows[2].0.contains("param_defaults"));
+    assert!(!rejected.to_string().contains("fixture-"));
+    assert!(!bad_rule.to_string().contains("fixture-"));
+    for (summary, error) in rows {
+        assert!(!summary.contains("fixture-"));
+        assert!(!error.unwrap_or_default().contains("fixture-"));
+    }
+    let audit = gateway
+        .call(&reader.plaintext, "list_audit", json!({}))
+        .await;
+    assert_eq!(tool_payload(&audit)["audit"].as_array().unwrap().len(), 5);
+    assert!(!audit.to_string().contains("fixture-"));
+    let listed = gateway
+        .call(&reader.plaintext, "list_providers", json!({}))
+        .await;
+    assert_eq!(tool_payload(&listed)["providers"][0]["id"], provider.id);
+    assert!(!listed.to_string().contains("fixture-"));
+}
+
+#[tokio::test]
+async fn mcp_audit_remasks_historical_summaries_including_truncated_rows() {
+    use serde_json::json;
+    let mut gateway = McpGateway::start().await;
+    let reader = gateway
+        .store
+        .create_client_key_with_mcp(key_input("reader"), Some(true), None)
+        .await
+        .unwrap();
+    for (tool, summary, error) in [
+        (
+            "set_settings",
+            r#"{"privacy_allowlist":["fixture-history"],"max_attempts":3}"#,
+            "invalid CIDR in privacy_allowlist: fixture-invalid/cidr",
+        ),
+        (
+            "update_route",
+            r#"{"rewrite":{"prompt_replace":[{"pattern":"fixture-truncated…"#,
+            "prompt pattern: invalid regex: regex parse error:\n    fixture-regex(",
+        ),
+    ] {
+        gateway
+            .store
+            .record_mcp_call(sepia_gateway::observability::McpCall {
+                client_key_id: None,
+                key_name: "writer",
+                tool,
+                write: true,
+                ok: false,
+                error: Some(error),
+                args_summary: summary,
+                client_ip: None,
+            })
+            .await
+            .unwrap();
+    }
+    gateway.handshake(&reader.plaintext).await;
+    let response = gateway
+        .call(&reader.plaintext, "list_audit", json!({}))
+        .await;
+    let payload = tool_payload(&response);
+    let rows = payload["audit"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["tool"], "update_route");
+    assert!(!response.to_string().contains("fixture-"));
+    let summary: serde_json::Value =
+        serde_json::from_str(rows[1]["args_summary"].as_str().unwrap()).unwrap();
+    assert_eq!(summary["max_attempts"], 3);
+    assert_eq!(summary["privacy_allowlist"], "***");
+    let page = gateway
+        .store
+        .mcp_audit_page(1, 10, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(page.items.len(), 3);
+    assert!(!serde_json::to_string(&page).unwrap().contains("fixture-"));
+}
+
+#[tokio::test]
+async fn mcp_projection_limits_settings_for_both_grants() {
+    use serde_json::json;
+    let mut gateway = McpGateway::start().await;
+    for (key, value) in [
+        ("max_attempts", json!(3)),
+        ("sing_box_path", json!("fixture-executable")),
+        ("require_totp_for_key_copy", json!(true)),
+        ("mcp_server_enabled", json!(true)),
+        ("inbound_max_connections", json!(128)),
+        ("privacy_allowlist", json!(["fixture-allow"])),
+        (
+            "privacy_custom_rules",
+            json!([{"kind":"account", "pattern":"fixture-pattern"}]),
+        ),
+    ] {
+        gateway.store.set_setting(key, &value).await.unwrap();
+    }
+    for (name, write) in [("reader", false), ("writer", true)] {
+        let key = gateway
+            .store
+            .create_client_key_with_mcp(key_input(name), Some(true), Some(write))
+            .await
+            .unwrap();
+        gateway.handshake(&key.plaintext).await;
+        let response = gateway
+            .call(&key.plaintext, "get_settings", json!({}))
+            .await;
+        let settings = &tool_payload(&response)["settings"];
+        assert_eq!(settings["max_attempts"], 3);
+        for field in [
+            "sing_box_path",
+            "require_totp_for_key_copy",
+            "mcp_server_enabled",
+            "inbound_max_connections",
+            "privacy_allowlist",
+            "privacy_custom_rules",
+        ] {
+            assert!(settings.get(field).is_none(), "{name} saw {field}");
+        }
+        assert!(!response.to_string().contains("fixture-"));
+    }
+}
+
+#[tokio::test]
+async fn mcp_projection_keeps_key_and_pool_inventory_without_other_keys_policies_or_nodes() {
+    use serde_json::json;
+    let mut gateway = McpGateway::start().await;
+    let other = gateway
+        .store
+        .create_client_key(key_input("other"))
+        .await
+        .unwrap();
+    gateway
+        .store
+        .set_client_policy(
+            other.id,
+            &sepia_gateway::policy::ClientPolicy {
+                ip_whitelist: vec!["192.0.2.0/24".into()],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pool = gateway
+        .store
+        .create_proxy_pool("egress", 3, 60)
+        .await
+        .unwrap();
+    for (name, write) in [("reader", false), ("writer", true)] {
+        let key = gateway
+            .store
+            .create_client_key_with_mcp(key_input(name), Some(true), Some(write))
+            .await
+            .unwrap();
+        gateway.handshake(&key.plaintext).await;
+        let response = gateway
+            .call(&key.plaintext, "list_client_keys", json!({}))
+            .await;
+        let payload = tool_payload(&response);
+        let keys = payload["keys"].as_array().unwrap();
+        let row = keys.iter().find(|row| row["id"] == other.id).unwrap();
+        assert_eq!(row["name"], "other");
+        assert_eq!(
+            row,
+            &json!({"id": other.id, "name": "other", "enabled": true})
+        );
+        assert!(row.get("ip_whitelist").is_none());
+        assert!(row.get("token_hint").is_none());
+        assert!(row.get("models").is_none());
+        assert!(!response.to_string().contains("192.0.2.0/24"));
+        let response = gateway
+            .call(&key.plaintext, "list_proxy_pools", json!({}))
+            .await;
+        let payload = tool_payload(&response);
+        let row = &payload["pools"][0];
+        assert_eq!(row["pool"]["id"], pool.id);
+        for field in ["entries", "health", "subscriptions"] {
+            assert!(row.get(field).is_none());
+        }
+        assert!(payload["tunnel"].get("binary_path").is_none());
+        assert!(payload["tunnel"].get("error").is_none());
+    }
+}
+
+#[tokio::test]
+async fn mcp_projection_reports_plugin_presence_without_values() {
+    use serde_json::json;
+    let mut gateway = McpGateway::start().await;
+    let plugin = sepia_gateway::store::PluginRecord {
+        id: "demo".into(),
+        name: "Demo".into(),
+        version: "1.0.0".into(),
+        enabled: false,
+        status: "disabled".into(),
+        manifest: serde_json::from_value(json!({
+            "id":"demo", "name":"Demo", "version":"1.0.0",
+            "http_origins":["https://fixture-origin.invalid"],
+            "config_schema":{"properties":{"mode":{"type":"string", "default":"fixture-default"}}}
+        }))
+        .unwrap(),
+        config: json!({}),
+        wasm: vec![],
+        ui_bundle: json!({}),
+        sha256: "demo".into(),
+        installed_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    };
+    gateway.store.insert_plugin(&plugin, false).await.unwrap();
+    for (name, write) in [("reader", false), ("writer", true)] {
+        let key = gateway
+            .store
+            .create_client_key_with_mcp(key_input(name), Some(true), Some(write))
+            .await
+            .unwrap();
+        gateway.handshake(&key.plaintext).await;
+        for (present, config) in [(true, json!({"mode":"fixture-value"})), (false, json!({}))] {
+            gateway
+                .store
+                .set_plugin_config("demo", &config)
+                .await
+                .unwrap();
+            let response = gateway
+                .call(&key.plaintext, "list_plugins", json!({}))
+                .await;
+            let row = &tool_payload(&response)["plugins"][0];
+            assert_eq!(row["config_present"], present);
+            assert_eq!(row["config"], json!({}));
+            assert_eq!(row["config_schema"]["properties"]["mode"]["type"], "string");
+            assert!(row.get("http_origins").is_none());
+            assert!(!response.to_string().contains("fixture-"));
+            assert_eq!(row["config_redacted"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn mcp_http_read_only_keys_never_see_or_run_write_tools() {
     let mut gateway = McpGateway::start().await;
     let reader = gateway
@@ -1304,6 +1672,11 @@ async fn mcp_tool_schemas_stay_plain_and_fully_described() {
         .find_map(|message| message["result"]["tools"].as_array())
         .expect("no tools listed");
     assert_eq!(tools.len(), 44);
+    let plugins = tools.iter().find(|t| t["name"] == "list_plugins").unwrap();
+    let description = plugins["description"].as_str().unwrap();
+    assert!(!description.contains("current config"));
+    assert!(description.contains("config_present"));
+    assert!(description.contains("config_redacted"));
     fn check(value: &serde_json::Value, path: &str, tool: &str) {
         match value {
             serde_json::Value::Object(map) => {
@@ -1973,6 +2346,11 @@ async fn mcp_extended_tools_share_the_console_contracts() {
         .unwrap()
         .clone();
     assert_eq!(row["headers"][0]["value"], "[redacted]");
+    assert_eq!(row["param_defaults"], serde_json::Value::Null);
+    assert_eq!(
+        row["rewrite_redacted"],
+        serde_json::json!(["param_defaults"])
+    );
     let echoed = gateway
         .call(
             &writer.plaintext,
@@ -2082,6 +2460,41 @@ async fn mcp_extended_tools_share_the_console_contracts() {
         tool_payload(&flagged)["prompt_replace"][0]["replacement"],
         "globex"
     );
+    let listed = gateway
+        .call(&writer.plaintext, "list_routes", serde_json::json!({}))
+        .await;
+    let listed = tool_payload(&listed);
+    assert_eq!(listed["routes"][0]["id"], route_id);
+    assert_eq!(
+        listed["routes"][0]["prompt_replace"],
+        serde_json::Value::Null
+    );
+    let changed = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id": route_id, "description": "demo", "rewrite": {
+                "prompt_replace": listed["routes"][0]["prompt_replace"],
+                "param_defaults":[{"field":"demo", "value":"updated"}],
+                "headers":[{"name":"x-demo", "value":"fixture-header"}]
+            }}),
+        )
+        .await;
+    assert_eq!(changed["result"]["isError"], false);
+    assert!(!changed.to_string().contains("globex"));
+    assert!(!changed.to_string().contains("fixture-"));
+    assert_eq!(tool_payload(&changed)["headers"][0]["value"], "[redacted]");
+    let cleared = gateway
+        .call(
+            &writer.plaintext,
+            "update_route",
+            serde_json::json!({"id":route_id, "rewrite":{"headers":[], "param_defaults":[]}}),
+        )
+        .await;
+    assert_eq!(cleared["result"]["isError"], false);
+    assert!(!cleared.to_string().contains("globex"));
+    let audit = gateway.store.mcp_audit(20).await.unwrap();
+    assert!(audit.iter().all(|row| !row.args_summary.contains("globex")));
     let rejected = gateway
         .call(
             &writer.plaintext,

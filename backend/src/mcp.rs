@@ -372,7 +372,8 @@ impl McpServer {
             Some(entry) => {
                 (entry.handler)(self.state.clone(), Args(arguments), caller.clone()).await
             }
-        };
+        }
+        .map_err(redact_config_error);
         let caller_ip = caller.ip.to_string();
         // Auditing is best-effort: a failed audit write must not hide a real
         // tool outcome, but it is logged so the gap is visible.
@@ -554,8 +555,28 @@ fn provider_json(provider: &crate::Provider, mode: &str) -> Value {
     })
 }
 
-fn route_json(route: &crate::Route) -> Value {
-    json!({
+const REWRITE_LISTS: [&str; 3] = ["param_defaults", "param_replace", "prompt_replace"];
+
+/// Never disclose a stored default, pattern or replacement. An update can
+/// acknowledge the exact list the caller just supplied, not another list read
+/// back after the commit. Null (unlike []) keeps the list on a partial edit.
+fn redact_rewrite_lists(row: &mut Value, submitted: Option<&Value>) {
+    let mut hidden = Vec::new();
+    for field in REWRITE_LISTS {
+        if row[field].as_array().is_some_and(|rules| !rules.is_empty())
+            && submitted.and_then(|rules| rules.get(field)) != Some(&row[field])
+        {
+            row[field] = Value::Null;
+            hidden.push(field);
+        }
+    }
+    if !hidden.is_empty() {
+        row["rewrite_redacted"] = json!(hidden);
+    }
+}
+
+fn route_json(route: &crate::Route, submitted: Option<&Value>) -> Value {
+    let mut row = json!({
         "id": route.id,
         "slug": route.slug,
         "name": route.name,
@@ -572,7 +593,9 @@ fn route_json(route: &crate::Route) -> Value {
         "param_replace": route.rewrite.param_replace,
         "prompt_replace": route.rewrite.prompt_replace,
         "param_defaults": route.rewrite.param_defaults,
-    })
+    });
+    redact_rewrite_lists(&mut row, submitted);
+    row
 }
 
 /// Every candidate names a provider that serves its model, as the console's
@@ -943,7 +966,7 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "list_providers",
             false,
-            "List configured providers with protocol, address, channel mode, group, enabled state, model list, upstream key count, proxy-pool binding, rewrite rules, address list (unified channels) and per-key model scopes. Never returns key material.",
+            "List configured providers with protocol, address, channel mode, group, enabled state, model list, upstream key count, proxy-pool binding, address list (unified channels) and per-key model scopes. Header values are masked; rewrite_redacted names non-empty rule lists returned as null. Never returns key material.",
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
                 let providers = state.store.providers().await?;
@@ -966,6 +989,7 @@ fn definitions() -> Vec<McpTool> {
                     row["param_replace"] = json!(provider.rewrite.param_replace);
                     row["prompt_replace"] = json!(provider.rewrite.prompt_replace);
                     row["param_defaults"] = json!(provider.rewrite.param_defaults);
+                    redact_rewrite_lists(&mut row, None);
                     row["keys"] = json!(keys.iter().map(|key| json!({"id": key.id, "models": key.models, "endpoint_id": key.endpoint_id})).collect::<Vec<_>>());
                     row["endpoints"] = json!(
                         endpoints
@@ -983,11 +1007,13 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "list_routes",
             false,
-            "List smart routes with ordered candidates ([provider_id, model]), strategy, weights, match patterns and enabled state.",
+            "List smart routes with ordered candidates ([provider_id, model]), strategy, weights, match patterns and enabled state. Header values are masked; rewrite_redacted names non-empty rule lists returned as null.",
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
                 let routes = state.store.routes().await?;
-                Ok(json!({"routes": routes.iter().map(route_json).collect::<Vec<_>>()}))
+                Ok(
+                    json!({"routes": routes.iter().map(|route| route_json(route, None)).collect::<Vec<_>>()}),
+                )
             }),
         ),
         tool(
@@ -1155,10 +1181,15 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "list_client_keys",
             false,
-            "Client API keys with metadata, limits, expiry, enabled state, MCP grants, the masked token hint and policy (model scope, model groups, IP whitelist, per-model quotas, allowed groups, excluded providers). Includes disabled keys. Never returns key material: token_hint is an irreversible display mask, not the plaintext.",
+            "Gateway-wide client key inventory (id, name and enabled state, including disabled keys). Only the calling key includes its own limits, expiry, MCP grants, masked token hint and policy. Never returns key material.",
             schema(json!({}), &[]),
-            handler(|state, _args, _caller| async move {
-                let keys = crate::admin::client_keys_value(&state).await?;
+            handler(|state, _args, caller| async move {
+                let mut keys = crate::admin::client_keys_value(&state).await?;
+                for key in &mut keys {
+                    if key["id"].as_i64() != Some(caller.key.id) {
+                        *key = json!({"id": key["id"], "name": key["name"], "enabled": key["enabled"]});
+                    }
+                }
                 Ok(json!({"keys": keys}))
             }),
         ),
@@ -1263,43 +1294,46 @@ fn definitions() -> Vec<McpTool> {
         tool(
             "list_plugins",
             false,
-            "Installed WASM plugins: id, name, version, enabled state, runtime status, manifest events/permissions/priority, config schema and current config, sandboxed-UI presence, package SHA256 and timestamps. Never exposes wasm bytes, UI assets or plugin secrets.",
+            "Installed WASM plugin metadata, status and config schema without defaults. config_redacted is always true: config is a placeholder {}. Use config_present to tell whether a non-empty configuration is stored. Never exposes wasm bytes, UI assets or plugin secrets.",
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
-                let plugins = crate::admin::plugin_list_value(&state, false).await?;
+                let mut plugins = crate::admin::plugin_list_value(&state, false).await?;
+                for plugin in &mut plugins {
+                    plugin["config_redacted"] = Value::Bool(true);
+                }
                 Ok(json!({"plugins": plugins}))
             }),
         ),
         tool(
             "get_settings",
             false,
-            "Gateway workspace settings as stored (the server-side fields the Settings page shows): runtime retry/timeout budgets, body logging and retention, workspace name and gateway address, normalization rules, AI-pool/proxy/MCP switches. Browser-local preferences (language, theme, layout) are not gateway state and never appear here.",
+            "Stored settings managed by set_settings and set_normalize_rules, excluding privacy_allowlist and privacy_custom_rules. Console-only settings are not returned.",
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
-                let settings = state.store.settings().await?;
+                let mut settings = state.store.settings().await?;
+                settings.retain(|key, _| {
+                    crate::normalize::is_normalize_key(key)
+                        || (!sensitive_setting(key)
+                            && WRITABLE_SETTINGS.iter().any(|(name, _, _)| name == key))
+                });
                 Ok(json!({"settings": settings}))
             }),
         ),
         tool(
             "list_proxy_pools",
             false,
-            "Outbound proxy pools with their entries, passive per-entry health (consecutive failures, cooldown, last error/latency) and subscription feeds (masked URL only — the full URL embeds account tokens and never leaves the gateway). Entry credentials are presence-only (has_secret); tunnel entries show their loopback SOCKS inlet port. Includes the sing-box sidecar status.",
+            "Outbound proxy pool inventory and aggregate tunnel status. Node details, per-entry health, subscriptions, local paths and diagnostics are console-only.",
             schema(json!({}), &[]),
             handler(|state, _args, _caller| async move {
                 let pools = state.store.proxy_pools().await?;
-                let mut rows = Vec::new();
-                for pool in pools {
-                    let entries = state.store.proxy_entries(pool.id).await?;
-                    let health = state.store.proxy_health(pool.id).await?;
-                    let subscriptions = state.store.proxy_subscriptions(pool.id).await?;
-                    rows.push(json!({
-                        "pool": pool,
-                        "entries": entries,
-                        "health": health,
-                        "subscriptions": subscriptions,
-                    }));
-                }
-                Ok(json!({"pools": rows, "tunnel": state.tunnels.status()}))
+                let rows = pools
+                    .into_iter()
+                    .map(|pool| json!({"pool": pool}))
+                    .collect::<Vec<_>>();
+                let tunnel = state.tunnels.status();
+                Ok(json!({"pools": rows, "tunnel": {
+                    "state": tunnel.state, "entries": tunnel.entries, "ready": tunnel.ready
+                }}))
             }),
         ),
         tool(
@@ -1566,7 +1600,7 @@ fn definitions() -> Vec<McpTool> {
                     .route_by_id(route.id)
                     .await?
                     .ok_or("route not saved")?;
-                Ok(route_json(&route))
+                Ok(route_json(&route, None))
             }),
         ),
         tool(
@@ -1648,7 +1682,7 @@ fn definitions() -> Vec<McpTool> {
                     .route_by_id(id)
                     .await?
                     .ok_or("route not found")?;
-                Ok(route_json(&route))
+                Ok(route_json(&route, args.0.get("rewrite")))
             }),
         ),
         tool(
@@ -2165,6 +2199,36 @@ fn definitions() -> Vec<McpTool> {
     ]
 }
 
+fn sensitive_setting(key: &str) -> bool {
+    matches!(key, "privacy_allowlist" | "privacy_custom_rules")
+}
+
+/// CIDR and regex validators can include the rejected literal in their
+/// diagnostics. Keep the reason, not the input, in tool errors and audit rows.
+pub(crate) fn redact_config_error(message: String) -> String {
+    if message.starts_with("invalid CIDR in privacy_allowlist:") {
+        "invalid CIDR in privacy_allowlist".into()
+    } else if message.starts_with("privacy_custom_rules[") && message.contains(": invalid pattern:")
+    {
+        "privacy_custom_rules must have valid regex patterns".into()
+    } else if message.starts_with("prompt pattern: invalid regex:")
+        || (message.starts_with("parameter '") && message.contains("': invalid regex:"))
+    {
+        "invalid regex in rewrite".into()
+    } else {
+        message
+    }
+}
+
+/// Older rows predate the current masks. A truncated summary cannot be
+/// reliably parsed into fields, so never fall back to displaying it verbatim.
+pub(crate) fn redact_stored_summary(summary: &str) -> String {
+    match serde_json::from_str::<Value>(summary) {
+        Ok(args @ Value::Object(_)) => args_summary(&args),
+        _ => "***".into(),
+    }
+}
+
 /// Masked, bounded argument summary stored with every audit row.
 pub fn args_summary(arguments: &Value) -> String {
     let mut masked = arguments.clone();
@@ -2186,9 +2250,14 @@ fn mask_secrets(value: &mut Value) {
         Value::Object(map) => {
             for (key, entry) in map.iter_mut() {
                 let lowered = key.to_ascii_lowercase();
-                if ["secret", "token", "key", "password", "authorization"]
-                    .iter()
-                    .any(|needle| lowered.contains(needle))
+                // Mask entire rule lists, including arbitrary JSON defaults
+                // and invalid input: even a rejected call is audited.
+                if sensitive_setting(&lowered)
+                    || REWRITE_LISTS.contains(&lowered.as_str())
+                    || (lowered == "rewrite" && !entry.is_object())
+                    || ["secret", "token", "key", "password", "authorization"]
+                        .iter()
+                        .any(|needle| lowered.contains(needle))
                 {
                     *entry = json!("***");
                 } else if lowered == "headers" {
@@ -2206,17 +2275,18 @@ fn mask_secrets(value: &mut Value) {
     }
 }
 
-/// Replaces the `value` of every rewrite header rule with the mask.
+/// Only header names are useful here; malformed rules may also contain
+/// nested values that did not pass the tool's input validation.
 fn mask_header_values(headers: &mut Value) {
     let Value::Array(rules) = headers else {
+        *headers = json!("***");
         return;
     };
     for rule in rules {
-        if let Value::Object(rule) = rule
-            && rule.contains_key("value")
-        {
-            rule.insert("value".into(), json!("***"));
-        }
+        *rule = match rule.get("name").and_then(Value::as_str) {
+            Some(name) => json!({"name": name, "value": "***"}),
+            None => json!("***"),
+        };
     }
 }
 
