@@ -1227,7 +1227,11 @@ mod tests {
         assert!(error.starts_with("sing-box config"));
         assert!(!path.with_extension("json.tmp").exists());
         assert!(path.symlink_metadata().unwrap().is_file());
-        assert_eq!(std::fs::read(path).unwrap(), b"previous");
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            b"previous",
+            "failed supervisor write must retain the previous config"
+        );
     }
 
     #[cfg(target_os = "linux")]
