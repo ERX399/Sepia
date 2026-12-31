@@ -159,6 +159,9 @@ export type RequestRecord = {
   cacheWriteTokens: number
   reasoningTokens: number
   protocol: string
+  /** Wire id of the upstream protocol leg that actually served the request;
+   *  null when no attempt succeeded or the row predates the record. */
+  servedProtocol: string | null
   hasBody: boolean
   errors: string[]
 }
@@ -168,6 +171,9 @@ export type AttemptRecord = {
   providerId: number | null
   providerKeyId: number | null
   model: string
+  /** Wire id of the upstream protocol leg this attempt used; null on rows
+   *  recorded before the gateway stored it. */
+  protocol: string | null
   status: string
   error: string | null
   inputTokens: number

@@ -575,6 +575,10 @@ pub struct StreamContext {
     pub provider_id: i64,
     pub provider_key_id: i64,
     pub model: String,
+    /// The upstream protocol leg this stream reads; recorded on the attempt
+    /// row when the streaming placeholder insert failed and the legacy
+    /// single-insert path runs instead.
+    pub protocol: Protocol,
     pub pricing: crate::quota::ModelPricing,
     pub guard: crate::lifecycle::RequestGuard,
     pub started: Instant,
@@ -1134,7 +1138,7 @@ pub(crate) fn stream_response(
         let attempt_latency = context.started.elapsed().as_millis() as i64;
         match context.attempt_id {
             Some(attempt_id) => { let _ = context.store.conclude_attempt(attempt_id, status, attempt_error.as_deref(), usage.0, usage.1, attempt_latency).await; },
-            None => { let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: attempt_latency }).await; },
+            None => { let _ = context.store.record_attempt(crate::observability::NewAttempt { request_id: &context.request_id, provider_id: Some(context.provider_id), provider_key_id: Some(context.provider_key_id), model: &context.model, protocol: Some(context.protocol.as_str()), status, error: attempt_error.as_deref(), input_tokens: usage.0, output_tokens: usage.1, latency_ms: attempt_latency }).await; },
         }
         let mut terminal_error = None;
         let stored_response = context.response_state.as_ref().map(|(key, id)| {

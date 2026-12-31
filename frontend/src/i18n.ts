@@ -99,6 +99,8 @@ export const translations = {
   logEndpointMessages: ['Messages', 'Messages', 'Messages'],
   logEndpointResponses: ['Responses', 'Responses', 'Responses'],
   logEndpointGemini: ['Gemini', 'Gemini', 'Gemini'],
+  servedProtocol: ['Upstream protocol', '上游协议', '上流プロトコル'],
+  servedProtocolHint: ['The upstream protocol that actually served this request, after any failover.', '实际服务该请求的上游协议（故障转移后的最终结果）。', 'フェイルオーバー後に実際にこのリクエストを処理した上流プロトコル。'],
   requestBody: ['Request body', '请求正文', 'リクエスト本文'],
   responseBody: ['Response body', '响应正文', 'レスポンス本文'],
   bodiesUnavailable: ['No bodies were recorded for this request.', '此请求未记录正文。', 'このリクエストの本文は記録されていません。'],

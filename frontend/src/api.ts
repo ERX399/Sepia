@@ -20,11 +20,11 @@ export type ApiProviderMonitorCheck = { provider_id: number; checked_at: string;
 export type ApiProviderMonitorHistory = { checks: ApiProviderMonitorCheck[] }
 export type ApiProvider = { id: number; name: string; protocol: ProviderProtocol; endpoint: string; endpoint_requires_edit?: boolean; models: string[]; key_count: number; enabled: boolean; group_id: string; auto_sync_models?: boolean; model_sync_last_attempt_at?: string | null; model_sync_last_error?: string; model_sync_status?: ProviderModelSyncStatus | null; plugin_id?: string | null; proxy_pool_id?: number | null; mode?: 'single' | 'unified'; monitor?: ApiProviderMonitor; keys?: { id: number; models: string[] | null; endpoint_id?: number | null }[]; endpoints?: { id: number; endpoint: string; endpoint_requires_edit?: boolean; keys?: { id: number; models: string[] | null }[] }[] } & WireRewrite
 export type ApiRoute = { id: number; slug: string; name: string; description: string; patterns: string[]; is_default: boolean; list_members: boolean; enabled: boolean; candidates: [number, string][]; strategy?: string; weights?: number[]; max_attempts?: number | null } & WireRewrite
-export type ApiRequest = { id: string; protocol: string; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; user_agent?: string | null; reasoning_effort?: string | null; origin_site?: string; first_byte_ms?: number | null; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[]; privacy?: unknown }
+export type ApiRequest = { id: string; protocol: string; served_protocol?: string | null; model: string; requested_model?: string; route?: string; status: string; input_tokens: number; output_tokens: number; cost_micros: number; latency_ms: number; created_at: string; provider?: string; key?: string; client_ip?: string | null; user_agent?: string | null; reasoning_effort?: string | null; origin_site?: string; first_byte_ms?: number | null; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; has_body?: boolean; errors?: string[]; privacy?: unknown }
 export type ApiRequestPage = { items: ApiRequest[]; total: null; has_more: boolean; page: number; page_size: number }
 export type ApiLiveRequest = { request_id: string; input_tokens?: number; output_tokens?: number; cached_tokens?: number; cache_write_tokens?: number; reasoning_tokens?: number; output_chars?: number }
 export type ApiLiveRequests = { requests: ApiLiveRequest[] }
-export type ApiAttempt = { id: number; request_id: string; provider_id: number | null; provider_key_id: number | null; model: string; status: string; error: string | null; input_tokens: number; output_tokens: number; latency_ms: number; created_at: string }
+export type ApiAttempt = { id: number; request_id: string; provider_id: number | null; provider_key_id: number | null; model: string; protocol?: string | null; status: string; error: string | null; input_tokens: number; output_tokens: number; latency_ms: number; created_at: string }
 export type ApiClientKey = { id: number; name: string; token_hint?: string | null; copyable?: boolean; models: string[]; token_limit: number; max_amount_micros: number; rpm: number; tpm: number; expires_at: string | null; enabled: boolean; mcp_enabled?: boolean; mcp_write?: boolean; model_groups?: number[]; ip_whitelist?: string[]; model_quotas?: Record<string, { rpm: number; tpm: number }>; allowed_groups?: string[]; excluded_providers?: number[] }
 export type ApiGroup = { id: string; name: string; description: string }
 export type ApiModelGroup = { id: number; name: string; description: string; members: string[]; created_at: string; updated_at: string }
@@ -287,12 +287,13 @@ export function mapRequest(request: ApiRequest): RequestRecord {
     cacheWriteTokens: request.cache_write_tokens ?? 0,
     reasoningTokens: request.reasoning_tokens ?? 0,
     protocol: request.protocol,
+    servedProtocol: request.served_protocol ?? null,
     hasBody: request.has_body === true,
     errors: request.errors ?? [],
   }
 }
 export function mapAttempt(attempt: ApiAttempt): AttemptRecord {
-  return { id: attempt.id, requestId: attempt.request_id, providerId: attempt.provider_id, providerKeyId: attempt.provider_key_id, model: attempt.model, status: attempt.status, error: attempt.error, inputTokens: attempt.input_tokens, outputTokens: attempt.output_tokens, latencyMs: attempt.latency_ms, createdAt: attempt.created_at }
+  return { id: attempt.id, requestId: attempt.request_id, providerId: attempt.provider_id, providerKeyId: attempt.provider_key_id, model: attempt.model, protocol: attempt.protocol ?? null, status: attempt.status, error: attempt.error, inputTokens: attempt.input_tokens, outputTokens: attempt.output_tokens, latencyMs: attempt.latency_ms, createdAt: attempt.created_at }
 }
 export type ApiPluginPreview = Pick<ApiPlugin, 'id' | 'name' | 'version' | 'sha256' | 'permissions' | 'http_origins' | 'http_origins_invalid'>
 

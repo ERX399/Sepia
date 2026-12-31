@@ -740,6 +740,11 @@ async fn requests_served_by_the_replica_are_backfilled_with_their_quota() {
     let attempts = primary.store.attempts(&served_id).await.unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].provider_id, Some(provider_id));
+    assert_eq!(
+        attempts[0].protocol.as_deref(),
+        Some("openai"),
+        "the backfill carries the serving leg's protocol (issue #537)"
+    );
 
     // The quota the replica charged now counts on the primary's key.
     let usage = primary.get("/api/v1/keys/usage?period=30 days").await;
@@ -835,6 +840,7 @@ async fn a_successful_backfill_notifies_requests_and_analytics_once() {
             provider_id: None,
             provider_key_id: None,
             model: "gpt-a",
+            protocol: None,
             status: "success",
             error: None,
             input_tokens: 2,
@@ -1162,6 +1168,7 @@ async fn a_refused_request_does_not_stop_the_upload_and_only_attempted_failures_
             provider_id: Some(provider_id),
             provider_key_id: None,
             model: "gpt-a",
+            protocol: None,
             status: "failed",
             error: Some("upstream HTTP 503 Service Unavailable (chat)"),
             input_tokens: 0,

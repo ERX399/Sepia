@@ -1169,6 +1169,7 @@ pub async fn relay(
                                             provider_id: Some(provider.id),
                                             provider_key_id: None,
                                             model,
+                                            protocol: Some(protocol.as_str()),
                                             status: "failed",
                                             error: Some(&format!(
                                                 "no eligible provider key ({endpoint})"
@@ -1285,6 +1286,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: "failed",
                                         error: Some(&format!(
                                             "encode failed ({endpoint}): {message}"
@@ -1332,6 +1334,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: "failed",
                                         error: Some(&format!(
                                             "upstream rewrite failed ({endpoint}): {message}"
@@ -1390,6 +1393,7 @@ pub async fn relay(
                             provider_id: Some(provider.id),
                             provider_key_id: Some(key_id),
                             model,
+                            protocol: Some(protocol.as_str()),
                             status: "cancelled",
                             error: None,
                             input_tokens: 0,
@@ -1520,6 +1524,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: "retry",
                                         error: Some(&format!("{} ({endpoint})", error.message)),
                                         input_tokens: 0,
@@ -1599,6 +1604,7 @@ pub async fn relay(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(protocol.as_str()),
                                     status: if retry
                                         || rejected
                                         || !last_leg
@@ -1714,6 +1720,7 @@ pub async fn relay(
                                             provider_id: Some(provider.id),
                                             provider_key_id: Some(key_id),
                                             model,
+                                            protocol: Some(protocol.as_str()),
                                             status: if retry { "retry" } else { "failed" },
                                             error: Some(&format!("{message} ({endpoint})")),
                                             input_tokens: 0,
@@ -1744,6 +1751,7 @@ pub async fn relay(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(protocol.as_str()),
                                     status: "streaming",
                                     error: None,
                                     input_tokens: 0,
@@ -1783,6 +1791,7 @@ pub async fn relay(
                                     provider_id: provider.id,
                                     provider_key_id: key_id,
                                     model: model.clone(),
+                                    protocol: *protocol,
                                     pricing,
                                     guard,
                                     started: attempt_started,
@@ -1847,6 +1856,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: "retry",
                                         error: Some(&format!("{message} ({endpoint})")),
                                         input_tokens: 0,
@@ -1919,6 +1929,7 @@ pub async fn relay(
                                         provider_id: Some(provider.id),
                                         provider_key_id: Some(key_id),
                                         model,
+                                        protocol: Some(protocol.as_str()),
                                         status: if retry { "retry" } else { "failed" },
                                         error: Some(&format!(
                                             "invalid upstream response ({endpoint}): {message}"
@@ -1987,6 +1998,7 @@ pub async fn relay(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
+                                    protocol: Some(protocol.as_str()),
                                     status: "retry",
                                     error: Some(&format!(
                                         "upstream returned only reasoning, no text or tool calls ({endpoint})"
@@ -2077,6 +2089,7 @@ pub async fn relay(
                                 provider_id: Some(provider.id),
                                 provider_key_id: Some(key_id),
                                 model,
+                                protocol: Some(protocol.as_str()),
                                 status,
                                 error: if status == "success" {
                                     None
@@ -2191,6 +2204,7 @@ pub async fn relay(
                 provider_id: None,
                 provider_key_id: None,
                 model: &request.model,
+                protocol: None,
                 status: "failed",
                 error: Some(&message),
                 input_tokens: 0,

@@ -26,6 +26,7 @@ import { useLogPage } from '../components/LogPage'
 import { RequestLogCards } from '../components/RequestLogCards'
 import { groupUnsuccessfulRequests, requestEntries, type RequestGroup } from '../request-groups'
 import { formatCount } from '../usage'
+import { endpointMeta } from '../request-protocol'
 
 export function RequestsTable({
   compact = false,
@@ -70,6 +71,7 @@ export function RequestsTable({
             const active = isActiveStatus(row.status)
             const progress = active ? live?.get(row.id) : undefined
             const elapsed = active && nowMs !== undefined ? elapsedSeconds(row.createdAt, nowMs) : null
+            const served = row.servedProtocol ? endpointMeta[row.servedProtocol] : undefined
             return (
               <tr
                 key={row.id}
@@ -90,6 +92,11 @@ export function RequestsTable({
                 </td>
                 <td data-label={t('provider')}>
                   <ProviderCell name={row.provider} />
+                  {served && row.provider !== '—' && (
+                    <small className="muted" style={{ display: 'block', marginTop: 2, fontSize: 11.5 }} title={t('servedProtocolHint')}>
+                      {t(served.label)}
+                    </small>
+                  )}
                 </td>
                 {!compact && (
                   <td className="request-key" data-label={t('apiKey')}>

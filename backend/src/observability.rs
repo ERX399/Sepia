@@ -21,6 +21,10 @@ pub struct RequestRecord {
     pub created_at: String,
     pub route: Option<String>,
     pub provider: Option<String>,
+    /// Wire id of the upstream protocol leg that actually served the request
+    /// (`openai`, `openai-responses`, `anthropic`, `gemini`); `None` when no
+    /// attempt succeeded or the serving row predates migration 0058.
+    pub served_protocol: Option<String>,
     pub key: Option<String>,
     pub client_ip: Option<String>,
     /// Raw User-Agent recorded at relay time (capped at 256 bytes); `None` when
@@ -49,6 +53,9 @@ pub struct AttemptRecord {
     pub provider_id: Option<i64>,
     pub provider_key_id: Option<i64>,
     pub model: String,
+    /// Wire id of the upstream protocol leg this attempt used; `None` on rows
+    /// recorded before migration 0058 or when no protocol leg applies.
+    pub protocol: Option<String>,
     pub status: String,
     pub error: Option<String>,
     pub input_tokens: i64,
@@ -155,6 +162,10 @@ pub struct NewAttempt<'a> {
     pub provider_id: Option<i64>,
     pub provider_key_id: Option<i64>,
     pub model: &'a str,
+    /// Wire id of the upstream protocol leg this attempt used (`openai`,
+    /// `openai-responses`, `anthropic`, `gemini`); `None` when no protocol
+    /// leg applies (e.g. a synthetic budget-exhausted row).
+    pub protocol: Option<&'a str>,
     pub status: &'a str,
     pub error: Option<&'a str>,
     pub input_tokens: u64,
@@ -391,6 +402,7 @@ impl Store {
             provider_id,
             provider_key_id,
             model,
+            protocol,
             status,
             error,
             input_tokens,
@@ -399,7 +411,7 @@ impl Store {
         } = attempt;
         let input_tokens = database_tokens(input_tokens)?;
         let output_tokens = database_tokens(output_tokens)?;
-        sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
+        sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(protocol).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339()).execute(&self.pool).await.map_err(|e| e.to_string())?;
         Ok(())
     }
     /// Inserts the in-flight attempt row for an open stream and returns its
@@ -415,6 +427,7 @@ impl Store {
             provider_id,
             provider_key_id,
             model,
+            protocol,
             status,
             error,
             input_tokens,
@@ -423,7 +436,7 @@ impl Store {
         } = attempt;
         let input_tokens = database_tokens(input_tokens)?;
         let output_tokens = database_tokens(output_tokens)?;
-        crate::database::insert_id(&self.pool, self.pool.kind(), sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339())).await.map_err(|e| e.to_string())
+        crate::database::insert_id(&self.pool, self.pool.kind(), sqlx::query("INSERT INTO attempts (request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(request_id).bind(provider_id).bind(provider_key_id).bind(model).bind(protocol).bind(status).bind(error).bind(input_tokens).bind(output_tokens).bind(latency_ms).bind(Utc::now().to_rfc3339())).await.map_err(|e| e.to_string())
     }
     /// Overwrites the streaming placeholder with the terminal attempt outcome;
     /// the row keeps its id, so attempt ordering and per-request attempt counts
@@ -1027,7 +1040,7 @@ impl Store {
              r.latency_ms, r.created_at, r.client_ip, r.user_agent, r.reasoning_effort, COALESCE(r.first_byte_ms, \
              (SELECT a.latency_ms FROM attempts a WHERE a.request_id = r.id AND a.status = 'streaming' \
              ORDER BY a.id DESC LIMIT 1)) first_byte_ms, r.cached_tokens, r.cache_write_tokens, \
-             r.reasoning_tokens, r.privacy, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, r.origin_site, ").push(SERVING_PROVIDER).push(" provider, k.name key \
+             r.reasoning_tokens, r.privacy, EXISTS(SELECT 1 FROM request_bodies b WHERE b.request_id = r.id) has_body, r.origin_site, ").push(SERVING_PROVIDER).push(" provider, ").push(SERVING_PROTOCOL).push(" served_protocol, k.name key \
              FROM requests r LEFT JOIN client_keys k ON k.id = r.client_key_id",
         );
         if let Some(id) = id {
@@ -1064,6 +1077,7 @@ impl Store {
                 created_at: row.get("created_at"),
                 route: row.get("route"),
                 provider: row.get("provider"),
+                served_protocol: row.get("served_protocol"),
                 key: row.get("key"),
                 client_ip: row.get("client_ip"),
                 user_agent: row.get("user_agent"),
@@ -1125,6 +1139,7 @@ impl Store {
 
 const SERVING_MODEL: &str = "(SELECT a.model FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
 const SERVING_PROVIDER: &str = "(SELECT p.name FROM attempts a JOIN providers p ON p.id = a.provider_id WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
+const SERVING_PROTOCOL: &str = "(SELECT a.protocol FROM attempts a WHERE a.request_id = r.id AND a.status IN ('success', 'streaming') ORDER BY a.id DESC LIMIT 1)";
 
 fn push_request_filters<'a>(
     query: &mut sqlx::QueryBuilder<'a, sqlx::Any>,

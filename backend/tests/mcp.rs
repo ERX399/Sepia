@@ -442,6 +442,7 @@ async fn usage_groups_attribute_tokens_once_per_request() {
                 provider_id: Some(providers[index].id),
                 provider_key_id: None,
                 model: "resolved",
+                protocol: None,
                 status,
                 error: if status == "retry" {
                     Some("boom")
@@ -2585,6 +2586,7 @@ async fn mcp_channel_errors_find_recovered_attempts_and_drill_into_retained_logs
                 provider_id,
                 provider_key_id: None,
                 model: "upstream",
+                protocol: None,
                 status,
                 error,
                 input_tokens: 0,
@@ -2797,6 +2799,7 @@ async fn mcp_read_tools_expose_the_console_surfaces() {
             provider_id: Some(provider.id),
             provider_key_id: None,
             model: "m",
+            protocol: None,
             status: "success",
             error: None,
             input_tokens: 10,

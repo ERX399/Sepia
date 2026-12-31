@@ -704,7 +704,7 @@ impl Store {
     ) -> Result<Vec<BackfillAttempt>, String> {
         let placeholders = vec!["?"; requests.len()].join(", ");
         let attempt_sql = format!(
-            "SELECT request_id, provider_id, provider_key_id, model, status, error, input_tokens, \
+            "SELECT request_id, provider_id, provider_key_id, model, protocol, status, error, input_tokens, \
              output_tokens, latency_ms, created_at FROM attempts WHERE request_id IN ({placeholders}) \
              ORDER BY id"
         );
@@ -722,6 +722,7 @@ impl Store {
                 provider_id: row.get("provider_id"),
                 provider_key_id: row.get("provider_key_id"),
                 model: row.get("model"),
+                protocol: row.get("protocol"),
                 status: row.get("status"),
                 error: row.get("error"),
                 input_tokens: row.get("input_tokens"),
@@ -851,13 +852,14 @@ impl Store {
                     continue;
                 }
                 sqlx::query(
-                    "INSERT INTO attempts (request_id, provider_id, provider_key_id, model, status, error, \
-                     input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "INSERT INTO attempts (request_id, provider_id, provider_key_id, model, protocol, status, error, \
+                     input_tokens, output_tokens, latency_ms, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 )
                 .bind(&attempt.request_id)
                 .bind(attempt.provider_id.filter(|id| providers.contains(id)))
                 .bind(attempt.provider_key_id)
                 .bind(&attempt.model)
+                .bind(&attempt.protocol)
                 .bind(&attempt.status)
                 .bind(&attempt.error)
                 .bind(attempt.input_tokens)
@@ -1968,6 +1970,10 @@ pub struct BackfillAttempt {
     pub provider_id: Option<i64>,
     pub provider_key_id: Option<i64>,
     pub model: String,
+    /// The serving leg's wire protocol (issue #537); absent on batches from
+    /// replicas that predate the column, and on rows that never had one.
+    #[serde(default)]
+    pub protocol: Option<String>,
     pub status: String,
     pub error: Option<String>,
     pub input_tokens: i64,
