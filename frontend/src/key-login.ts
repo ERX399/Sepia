@@ -26,6 +26,8 @@ export type KeyPanelData = {
     retention_days: number
   }
   quota: { token_limit_used: number; amount_used_today_micros: number; rpm_used: number; tpm_used: number }
+  /** The per-model limits of the key's policy the key may call, each with its current-minute counters. A gateway without them sends an empty list or nothing. */
+  model_quotas?: { model: string; rpm: number; tpm: number; rpm_used: number; tpm_used: number }[]
 }
 
 export const KEY_PANEL_PATH = '/api/v1/auth/key'

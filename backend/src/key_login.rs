@@ -213,12 +213,20 @@ impl Rejection {
 /// request. The address's attempts are admitted under the administrator's
 /// limit, and the Bearer key is judged by the inference rules. The returned
 /// reservation settles the attempt when dropped: a read that ends without a
-/// rejection gives its place back.
+/// rejection gives its place back. The key's policy comes back with it: the
+/// panel reads the policy the gate judged, never a second copy of it.
 async fn panel_key(
     state: &AppState,
     headers: &HeaderMap,
     peer: SocketAddr,
-) -> Result<(KeyLoginReservation, crate::ClientKey), Rejection> {
+) -> Result<
+    (
+        KeyLoginReservation,
+        crate::ClientKey,
+        crate::policy::ClientPolicy,
+    ),
+    Rejection,
+> {
     let ip = crate::client_ip::client_ip(headers, peer.ip(), state.trusted_proxy);
     let limit = match state.store.key_login_max_failed().await {
         Ok(limit) => limit,
@@ -258,13 +266,29 @@ async fn panel_key(
         attempt.retain_failure();
         return Err(INVALID_KEY);
     }
-    Ok((attempt, key))
+    Ok((attempt, key, policy))
 }
 
 /// The panel's own limits, all-time usage and quota counters.
-async fn load_panel(state: &AppState, key: &crate::ClientKey) -> Result<serde_json::Value, String> {
+async fn load_panel(
+    state: &AppState,
+    key: &crate::ClientKey,
+    policy: &crate::policy::ClientPolicy,
+) -> Result<serde_json::Value, String> {
     let usage = state.store.key_panel_usage(key.id).await?;
-    let quota = state.store.key_panel_quota(key.id).await?;
+    // Key and model limits must describe the same UTC minute, even if the
+    // reads straddle its end.
+    let now = chrono::Utc::now();
+    let quota = state.store.key_panel_quota_at(key.id, now).await?;
+    let model_quotas = if policy.model_quotas.is_empty() {
+        Vec::new()
+    } else {
+        let listed = crate::server::public_model_ids(key, &state.snapshots.get());
+        state
+            .store
+            .key_panel_model_quotas(key, policy, &listed, now)
+            .await?
+    };
     Ok(json!({
         "key": {
             "id": key.id,
@@ -278,6 +302,7 @@ async fn load_panel(state: &AppState, key: &crate::ClientKey) -> Result<serde_js
         },
         "usage": usage,
         "quota": quota,
+        "model_quotas": model_quotas,
     }))
 }
 
@@ -288,11 +313,11 @@ pub async fn key_panel(
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let (_attempt, key) = match panel_key(&state, &headers, peer).await {
+    let (_attempt, key, policy) = match panel_key(&state, &headers, peer).await {
         Ok(admitted) => admitted,
         Err(rejection) => return rejection.into_response(),
     };
-    match load_panel(&state, &key).await {
+    match load_panel(&state, &key, &policy).await {
         Ok(panel) => Json(panel).into_response(),
         Err(message) => Rejection::Unavailable(message).into_response(),
     }
@@ -323,7 +348,7 @@ pub async fn key_requests(
             }
         },
     };
-    let (_attempt, key) = match panel_key(&state, &headers, peer).await {
+    let (_attempt, key, _policy) = match panel_key(&state, &headers, peer).await {
         Ok(admitted) => admitted,
         Err(rejection) => return rejection.into_response(),
     };
@@ -356,7 +381,7 @@ pub async fn key_series(
             "period must be 24 hours, 7 days or 30 days",
         );
     }
-    let (_attempt, key) = match panel_key(&state, &headers, peer).await {
+    let (_attempt, key, _policy) = match panel_key(&state, &headers, peer).await {
         Ok(admitted) => admitted,
         Err(rejection) => return rejection.into_response(),
     };

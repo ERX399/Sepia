@@ -1723,7 +1723,16 @@ impl Store {
     /// The quota counters of one client key under the names the key-login
     /// panel reads (`key_login.rs`).
     pub async fn key_panel_quota(&self, id: i64) -> Result<serde_json::Value, String> {
-        let now = Utc::now();
+        self.key_panel_quota_at(id, Utc::now()).await
+    }
+
+    /// The quota counters of one client key as of one instant, so the key's
+    /// limits and its per-model limits describe the same minute.
+    pub(crate) async fn key_panel_quota_at(
+        &self,
+        id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<serde_json::Value, String> {
         let day = now.format("%Y%m%d").to_string();
         let minute_period = now.format("%Y%m%d%H%M").to_string();
         let (token_limit_used, amount_used_today_micros, rpm_used, tpm_used) =
@@ -1734,6 +1743,67 @@ impl Store {
             "rpm_used": rpm_used,
             "tpm_used": tpm_used,
         }))
+    }
+
+    /// The per-model limits of one client key's policy for the key-login
+    /// panel, each with its current-minute counters. A literal grant is
+    /// already named in the panel; only `/v1/models` may add names —
+    /// expanding a glob against the quota buckets would reveal hidden
+    /// members (a configured limit on a model the key may not call is not
+    /// shown). `listed` is the sorted output of `server::public_model_ids`.
+    pub async fn key_panel_model_quotas(
+        &self,
+        key: &crate::ClientKey,
+        policy: &crate::policy::ClientPolicy,
+        listed: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<serde_json::Value>, String> {
+        let mut limits: Vec<_> = policy
+            .model_quotas
+            .iter()
+            .filter(|(model, _)| {
+                listed.binary_search(model).is_ok()
+                    || (!model.contains('*') && key.models.contains(model))
+            })
+            .collect();
+        limits.sort_unstable_by_key(|(model, _)| *model);
+        let minute = now.format("%Y%m%d%H%M").to_string();
+        let mut result = Vec::with_capacity(limits.len());
+        // Point lookups on (client_key_id, model, period) in batches: neither
+        // a scan of the key's old minutes nor one query per configured model.
+        for batch in limits.chunks(200) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let sql = format!(
+                "SELECT model, requests, tokens FROM quota_model_usage WHERE client_key_id = ? AND period = ? AND model IN ({placeholders})"
+            );
+            let mut query = sqlx::query(&sql).bind(key.id).bind(&minute);
+            for &(model, _) in batch {
+                query = query.bind(model);
+            }
+            let counters: std::collections::HashMap<String, (i64, i64)> = query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|error| error.to_string())?
+                .into_iter()
+                .map(|row| {
+                    (
+                        row.get::<String, _>("model"),
+                        (row.get::<i64, _>("requests"), row.get::<i64, _>("tokens")),
+                    )
+                })
+                .collect();
+            for &(model, limit) in batch {
+                let (rpm_used, tpm_used) = counters.get(model).copied().unwrap_or_default();
+                result.push(serde_json::json!({
+                    "model": model,
+                    "rpm": limit.rpm,
+                    "tpm": limit.tpm,
+                    "rpm_used": rpm_used,
+                    "tpm_used": tpm_used,
+                }));
+            }
+        }
+        Ok(result)
     }
 
     /// One client key's all-time request measures for the key-login panel:

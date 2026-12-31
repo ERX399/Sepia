@@ -13,6 +13,12 @@ async fn harness() -> (tempfile::TempDir, String, Store, PathBuf) {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("key-login.db");
     let store = Store::connect(&database).await.unwrap();
+    (directory, serve(&store).await, store, database)
+}
+
+/// Serves one store's HTTP interface on a loopback port. The state is built
+/// here, so whatever the store already holds is in the runtime snapshot.
+async fn serve(store: &Store) -> String {
     let state = AppState::for_testing(store.clone()).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -23,7 +29,7 @@ async fn harness() -> (tempfile::TempDir, String, Store, PathBuf) {
         )
         .into_future(),
     );
-    (directory, format!("http://{address}"), store, database)
+    format!("http://{address}")
 }
 
 /// A second connection to the gateway's database, to seed rows directly.
@@ -163,6 +169,7 @@ async fn a_client_key_signs_in_without_a_console_session_and_sees_its_own_usage(
                 "rpm_used": 3,
                 "tpm_used": 400,
             },
+            "model_quotas": [],
         })
     );
     assert!(!panel.to_string().contains("other key"));
@@ -397,6 +404,111 @@ async fn the_key_panel_grants_no_console_access() {
             "{path}"
         );
     }
+}
+
+/// A gateway with routes seeded before it is served, so `/v1/models` and the
+/// panel read the same snapshot: a listed route (`listed`) with two public
+/// candidates and an unlisted one (`smart`) with a hidden candidate.
+async fn model_harness() -> (tempfile::TempDir, String, Store, sqlx::SqlitePool) {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("models.db");
+    let store = Store::connect(&database).await.unwrap();
+    let pool = seed(&database).await;
+    sqlx::raw_sql(
+        "INSERT INTO providers (id, name, protocol, endpoint) VALUES
+           (1, 'private-provider', 'openai', 'http://127.0.0.1:9');
+         INSERT INTO routes (id, slug, patterns, list_members, position) VALUES
+           (1, 'listed', '[]', 1, 0), (2, 'smart', '[]', 0, 1);
+         INSERT INTO route_candidates (route_id, provider_id, model, position) VALUES
+           (1, 1, 'public-a', 0), (1, 1, 'public-b', 1), (2, 1, 'public-hidden', 0);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    (directory, serve(&store).await, store, pool)
+}
+
+#[tokio::test]
+async fn model_limits_only_add_public_names_to_explicit_grants() {
+    let (_directory, base, store, pool) = model_harness().await;
+    let limits = json!({
+        "smart": {"rpm": 1, "tpm": 0},
+        "listed": {"rpm": 2, "tpm": 0},
+        "public-a": {"rpm": 3, "tpm": 0},
+        "public-hidden": {"rpm": 4, "tpm": 0},
+        "direct": {"rpm": 5, "tpm": 0},
+    });
+    for (grant, expected) in [
+        ("*", json!(["listed", "public-a", "smart"])),
+        ("public-*", json!(["listed", "public-a", "smart"])),
+        ("listed", json!(["listed"])),
+        ("smart", json!(["smart"])),
+        ("public-a", json!(["listed", "public-a"])),
+        ("direct", json!(["direct"])),
+    ] {
+        let client = store.create_client_key(key(grant, &[grant])).await.unwrap();
+        sqlx::query("INSERT INTO client_key_policies (client_key_id, model_quotas) VALUES (?, ?)")
+            .bind(client.id)
+            .bind(limits.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, panel) = sign_in(&base, &client.plaintext).await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(panel["key"]["models"], json!([grant]));
+        let models: Vec<_> = panel["model_quotas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| &row["model"])
+            .collect();
+        assert_eq!(json!(models), expected, "grant: {grant}");
+        assert!(!panel.to_string().contains("public-hidden"));
+    }
+}
+
+#[tokio::test]
+async fn model_limits_show_only_the_keys_authorized_policy_and_its_current_minute() {
+    let (_directory, base, store, pool) = model_harness().await;
+    let mine = store
+        .create_client_key(key("mine", &["public-*"]))
+        .await
+        .unwrap();
+    let other = store.create_client_key(key("other", &["*"])).await.unwrap();
+    sqlx::query("INSERT INTO client_key_policies (client_key_id, model_quotas, allowed_groups) VALUES (?, ?, ?)")
+        .bind(mine.id)
+        .bind(json!({
+            "public-b": {"rpm": 0, "tpm": 500},
+            "public-a": {"rpm": 2, "tpm": 0},
+            "private-upstream": {"rpm": 3, "tpm": 9},
+        }).to_string())
+        .bind(r#"["private-group"]"#)
+        .execute(&pool).await.unwrap();
+    let now = chrono::Utc::now();
+    for (key_id, model, offset, requests, tokens) in [
+        (mine.id, "public-a", 0, 2, 61),
+        // A sign-in crossing a UTC minute sees the same fixture.
+        (mine.id, "public-a", 1, 2, 61),
+        (mine.id, "public-b", -1, 8, 500),
+        (mine.id, "private-upstream", 0, 3, 9),
+        (mine.id, "public-unconfigured", 0, 1, 4),
+        (other.id, "public-a", 0, 99, 999),
+    ] {
+        let minute = now + chrono::Duration::minutes(offset);
+        sqlx::query("INSERT INTO quota_model_usage (client_key_id, model, period, requests, tokens) VALUES (?, ?, ?, ?, ?)")
+            .bind(key_id).bind(model).bind(minute.format("%Y%m%d%H%M").to_string())
+            .bind(requests).bind(tokens).execute(&pool).await.unwrap();
+    }
+    let (status, panel) = sign_in(&base, &mine.plaintext).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(
+        panel["model_quotas"],
+        json!([
+            {"model": "public-a", "rpm": 2, "tpm": 0, "rpm_used": 2, "tpm_used": 61},
+            {"model": "public-b", "rpm": 0, "tpm": 500, "rpm_used": 0, "tpm_used": 0},
+        ])
+    );
+    assert!(!panel.to_string().contains("private-"));
 }
 
 /// A read of one of the key panel's own endpoints, the key as the credential.

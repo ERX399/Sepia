@@ -107,8 +107,10 @@ export function KeyPanel() {
   const hasUsage = buckets.some((bucket) => bucket.requests > 0)
 
   if (!keySession) return null
-  const { key: info, usage, quota } = keySession
+  const { key: info, usage, quota, model_quotas: modelLimits } = keySession
   const count = (value: number) => formatCount(value, locale)
+  // A limit of 0 is not a limit; the row then shows the use alone.
+  const rate = (used: number, limit: number) => `${count(used)} / ${limit > 0 ? count(limit) : t('keyPanelUnlimited')}`
   const expiry = keyExpiry(info.expires_at, Date.now())
   const everyModel = info.models.includes('*')
   const models = everyModel ? [] : info.models
@@ -212,11 +214,11 @@ export function KeyPanel() {
           <h2>{t('keyPanelLimits')}</h2>
           <p className="key-panel-limit">
             <span>{t('keyPanelRpm')}</span>
-            <span>{count(quota.rpm_used)} / {info.rpm > 0 ? count(info.rpm) : t('keyPanelUnlimited')}</span>
+            <span>{rate(quota.rpm_used, info.rpm)}</span>
           </p>
           <p className="key-panel-limit">
             <span>{t('keyPanelTpm')}</span>
-            <span>{count(quota.tpm_used)} / {info.tpm > 0 ? count(info.tpm) : t('keyPanelUnlimited')}</span>
+            <span>{rate(quota.tpm_used, info.tpm)}</span>
           </p>
           <p className="key-panel-limit">
             <span>{t('keyPanelLastActive')}</span>
@@ -235,6 +237,29 @@ export function KeyPanel() {
             </>}
         </div>
       </section>
+      {!!modelLimits?.length && <section className="glass-panel key-panel-card">
+        <h2 id="key-model-limits">{t('keyPanelModelLimits')}</h2>
+        <div className="table-scroll" style={{ marginTop: 16 }}>
+          <table className="overview-table" aria-labelledby="key-model-limits">
+            <thead>
+              <tr>
+                <th>{t('usageModel')}</th>
+                <th className="num-col">{t('dashRpm')}</th>
+                <th className="num-col">{t('dashTpm')}</th>
+              </tr>
+            </thead>
+            <tbody>
+              {modelLimits.map((limit) => (
+                <tr key={limit.model}>
+                  <td><code>{limit.model}</code></td>
+                  <td className="num-col">{rate(limit.rpm_used, limit.rpm)}</td>
+                  <td className="num-col">{rate(limit.tpm_used, limit.tpm)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>}
       <section className="glass-panel key-panel-card">
         <div className="key-panel-limit" style={{ marginTop: 0 }}>
           <h2>{t('keyPanelUsageTrend')}</h2>

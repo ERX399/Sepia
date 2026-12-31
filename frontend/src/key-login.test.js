@@ -1,9 +1,57 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import * as icons from 'lucide-react'
+import * as analytics from './analytics.ts'
 import { ApiError } from './api.ts'
-import { keyExpiry, keyPanelRequest, keySeriesBuckets, limitProgress, readStoredKey, storeKey, clearStoredKey, handleKeyRestoreError } from './key-login.ts'
+import { translations } from './i18n.ts'
+import * as heatmap from './overview-heatmap.ts'
+import * as keyLogin from './key-login.ts'
+import { jsxRuntime, label, loadModule, mountProbe, nodes } from './react-probe.js'
+import * as status from './status.ts'
+import { resolveThemeMode } from './theme.ts'
+import { translate } from './translation.ts'
+import * as usage from './usage.ts'
+
+const { keyExpiry, keyPanelRequest, keySeriesBuckets, limitProgress, readStoredKey, storeKey, clearStoredKey, handleKeyRestoreError } = keyLogin
 
 const DAY = 86_400_000
+
+/** Mounts the key panel over one gateway answer; the panel's own extra reads resolve empty. */
+async function panelView(t, details) {
+  const keySession = {
+    key: { id: 1, name: 'Sample', models: ['*'], expires_at: null, token_limit: 0, max_amount_micros: 0, rpm: 0, tpm: 0 },
+    usage: { requests: 0, successful: 0, input_tokens: 0, output_tokens: 0, cost_micros: 0, avg_first_byte_ms: null, last_active: null, retention_days: 0 },
+    quota: { token_limit_used: 0, amount_used_today_micros: 0, rpm_used: 0, tpm_used: 0 },
+    ...details,
+  }
+  const workspace = {
+    useWorkspace: () => ({ keySession, settings: { themeMode: 'dark' } }),
+    useLocale: () => 'en-US',
+    useTranslation: () => (key, args) => translate(translations, 'English', key, args),
+  }
+  const api = async (path) => path.includes('/requests')
+    ? { requests: [] }
+    : { period: '24 hours', window: { from: '2027-01-01T00:00:00Z', to: '2027-01-02T00:00:00Z', bucket_seconds: 3600 }, series: [] }
+  const { KeyPanel } = loadModule('./components/KeyPanel.tsx', {
+    'react/jsx-runtime': jsxRuntime, 'lucide-react': icons, '../api': { ApiError, api }, '../analytics': analytics,
+    '../key-login': keyLogin, '../overview-heatmap': heatmap, '../status': status, '../theme': { resolveThemeMode, systemPrefersLight: () => false },
+    '../usage': usage, '../workspace': workspace, './GatewayGate': { LanguagePicker: () => null }, './Sparkline': { Sparkline: () => null },
+    './UI': { StatusBadge: () => null },
+  }, { setInterval, clearInterval })
+  return mountProbe(t, KeyPanel)
+}
+
+test('the panel lists each per-model limit as used this minute / limit', async (t) => {
+  const panel = await panelView(t, { model_quotas: [{ model: 'sample-a', rpm: 2, tpm: 0, rpm_used: 2, tpm_used: 1234 }] })
+  const limitsTable = nodes(panel.current()).find((node) => node.type === 'table' && node.props['aria-labelledby'] === 'key-model-limits')
+  assert.match(label(limitsTable), /Model RPM TPM sample-a 2 \/ 2 1,234 \/ Unlimited/)
+})
+
+test('the panel has no per-model limits section while the key policy sets none', async (t) => {
+  const panel = await panelView(t, { model_quotas: [] })
+  assert.equal(nodes(panel.current()).some((node) => node.props['aria-labelledby'] === 'key-model-limits'), false)
+  assert.doesNotMatch(label(panel.current()), /Per-model limits/)
+})
 
 function fakeStorage() {
   const rows = new Map()
