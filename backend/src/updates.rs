@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use crate::{ProviderProtocol, Store};
 
 /// Store-level guard for route candidate weights: a supplied non-empty list
-/// must cover every candidate. Management handlers also reject an explicit
-/// empty list; direct store callers treat it as omitted (preserving rows).
+/// must cover every candidate. Complete-route updates historically treat an
+/// empty list as omitted; PATCH validates explicit empty input separately.
 pub(crate) fn validate_route_weights(
     candidates: usize,
     weights: Option<&[i64]>,
@@ -661,24 +661,29 @@ impl Store {
             None => stored_rewrite,
         };
         let candidates = patch.candidates.unwrap_or(&stored_pairs);
-        let effective_weights: Vec<i64> =
-            if let Some(weights) = patch.weights.filter(|v| !v.is_empty()) {
-                weights.to_vec()
-            } else {
-                candidates
-                    .iter()
-                    .map(|(provider, model)| {
-                        stored_candidates
-                            .iter()
-                            .find(|(saved_provider, saved_model, _)| {
-                                saved_provider == provider && saved_model == model
-                            })
-                            .map(|(_, _, weight)| *weight)
-                            .unwrap_or(1)
-                    })
-                    .collect()
-            };
-        let weights = (!effective_weights.is_empty()).then_some(effective_weights.as_slice());
+        let explicit_weights = patch.weights.is_some();
+        let effective_weights = match patch.weights {
+            Some(weights) => weights.to_vec(),
+            None => candidates
+                .iter()
+                .map(|(provider, model)| {
+                    stored_candidates
+                        .iter()
+                        .find(|(saved_provider, saved_model, _)| {
+                            saved_provider == provider && saved_model == model
+                        })
+                        .map(|(_, _, weight)| *weight)
+                        .unwrap_or(1)
+                })
+                .collect(),
+        };
+        let weights = Some(effective_weights.as_slice());
+        if explicit_weights {
+            if effective_weights.is_empty() && !candidates.is_empty() {
+                return Err("weights must match candidates".into());
+            }
+            validate_route_weights(candidates.len(), Some(&effective_weights))?;
+        }
         let patterns = patch.patterns.unwrap_or(&patterns);
         let strategy = patch.strategy.unwrap_or(row.get("strategy"));
         if crate::strategy::Strategy::parse(strategy).is_none() {
