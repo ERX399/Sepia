@@ -309,7 +309,9 @@ async fn run(
                 .reviewed_plugin_matches(&record.id, sha256, record.enabled)
                 .await?
         {
-            return Err("plugin changed during installation before migration, review it again".into());
+            return Err(
+                "plugin changed during installation before migration, review it again".into(),
+            );
         }
         let mut migration_record = record.clone();
         migration_record.enabled = true;
