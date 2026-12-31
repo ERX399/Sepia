@@ -70,6 +70,15 @@ async function checkKeyRestore() {
       quota: { token_limit_used: 0, amount_used_today_micros: 0, rpm_used: 0, tpm_used: 0 },
     } })
   })
+  // The panel reads its recent requests and its trend beside the summary.
+  // They answer here too: against the real gateway the fake key would be
+  // rejected and the panel would sign itself out before the check below.
+  await page.route('**/api/v1/auth/key/requests', (route) => route.fulfill({ json: { requests: [] } }))
+  await page.route('**/api/v1/auth/key/series', (route) => route.fulfill({ json: {
+    period: '24 hours',
+    window: { from: '2027-01-01T00:00:00Z', to: '2027-01-02T00:00:00Z', bucket_seconds: 3600 },
+    series: [],
+  } }))
   await page.goto(vite.resolvedUrls.local[0])
   const retry = button(page, 'Retry with saved key')
   await retry.waitFor()
