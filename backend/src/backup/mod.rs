@@ -1558,17 +1558,23 @@ fn save_schedule_status(directory: &Path, status: &ScheduleStatus) -> Result<(),
     )
 }
 pub fn scheduler_tick_due(directory: &Path, now: chrono::NaiveDateTime) -> bool {
+    scheduled_day_if_due(directory, now).is_some()
+}
+pub fn scheduled_day_if_due(
+    directory: &Path,
+    now: chrono::NaiveDateTime,
+) -> Option<chrono::NaiveDate> {
     let cfg = config(directory);
     if !cfg.enabled || !recovery_configured(directory) {
-        return false;
+        return None;
     }
-    let Ok(time) = chrono::NaiveTime::parse_from_str(&cfg.daily_time, "%H:%M") else {
-        return false;
-    };
-    let due = now.time() >= time;
+    let time = chrono::NaiveTime::parse_from_str(&cfg.daily_time, "%H:%M").ok()?;
+    if now.time() < time {
+        return None;
+    }
     let today = now.format("%Y-%m-%d").to_string();
     let status = schedule_status(directory);
-    due && status.last_success_date != today && status.last_attempt_date != today
+    (status.last_success_date != today && status.last_attempt_date != today).then_some(now.date())
 }
 fn config_path(directory: &Path) -> PathBuf {
     directory.join("backup-config.json")
@@ -1891,12 +1897,26 @@ fn acquire_backup_guards(state: &crate::server::AppState) -> Result<BackupGuards
 pub async fn create_scheduled_backup(
     state: &crate::server::AppState,
 ) -> Result<BackupRecord, String> {
+    create_scheduled_backup_for_day(state, chrono::Local::now().date_naive()).await
+}
+
+fn mark_scheduled_success(status: &mut ScheduleStatus, day: String) {
+    status.last_success_date = day;
+    status.last_error.clear();
+}
+
+/// Keep the local date selected by the scheduler across both backup stages.
+pub async fn create_scheduled_backup_for_day(
+    state: &crate::server::AppState,
+    day: chrono::NaiveDate,
+) -> Result<BackupRecord, String> {
     let guards = acquire_backup_guards(state)?;
+    let day = day.format("%Y-%m-%d").to_string();
     let mut status = schedule_status(&state.data_directory);
-    status.last_attempt_date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    status.last_attempt_date = day.clone();
     status.attempts = status.attempts.saturating_add(1);
     save_schedule_status(&state.data_directory, &status)?;
-    match run_backup(
+    let result = match run_backup(
         state,
         config(&state.data_directory).include_bodies,
         guards,
@@ -1915,17 +1935,18 @@ pub async fn create_scheduled_backup(
                 },
                 None => record,
             };
-            status.last_success_date = chrono::Local::now().format("%Y-%m-%d").to_string();
-            status.last_error.clear();
-            let _ = save_schedule_status(&state.data_directory, &status);
+            mark_scheduled_success(&mut status, day);
             Ok(record)
         }
         Err(message) => {
             status.last_error = message.chars().take(500).collect();
-            let _ = save_schedule_status(&state.data_directory, &status);
             Err(message)
         }
+    };
+    if save_schedule_status(&state.data_directory, &status).is_err() {
+        eprintln!("scheduled backup result could not be saved");
     }
+    result
 }
 
 /// Dropping a manual or scheduled waiter must not cancel a running database
@@ -2661,6 +2682,26 @@ mod tests {
             path,
             day.and_hms_opt(23, 59, 59).unwrap()
         ));
+    }
+
+    #[test]
+    fn calendar_day_survives_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        let mut status = ScheduleStatus {
+            last_attempt_date: "2001-12-31".into(),
+            last_error: "previous failure".into(),
+            ..Default::default()
+        };
+        save_schedule_status(path, &status).unwrap();
+        status = schedule_status(path);
+        let day = status.last_attempt_date.clone();
+        mark_scheduled_success(&mut status, day);
+        save_schedule_status(path, &status).unwrap();
+        let saved = schedule_status(path);
+        assert_eq!(saved.last_attempt_date, "2001-12-31");
+        assert_eq!(saved.last_success_date, saved.last_attempt_date);
+        assert!(saved.last_error.is_empty());
     }
 
     fn check_record_cleanup(run: impl Fn(&Path, &str, fn(&Path, &str))) {

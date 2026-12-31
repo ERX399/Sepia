@@ -368,10 +368,9 @@ impl Drop for RequestGuard {
         let reservation = self.reservation.clone();
         let events = self.events.clone();
         let observer = self.observer.take();
-        let activity = store.maintenance().track();
+        let activity = store.maintenance().track_finalization();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                let _activity = activity;
                 // On cancellation this can be the first settlement attempt.
                 // Retry the same snapshot and reservation only on write failure.
                 let commit = || outcome.commit(&store, &request_id, &reservation, admitted, None);
@@ -386,17 +385,19 @@ impl Drop for RequestGuard {
                     }
                 }
                 match result {
-                    Ok(true) => {}
-                    Ok(false) => return,
+                    Ok(true) => {
+                        events.publish(crate::events::REQUESTS_CHANGED);
+                        if let Some(observer) = observer {
+                            observer.observe(&request_id, outcome.status);
+                        }
+                    }
+                    Ok(false) => {}
                     Err(cause) => {
                         eprintln!("request settlement failed for {request_id}: {cause}");
                         return;
                     }
                 }
-                events.publish(crate::events::REQUESTS_CHANGED);
-                if let Some(observer) = observer {
-                    observer.observe(&request_id, outcome.status);
-                }
+                activity.finish_write();
             });
         }
     }

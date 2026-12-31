@@ -470,11 +470,11 @@ fn start_background(state: &AppState) {
     let backup_state = state.clone();
     tokio::spawn(async move {
         loop {
-            if sepia_gateway::backup::scheduler_tick_due(
+            if let Some(day) = sepia_gateway::backup::scheduled_day_if_due(
                 &backup_state.data_directory,
                 chrono::Local::now().naive_local(),
             ) && let Err(message) =
-                sepia_gateway::backup::create_scheduled_backup(&backup_state).await
+                sepia_gateway::backup::create_scheduled_backup_for_day(&backup_state, day).await
             {
                 eprintln!("scheduled backup failed: {message}");
             }

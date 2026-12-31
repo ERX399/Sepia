@@ -3,24 +3,83 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use std::time::Duration;
+use tokio::sync::watch;
 
 #[derive(Clone, Default)]
 pub struct Maintenance(Arc<Inner>);
-#[derive(Default)]
 struct Inner {
     activity: Mutex<ActivityState>,
     operation: AtomicBool,
+    drain: watch::Sender<u64>,
+}
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            activity: Mutex::default(),
+            operation: AtomicBool::default(),
+            drain: watch::channel(0).0,
+        }
+    }
 }
 #[derive(Default)]
 struct ActivityState {
     closed: bool,
     active: usize,
+    finalization_failed: bool,
 }
 
-pub struct Activity(Maintenance);
+pub struct Activity {
+    maintenance: Maintenance,
+    pending_write: bool,
+}
+impl Activity {
+    fn register(maintenance: &Maintenance, state: &mut ActivityState) -> Self {
+        state.active += 1;
+        Self {
+            maintenance: maintenance.clone(),
+            pending_write: false,
+        }
+    }
+
+    pub(crate) fn finish_write(mut self) {
+        self.pending_write = false;
+    }
+}
+pub(crate) struct DrainWatch(watch::Receiver<u64>);
+impl DrainWatch {
+    pub(crate) fn interrupted(&self) -> bool {
+        self.0.has_changed().unwrap_or(true)
+    }
+
+    // Only wrap disposable network/timer waits. Prefer an already available
+    // terminal reply. Keep the original receiver unchanged across waits.
+    pub(crate) async fn until<T>(drain: Option<&Self>, wait: impl Future<Output = T>) -> Option<T> {
+        let Some(drain) = drain else {
+            return Some(wait.await);
+        };
+        let mut signal = drain.0.clone();
+        tokio::select! {
+            biased;
+            result = wait => Some(result),
+            _ = signal.changed() => None,
+        }
+    }
+
+    pub(crate) async fn interrupted_sleep(drain: Option<&Self>, delay: Duration) -> bool {
+        Self::until(drain, tokio::time::sleep(delay))
+            .await
+            .is_none()
+    }
+}
+
 impl Drop for Activity {
     fn drop(&mut self) {
-        self.0.0.activity.lock().unwrap().active -= 1;
+        let mut state = self.maintenance.0.activity.lock().unwrap();
+        // Publish a failed or abandoned fallback before the drain can see zero.
+        if state.closed && self.pending_write {
+            state.finalization_failed = true;
+        }
+        state.active -= 1;
     }
 }
 pub struct OperationGuard(Maintenance);
@@ -60,14 +119,28 @@ impl Maintenance {
         if state.closed {
             return None;
         }
-        state.active += 1;
-        Some(Activity(self.clone()))
+        Some(Activity::register(self, &mut state))
+    }
+    pub(crate) fn track_interruptible(&self) -> Option<(Activity, DrainWatch)> {
+        let mut state = self.0.activity.lock().unwrap();
+        if state.closed {
+            return None;
+        }
+        Some((
+            Activity::register(self, &mut state),
+            DrainWatch(self.0.drain.subscribe()),
+        ))
     }
     // Continuations already admitted before freeze keep the drain open until
     // their durable writes finish, including cancellation and completion hooks.
     pub fn track(&self) -> Activity {
-        self.0.activity.lock().unwrap().active += 1;
-        Activity(self.clone())
+        Activity::register(self, &mut self.0.activity.lock().unwrap())
+    }
+    // A last-chance write must confirm its outcome even if its task is dropped.
+    pub(crate) fn track_finalization(&self) -> Activity {
+        let mut activity = self.track();
+        activity.pending_write = true;
+        activity
     }
     pub fn is_closed(&self) -> bool {
         self.0.activity.lock().unwrap().closed
@@ -79,6 +152,9 @@ impl Maintenance {
                 return Err("database maintenance is already active".into());
             }
             state.closed = true;
+            state.finalization_failed = false;
+            let generation = self.0.drain.borrow().wrapping_add(1);
+            self.0.drain.send_replace(generation);
         }
         let guard = FreezeGuard {
             maintenance: self.clone(),
@@ -86,15 +162,21 @@ impl Maintenance {
         };
         let drain = async {
             loop {
-                if self.0.activity.lock().unwrap().active == 0 {
-                    break;
+                {
+                    let state = self.0.activity.lock().unwrap();
+                    if state.active == 0 {
+                        break state.finalization_failed;
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         };
-        tokio::time::timeout(limit, drain).await.map_err(|_| {
-            "active requests did not drain within the maintenance window".to_string()
-        })?;
+        let failed = tokio::time::timeout(limit, drain)
+            .await
+            .map_err(|_| "active requests did not drain; database switch cancelled".to_string())?;
+        if failed {
+            return Err("database switch cancelled because request finalization failed".into());
+        }
         Ok(guard)
     }
 }
@@ -164,6 +246,79 @@ pub async fn restart_current(state: &crate::server::AppState) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn freeze_generation_is_not_lost() {
+        let gate = Maintenance::default();
+        let (activity, old) = gate.track_interruptible().unwrap();
+        assert!(!old.interrupted());
+        assert!(gate.enter(Duration::from_millis(20)).await.is_err());
+        assert!(!gate.is_closed());
+        // The first wait can start after a short freeze has already rolled back.
+        let mut pending = Box::pin(DrainWatch::until(Some(&old), std::future::pending::<()>()));
+        assert_eq!(
+            futures_util::poll!(&mut pending),
+            std::task::Poll::Ready(None)
+        );
+        assert!(old.interrupted());
+        assert_eq!(
+            DrainWatch::until(Some(&old), std::future::ready(1)).await,
+            Some(1)
+        );
+        let (current, new) = gate.track_interruptible().unwrap();
+        assert!(!new.interrupted());
+        drop(activity);
+        let mut interval = Box::pin(DrainWatch::interrupted_sleep(
+            Some(&new),
+            Duration::from_secs(60),
+        ));
+        assert!(futures_util::poll!(&mut interval).is_pending());
+        let mut entering = Box::pin(gate.enter(Duration::from_secs(1)));
+        assert!(futures_util::poll!(&mut entering).is_pending());
+        assert!(gate.track_interruptible().is_none());
+        assert_eq!(
+            futures_util::poll!(&mut interval),
+            std::task::Poll::Ready(true)
+        );
+        assert!(new.interrupted());
+        drop(current);
+        let freeze = entering.await.unwrap();
+        drop(freeze);
+        assert!(!gate.track_interruptible().unwrap().1.interrupted());
+    }
+
+    #[tokio::test]
+    async fn failed_finalization_only_invalidates_the_current_drain() {
+        let gate = Maintenance::default();
+        let worker = gate.track();
+        let mut entering = Box::pin(gate.enter(Duration::from_secs(1)));
+        assert!(futures_util::poll!(&mut entering).is_pending());
+        drop(gate.track_finalization());
+        gate.track_finalization().finish_write();
+        assert!(futures_util::poll!(&mut entering).is_pending());
+        drop(worker);
+        assert!(entering.await.is_err());
+        assert!(gate.try_activity().is_some());
+
+        let write = gate.track_finalization();
+        let mut entering = Box::pin(gate.enter(Duration::from_secs(1)));
+        assert!(futures_util::poll!(&mut entering).is_pending());
+        write.finish_write();
+        assert!(entering.await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn dropping_interruptible_task_releases_activity() {
+        let gate = Maintenance::default();
+        let (activity, watch) = gate.track_interruptible().unwrap();
+        let task = tokio::spawn(async move {
+            let _activity = activity;
+            DrainWatch::until(Some(&watch), std::future::pending::<()>()).await
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(gate.enter(Duration::from_secs(1)).await.is_ok());
+    }
+
     #[tokio::test]
     async fn drain_keeps_existing_activity_and_reopens_after_timeout() {
         let gate = Maintenance::default();

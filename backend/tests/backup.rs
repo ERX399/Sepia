@@ -169,6 +169,104 @@ fn schedule_runs_once_a_day_only_after_the_configured_time() {
     assert!(!sepia_gateway::backup::scheduler_tick_due(path, at(3, 0)));
 }
 
+async fn scheduled_backup_app(path: &Path) -> AppState {
+    use sepia_gateway::backup;
+    let (state, _) = test_app(path).await;
+    backup::configure_recovery(path, &state.keys, RECOVERY_PHRASE).unwrap();
+    let config = backup::BackupConfig {
+        enabled: true,
+        daily_time: "23:55".into(),
+        ..Default::default()
+    };
+    backup::save_config(path, &config).unwrap();
+    state
+}
+
+#[tokio::test]
+async fn scheduled_success_belongs_to_due_day() {
+    use sepia_gateway::backup;
+
+    let directory = private_tempdir();
+    let path = directory.path();
+    let state = scheduled_backup_app(path).await;
+    let day = chrono::NaiveDate::from_ymd_opt(2001, 12, 31).unwrap();
+    let tick = day.and_hms_opt(23, 59, 0).unwrap();
+    let due = backup::scheduled_day_if_due(path, tick).unwrap();
+    assert_eq!(due, day);
+
+    // A failed attempt write must prevent even the local archive from starting.
+    let schedule = path.join("backup-schedule.json");
+    std::fs::create_dir(&schedule).unwrap();
+    assert!(
+        backup::create_scheduled_backup_for_day(&state, due)
+            .await
+            .is_err()
+    );
+    assert!(backup::list(path).is_empty());
+    std::fs::remove_dir(schedule).unwrap();
+
+    // Start and finish the real local stage after the supplied calendar day.
+    backup::create_scheduled_backup_for_day(&state, due)
+        .await
+        .unwrap();
+    let status = backup::schedule_status(path);
+    assert_eq!(status.last_attempt_date, "2001-12-31");
+    assert_eq!(status.last_success_date, status.last_attempt_date);
+    assert_eq!(status.attempts, 1);
+    assert!(status.last_error.is_empty());
+    assert_eq!(backup::scheduled_day_if_due(path, tick), None);
+    let next = day.succ_opt().unwrap();
+    assert_eq!(
+        backup::scheduled_day_if_due(path, next.and_hms_opt(23, 55, 0).unwrap()),
+        Some(next)
+    );
+}
+
+#[tokio::test]
+async fn failed_run_respects_next_daily_time() {
+    use sepia_gateway::backup;
+
+    let directory = private_tempdir();
+    let path = directory.path();
+    let state = scheduled_backup_app(path).await;
+    let status = backup::ScheduleStatus {
+        last_success_date: "2001-12-30".into(),
+        attempts: u8::MAX,
+        ..Default::default()
+    };
+    std::fs::write(
+        path.join("backup-schedule.json"),
+        serde_json::to_vec(&status).unwrap(),
+    )
+    .unwrap();
+    // Block creation of the archive directory without affecting the status file.
+    std::fs::write(path.join("backups"), []).unwrap();
+    let day = chrono::NaiveDate::from_ymd_opt(2001, 12, 31).unwrap();
+    assert!(
+        backup::create_scheduled_backup_for_day(&state, day)
+            .await
+            .is_err()
+    );
+    let saved = backup::schedule_status(path);
+    assert_eq!(saved.last_success_date, status.last_success_date);
+    assert_eq!(saved.last_attempt_date, "2001-12-31");
+    assert_eq!(saved.attempts, u8::MAX);
+    assert!(!saved.last_error.is_empty());
+    assert!(!backup::scheduler_tick_due(
+        path,
+        day.and_hms_opt(23, 59, 0).unwrap()
+    ));
+    let next = day.succ_opt().unwrap();
+    assert!(!backup::scheduler_tick_due(
+        path,
+        next.and_hms_opt(0, 1, 0).unwrap()
+    ));
+    assert!(backup::scheduler_tick_due(
+        path,
+        next.and_hms_opt(23, 55, 0).unwrap()
+    ));
+}
+
 #[test]
 fn retention_keeps_recent_backups_and_never_drops_the_newest_two() {
     let directory = private_tempdir();
@@ -407,8 +505,9 @@ async fn a_backup_can_be_created_verified_downloaded_and_restore_checked() {
     assert_eq!(created["verified"], true);
     assert_eq!(created["remote"], "not_configured");
     // A manual backup must not consume that day's scheduled run.
-    let schedule = std::fs::read_to_string(directory.path().join("backup-schedule.json"));
-    assert!(schedule.is_err() || !schedule.unwrap().contains("last_attempt_date\":\"20"));
+    let schedule = sepia_gateway::backup::schedule_status(directory.path());
+    assert!(schedule.last_attempt_date.is_empty());
+    assert!(schedule.last_success_date.is_empty());
 
     let listed: Value = client
         .get(format!("{base}/api/v1/backups"))
@@ -1008,7 +1107,7 @@ async fn mock_s3(directory: PathBuf, retry_first: bool) -> String {
 #[tokio::test]
 async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
     let directory = private_tempdir();
-    let (_state, base) = test_app(directory.path()).await;
+    let (state, base) = test_app(directory.path()).await;
     let admin = login(&base, "admin").await;
     let client = reqwest::Client::new();
     let object_store = directory.path().join("object-store");
@@ -1138,6 +1237,16 @@ async fn configured_remote_replication_uploads_a_verifiably_signed_object() {
             .unwrap()
             .contains("backup-secret")
     );
+
+    // Waiting for a remote copy must preserve the original scheduling date too.
+    let day = chrono::NaiveDate::from_ymd_opt(2001, 12, 31).unwrap();
+    let uploaded = sepia_gateway::backup::create_scheduled_backup_for_day(&state, day)
+        .await
+        .unwrap();
+    assert_eq!(uploaded.remote, "uploaded");
+    let status = sepia_gateway::backup::schedule_status(directory.path());
+    assert_eq!(status.last_attempt_date, "2001-12-31");
+    assert_eq!(status.last_success_date, status.last_attempt_date);
 }
 
 #[tokio::test]

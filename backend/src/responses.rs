@@ -28,6 +28,9 @@ pub(crate) fn persistent_reasoning(value: &Value) -> bool {
         })
 }
 
+const PERSISTENT_STREAM_ERROR: &str =
+    "persistent reasoning uses non-streaming Responses (use background polling for long requests)";
+
 pub(crate) fn validate_persistent_request(value: &Value) -> Result<(), &'static str> {
     if let Some(persistent) = value
         .pointer("/reasoning/experimental/persistent")
@@ -47,9 +50,7 @@ pub(crate) fn validate_persistent_request(value: &Value) -> Result<(), &'static 
         return Err("persistent reasoning requires the hosted clock tool");
     }
     if value["stream"] == true {
-        return Err(
-            "persistent reasoning uses non-streaming Responses (use background polling for long requests)",
-        );
+        return Err(PERSISTENT_STREAM_ERROR);
     }
     if value["background"] == true && value["store"] == false {
         return Err("persistent background reasoning requires store:true for upstream polling");
@@ -65,6 +66,11 @@ pub(crate) fn encode_persistent_request(
 ) -> Result<Value, String> {
     let mut body =
         crate::protocol::encode_request(Protocol::OpenAIResponses, request, &request.model)?;
+    // A before_route hook can change the relay's stream flag and the encoded
+    // passthrough independently. Neither may bypass persistent polling.
+    if request.stream || body["stream"] == true {
+        return Err(PERSISTENT_STREAM_ERROR.into());
+    }
     for key in ["input", "tools", "tool_choice", "reasoning"] {
         if let Some(value) = context.original.get(key) {
             body[key] = value.clone();
@@ -776,5 +782,34 @@ impl StreamEncoder {
             }
         }
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_request_rejects_streaming_after_plugin_rewrite() {
+        let body = json!({"model":"chat","input":"start","background":true,
+            "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}},
+            "tools":[{"type":"clock"}]});
+        validate_persistent_request(&body).unwrap();
+        let (request, context) = decode_request_with_context(body).unwrap();
+        assert_eq!(
+            encode_persistent_request(&request, &context).unwrap()["stream"],
+            false
+        );
+        for rewrite in [
+            json!({"stream":true}),
+            json!({"stream":true,"passthrough":{"stream":false}}),
+            json!({"passthrough":{"stream":true}}),
+        ] {
+            let rewritten = crate::plugin::apply_request(&request, &rewrite).unwrap();
+            assert_eq!(
+                encode_persistent_request(&rewritten, &context).unwrap_err(),
+                PERSISTENT_STREAM_ERROR
+            );
+        }
     }
 }
