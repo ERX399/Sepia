@@ -3084,6 +3084,7 @@ async fn requests(
         "to",
         "search",
         "status",
+        "key_id",
         "provider",
         "provider_attempted",
     ]
@@ -3098,6 +3099,10 @@ async fn requests(
             Ok(range) => range,
             Err(message) => return error(StatusCode::BAD_REQUEST, message),
         };
+        let key_id = match key_scope(&state, &query).await {
+            Ok(key_id) => key_id,
+            Err(bad) => return key_scope_error(bad),
+        };
         return match state
             .store
             .requests_page(
@@ -3108,6 +3113,7 @@ async fn requests(
                     to: to.as_deref(),
                     search: query.get("search").map(String::as_str),
                     status: query.get("status").map(String::as_str),
+                    key_id,
                     provider: query.get("provider").map(String::as_str),
                     provider_attempted: query
                         .get("provider_attempted")

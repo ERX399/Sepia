@@ -144,6 +144,9 @@ pub struct RequestFilters<'a> {
     pub to: Option<&'a str>,
     pub search: Option<&'a str>,
     pub status: Option<&'a str>,
+    /// Exact client-key scope (issue #26): key names are not unique, so the
+    /// console filters by id, never by name.
+    pub key_id: Option<i64>,
     pub provider: Option<&'a str>,
     /// Match requests with ANY attempt on the provider (failed legs included)
     /// instead of only the provider that finally served them (issue #25).
@@ -1154,6 +1157,9 @@ fn push_request_filters<'a>(
     }
     if let Some(status) = filters.status {
         query.push(" AND r.status = ").push_bind(status);
+    }
+    if let Some(key_id) = filters.key_id {
+        query.push(" AND r.client_key_id = ").push_bind(key_id);
     }
     if let Some(provider) = filters.provider {
         if filters.provider_attempted {
