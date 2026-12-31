@@ -295,10 +295,20 @@ pub fn effective_mirrors(stored: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// Every URL the archive may be fetched from, fastest-route candidates
-/// first and the official URL last; a prefix already naming the asset URL
-/// yields only that URL.
+/// GitHub accelerators proxy GitHub release downloads only: an archive served
+/// from anywhere else (a custom `SEPIA_UPDATE_SOURCE` hosting its own files)
+/// has no mirrored route and is downloaded from its own URL alone.
+pub fn is_github_asset_url(asset_url: &str) -> bool {
+    asset_url.starts_with("https://github.com/")
+}
+
+/// Every URL the archive may be fetched from, mirror candidates first and the
+/// official URL last. Only a GitHub asset URL gets mirrored; a prefix that
+/// already produces the asset URL yields that URL once.
 pub fn mirror_urls(mirrors: &[String], asset_url: &str) -> Vec<String> {
+    if !is_github_asset_url(asset_url) {
+        return vec![asset_url.to_string()];
+    }
     let mut urls = Vec::with_capacity(mirrors.len() + 1);
     for mirror in mirrors {
         let url = format!("{mirror}{asset_url}");
@@ -377,6 +387,10 @@ impl MirrorRoutes {
         asset_url: &str,
     ) -> Vec<String> {
         let urls = mirror_urls(mirrors, asset_url);
+        // Nothing to rank: the official URL alone is not probed.
+        if urls.len() == 1 {
+            return urls;
+        }
         {
             let ranking = self
                 .0
@@ -1336,19 +1350,14 @@ pub async fn stage_release(
     data_directory: &Path,
     release: &Release,
     job: &UpdateJobs,
-    // Candidate archive URLs, best route first; empty = the official URL only.
-    archive_routes: &[String],
+    // Speed ranking of the download routes and the accelerator prefixes in
+    // effect; no prefix means the official URL alone and no probe.
+    routes: &MirrorRoutes,
+    mirrors: &[String],
 ) -> (Result<(), String>, Option<bool>) {
     let mut proxy_health: Option<bool> = None;
     let stage = async {
         let (archive_url, checksum_url, package_prefix) = release_asset_urls(release)?;
-        // Accelerator routes first, the official URL last; every route gets
-        // one attempt of the download budget, so one dead mirror is a retry
-        // on the next route rather than a failed update.
-        let mut candidates = archive_routes.to_vec();
-        if !candidates.iter().any(|url| url == &archive_url) {
-            candidates.push(archive_url.clone());
-        }
         let version = release.version.to_string();
         let updates = updates_directory(data_directory);
         tokio::fs::create_dir_all(&updates)
@@ -1380,6 +1389,12 @@ pub async fn stage_release(
         let checksum_bytes =
             capped_body(checksum_response, MAX_SHA_BYTES, "checksum download").await?;
         let expected = parse_sha256_sidecar(&String::from_utf8_lossy(&checksum_bytes))?;
+        // Ranked only now: no archive request (not even a speed probe) goes
+        // out before the checksum is in hand. Accelerator routes come first
+        // and the official URL last; every route gets one attempt of the
+        // download budget, so one dead mirror is a retry on the next route
+        // rather than a failed update.
+        let candidates = routes.candidates(client, mirrors, &archive_url).await;
         let temporary = updates.join(format!(".download-{}.tar.gz", uuid::Uuid::new_v4()));
         let result = async {
             let progress = |downloaded: u64, total: Option<u64>| job.progress(downloaded, total);
@@ -1627,32 +1642,22 @@ async fn install_update(
     release: Release,
     operation: crate::maintenance::OperationGuard,
 ) {
-    // Speed-rank the accelerator routes for this archive once per TTL.
+    // The accelerator prefixes in effect; the ranking itself happens inside
+    // `stage_release`, once the checksum is verified.
     let stored = state
         .store
         .settings()
         .await
         .ok()
         .and_then(|map| map.get("update_mirrors").cloned());
-    let archive_routes = match release_asset_urls(&release) {
-        Ok((archive_url, _, _)) => {
-            state
-                .update_routes
-                .candidates(
-                    &client.client,
-                    &effective_mirrors(stored.as_ref()),
-                    &archive_url,
-                )
-                .await
-        }
-        Err(_) => Vec::new(),
-    };
+    let mirrors = effective_mirrors(stored.as_ref());
     let (staged, stage_health) = stage_release(
         &client.client,
         &state.data_directory,
         &release,
         &state.self_update,
-        &archive_routes,
+        &state.update_routes,
+        &mirrors,
     )
     .await;
     if let Some(healthy) = stage_health {
@@ -1720,6 +1725,30 @@ mod tests {
             mirror_urls(&["".to_string()], asset),
             vec![asset.to_string()]
         );
+        // Accelerators proxy GitHub only: an archive hosted elsewhere (a
+        // custom release source, a test double) is never routed through them.
+        let own = "http://127.0.0.1:9/download/sepia-1.tar.gz";
+        assert_eq!(
+            mirror_urls(&["https://m1/".to_string()], own),
+            vec![own.to_string()]
+        );
+        assert!(is_github_asset_url(asset));
+        assert!(!is_github_asset_url(own));
+        assert!(!is_github_asset_url("https://github.example.com/x.tar.gz"));
+    }
+
+    #[tokio::test]
+    async fn a_single_route_is_not_probed() {
+        // A non-GitHub asset has one route and is not probed: the client
+        // points at a closed port, so a probe would fail slowly.
+        let urls = MirrorRoutes::default()
+            .candidates(
+                &reqwest::Client::new(),
+                &["https://m1/".to_string()],
+                "http://127.0.0.1:9/download/sepia-1.tar.gz",
+            )
+            .await;
+        assert_eq!(urls, vec!["http://127.0.0.1:9/download/sepia-1.tar.gz"]);
     }
 
     #[test]
