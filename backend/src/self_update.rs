@@ -336,8 +336,17 @@ pub struct MirrorRoutes(std::sync::Arc<std::sync::Mutex<MirrorRanking>>);
 #[derive(Default)]
 struct MirrorRanking {
     asset_url: String,
+    mirrors: Vec<String>,
     ranked_at: Option<std::time::Instant>,
     urls: Vec<String>,
+}
+
+fn mirror_ranking_matches(ranking: &MirrorRanking, mirrors: &[String], asset_url: &str) -> bool {
+    ranking.asset_url == asset_url
+        && ranking.mirrors == mirrors
+        && ranking
+            .ranked_at
+            .is_some_and(|at| at.elapsed() < MIRROR_RANKING_TTL)
 }
 
 /// One route's probe result, as the console's speed test reports it.
@@ -396,12 +405,7 @@ impl MirrorRoutes {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if ranking.asset_url == asset_url
-                && ranking.urls.len() == urls.len()
-                && ranking
-                    .ranked_at
-                    .is_some_and(|at| at.elapsed() < MIRROR_RANKING_TTL)
-            {
+            if mirror_ranking_matches(&ranking, mirrors, asset_url) {
                 return ranking.urls.clone();
             }
         }
@@ -412,6 +416,7 @@ impl MirrorRoutes {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = MirrorRanking {
             asset_url: asset_url.to_string(),
+            mirrors: mirrors.to_vec(),
             ranked_at: Some(std::time::Instant::now()),
             urls: ordered.clone(),
         };
@@ -1749,6 +1754,21 @@ mod tests {
             )
             .await;
         assert_eq!(urls, vec!["http://127.0.0.1:9/download/sepia-1.tar.gz"]);
+    }
+
+    #[test]
+    fn mirror_ranking_cache_key_includes_the_complete_mirror_list() {
+        let asset = "https://github.com/o/r/releases/download/v/a.tar.gz";
+        let old = vec!["https://old.example/".to_string()];
+        let ranking = MirrorRanking {
+            asset_url: asset.into(),
+            mirrors: old.clone(),
+            ranked_at: Some(std::time::Instant::now()),
+            urls: mirror_urls(&old, asset),
+        };
+        let new = vec!["https://new.example/".to_string()];
+        assert!(!mirror_ranking_matches(&ranking, &new, asset));
+        assert!(mirror_ranking_matches(&ranking, &old, asset));
     }
 
     #[test]
