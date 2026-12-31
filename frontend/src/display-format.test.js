@@ -14,7 +14,9 @@ import {
 } from './display-format.ts'
 import { formatCostMicros, formatCount } from './usage.ts'
 import { formatFull, formatPerRequest, formatTokensCompact } from './overview-dashboard.ts'
-import { formatContext, formatPrice } from './model-plaza.ts'
+import {
+  channelPriceDraft, channelPriceInput, formatContext, formatPrice, formatReferencePrice, formatUsdPrice,
+} from './model-plaza.ts'
 import { buildReceiptSheet } from './overview-receipt.ts'
 
 const zh = { chinaMode: true, exchangeRate: 7.2, locale: 'zh-CN' }
@@ -62,6 +64,22 @@ test('plaza prices and context switch on China mode', () => {
   assert.equal(formatPrice(3_000_000, usd), '$3.00')
   assert.equal(formatContext(128_000, zh), '12.80 万')
   assert.equal(formatContext(128_000, usd), '128K')
+})
+
+test('plaza reference prices follow the display currency while editing stays in USD', (t) => {
+  const previous = displayPrefs()
+  t.after(() => syncDisplayPrefs(previous))
+  const channel = { inputPriceMicros: 3_000_000, outputPriceMicros: 6_000_000 }
+  for (const [prefs, currency, reference] of [[zh, 'CNY', '¥21.6'], [usd, 'USD', '$3.00']]) {
+    syncDisplayPrefs(prefs)
+    assert.equal(currencyCode(), currency)
+    assert.equal(formatReferencePrice(3000), reference)
+    assert.equal(formatUsdPrice(channel.inputPriceMicros), '$3.00')
+    assert.equal(formatUsdPrice(null), '—')
+    const draft = channelPriceDraft(channel)
+    assert.equal(draft.input, '3')
+    assert.equal(channelPriceInput(1, 'demo', draft).input_price_micros, channel.inputPriceMicros)
+  }
 })
 
 test('formatUsdString and costDisplayValue convert only in China mode', () => {

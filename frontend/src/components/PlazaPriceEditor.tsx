@@ -5,7 +5,7 @@ import { useWorkspace, useTranslation } from '../workspace'
 import {
   channelPriceDraft,
   channelPriceInput,
-  formatPrice,
+  formatUsdPrice,
   priceFields,
   type ModelMeta,
   type PlazaChannel,
@@ -105,7 +105,7 @@ export function PlazaPriceEditor({
         {priceFields.map((field) => (
           <label className="plaza-editor-row tabular" key={field.key}>
             <span>{t(field.label)} <InfoTip text={t(field.hint)} /></span>
-            <span>{formatPrice(channel[field.channel])}</span>
+            <span>{formatUsdPrice(channel[field.channel])}</span>
             <input
               className="field"
               type="number"
