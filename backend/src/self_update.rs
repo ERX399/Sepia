@@ -1392,7 +1392,7 @@ mod tests {
         assert!(!hints.stale(now + HINT_TTL));
         assert!(hints.stale(now + HINT_TTL + chrono::Duration::seconds(1)));
         assert_eq!(hints.snapshot().latest_version.as_deref(), Some("999.0.0"));
-        assert_eq!(hints.snapshot().update_available, true);
+        assert!(hints.snapshot().update_available);
 
         // One refresh at a time: the second claim waits for the first to end.
         assert!(hints.begin_refresh());
