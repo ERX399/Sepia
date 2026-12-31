@@ -417,42 +417,7 @@ fn start_background(state: &AppState) {
             return;
         };
         loop {
-            if let Some(activity) = proxy_state.maintenance().try_activity() {
-                // A replica mirrors the entries its primary refreshes.
-                let replica = proxy_state.store.site_role().await
-                    == sepia_gateway::replication::SiteRole::Replica;
-                if !replica && let Ok(due) = proxy_state.store.due_proxy_subscriptions().await {
-                    for subscription in due {
-                        let before =
-                            pool_entry_fingerprint(&proxy_state.store, subscription.pool_id).await;
-                        if let Err(message) = proxy_state
-                            .store
-                            .refresh_proxy_subscription(
-                                subscription.id,
-                                &client,
-                                &proxy_state.keys,
-                                None,
-                            )
-                            .await
-                        {
-                            eprintln!("proxy subscription sweep failed: {message}");
-                            continue;
-                        }
-                        if before
-                            != pool_entry_fingerprint(&proxy_state.store, subscription.pool_id)
-                                .await
-                        {
-                            // The node list changed: replicas re-read it.
-                            let _ = proxy_state.store.bump_config_version().await;
-                            proxy_state.events.publish(&["providers", "routes"]);
-                        }
-                    }
-                }
-                if let Ok(ids) = proxy_state.store.proxy_entry_ids().await {
-                    proxy_state.proxies.prune_clients(&ids);
-                }
-                drop(activity);
-            }
+            run_proxy_sweep_once(&proxy_state, &client).await;
             tokio::time::sleep(Duration::from_secs(60)).await;
         }
     });
@@ -617,31 +582,117 @@ fn process_running(pid: u32) -> bool {
     }
 }
 
-/// Identity + credential-presence snapshot of a pool's entries: the sweep
-/// publishes SSE only when a refresh actually changed the set (including
-/// password rotations, which keep the entry id but change the outbound URL).
-async fn pool_entry_fingerprint(
-    store: &sepia_gateway::Store,
-    pool_id: i64,
-) -> Vec<(i64, String, String, i64, String, bool, bool, Option<i64>)> {
-    store
-        .proxy_entries(pool_id)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| {
-            (
-                entry.id,
-                entry.scheme,
-                entry.host,
-                entry.port,
-                entry.username,
-                entry.has_secret,
-                entry.is_tunnel,
-                entry.local_port,
+async fn run_proxy_sweep_once(state: &AppState, client: &reqwest::Client) {
+    let Some(_activity) = state.maintenance().try_activity() else {
+        return;
+    };
+    // A replica mirrors the entries its primary refreshes.
+    if state.store.site_role().await != sepia_gateway::replication::SiteRole::Replica
+        && let Ok(due) = state.store.due_proxy_subscriptions().await
+    {
+        for subscription in due {
+            if let Err(message) = sepia_gateway::proxy_refresh::refresh_scheduled_subscription(
+                state,
+                subscription.id,
+                client,
             )
-        })
-        .collect()
+            .await
+            {
+                eprintln!("proxy subscription sweep failed: {message}");
+            }
+        }
+    }
+    if let Ok(ids) = state.store.proxy_entry_ids().await {
+        state.proxies.prune_clients(&ids);
+    }
+}
+
+#[cfg(test)]
+mod proxy_sweep_tests {
+    use super::{AppState, Duration, run_proxy_sweep_once};
+    use axum::{Router, extract::State, http::Uri};
+    use sepia_gateway::{Store, replication::SiteRole};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    #[tokio::test]
+    async fn sweep_respects_maintenance_and_replica_role_and_continues_after_failure() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Router::new()
+            .fallback(
+                |State(calls): State<Arc<AtomicUsize>>, uri: Uri| async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    if uri.path() == "/empty" {
+                        ""
+                    } else {
+                        "http://127.0.0.1:8001"
+                    }
+                },
+            )
+            .with_state(calls.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for replica in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::connect(&directory.path().join("sweep.db"))
+                .await
+                .unwrap();
+            if replica {
+                let label = format!("sample {}", address.port());
+                store
+                    .bootstrap_with_role(
+                        &format!("column{}", address.port()),
+                        &label,
+                        &label,
+                        &label,
+                        Some(SiteRole::Replica),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let state = AppState::for_testing(store.clone()).await;
+            let pool = store.create_proxy_pool("Sweep", 3, 60).await.unwrap();
+            for path in ["empty", "nodes"] {
+                store
+                    .create_proxy_subscription(
+                        pool.id,
+                        &format!("http://{address}/{path}"),
+                        "raw",
+                        3600,
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let mut events = state.events.subscribe();
+            let guard = state
+                .maintenance()
+                .enter(Duration::from_secs(1))
+                .await
+                .unwrap();
+            run_proxy_sweep_once(&state, &client).await;
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            drop(guard);
+            run_proxy_sweep_once(&state, &client).await;
+            if replica {
+                assert_eq!(calls.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(calls.load(Ordering::Relaxed), 2);
+                assert_eq!(store.proxy_entries(pool.id).await.unwrap().len(), 1);
+                assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+                run_proxy_sweep_once(&state, &client).await;
+                assert_eq!(calls.load(Ordering::Relaxed), 2);
+            }
+            assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        }
+        server.abort();
+    }
 }
 
 #[cfg(test)]

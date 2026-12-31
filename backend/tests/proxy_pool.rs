@@ -4,6 +4,9 @@
 //! test: a reqwest client with `Proxy::all` sends `http://` targets to the proxy
 //! in absolute form, so a server bound as the proxy entry sees the request only
 //! when traffic actually went through the pool.
+#[path = "support/scheduled_proxy.rs"]
+mod scheduled_proxy;
+
 use axum::{Router, extract::State, response::IntoResponse, routing::any};
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
@@ -1529,6 +1532,9 @@ async fn manual_refresh_runs_as_a_job_with_progress_and_can_be_cancelled() {
         "a foreign pool id must not start a job"
     );
 
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut events = state.events.subscribe();
+
     // POST answers at once while the feed holds the rest of its body.
     let accepted = tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -1544,6 +1550,7 @@ async fn manual_refresh_runs_as_a_job_with_progress_and_can_be_cancelled() {
     assert_eq!(job["pool_id"], json!(pool_id));
     assert!(job["result"].is_null() && job["error"].is_null());
     started.await.unwrap();
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
     let maintenance = state.maintenance();
     assert!(
         maintenance
@@ -1603,6 +1610,8 @@ async fn manual_refresh_runs_as_a_job_with_progress_and_can_be_cancelled() {
         "a cancelled refresh must not merge"
     );
 
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+
     // The cancelled fetch closed the feed side; a second refresh is not held
     // and ends done with the merged nodes and the counts on its result.
     drop(release);
@@ -1616,6 +1625,13 @@ async fn manual_refresh_runs_as_a_job_with_progress_and_can_be_cancelled() {
     assert!(subscription.last_refreshed_at.is_some());
     assert_eq!(subscription.last_imported, 2);
     assert_eq!(store.proxy_entries(pool_id).await.unwrap().len(), 2);
+
+    let domains = tokio::time::timeout(std::time::Duration::from_secs(2), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(domains, ["providers", "routes"]);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
 
     // Deleting the subscription forgets its finished job: a reused id never
     // reports the deleted feed's outcome.
@@ -2731,4 +2747,202 @@ async fn candidates_respect_subscription_and_entry_switches_independently() {
         .await
         .unwrap();
     assert!(candidate_ids().await.is_empty());
+}
+
+#[tokio::test]
+async fn scheduled_plain_rotation_advances_version_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("scheduled.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store).await;
+    scheduled_proxy::assert_scheduled_merges(&state).await;
+}
+
+#[tokio::test]
+async fn scheduled_merge_rolls_back_on_update_failure_and_repairs_unreadable_values() {
+    use scheduled_proxy::plain_node;
+    use sepia_gateway::proxy_refresh::refresh_scheduled_subscription;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("rollback.db");
+    let store = Store::connect(&path).await.unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let database = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let pool = store.create_proxy_pool("Rollback", 3, 60).await.unwrap();
+    let pair = |revision| format!("{}\nhttp://127.0.0.1:8002", plain_node(revision));
+    let body = Arc::new(Mutex::new(pair(1)));
+    let feed = feed_server(body.clone()).await;
+    let sub = store
+        .create_proxy_subscription(pool.id, &format!("http://{feed}"), "raw", 3600, true)
+        .await
+        .unwrap();
+    store
+        .refresh_proxy_subscription(sub.id, &client, &state.keys, None)
+        .await
+        .unwrap();
+    let id = store.proxy_entries(pool.id).await.unwrap()[0].id;
+
+    let check = async |input: String, expected: Option<bool>, present: bool| {
+        *body.lock().unwrap() = input;
+        let mut events = state.events.subscribe();
+        let before = store.config_version().await.unwrap();
+        let result = refresh_scheduled_subscription(&state, sub.id, &client).await;
+        assert_eq!(result.ok(), expected);
+        let entries = store.proxy_entries(pool.id).await.unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].id, id);
+        assert_eq!(entries[0].has_secret, present);
+        let status = store.proxy_subscription(pool.id, sub.id).await.unwrap();
+        assert_eq!(status.last_error.is_empty(), expected.is_some());
+        let after = store.config_version().await.unwrap();
+        if expected == Some(true) {
+            assert_eq!(after, before + 1);
+            assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+        } else {
+            assert_eq!(after, before);
+        }
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    };
+    check(String::new(), None, true).await;
+    // Abort the second update after the first node has lost its value.
+    sqlx::query("CREATE TRIGGER stop_merge BEFORE UPDATE ON proxy_entries WHEN OLD.port = 8002 BEGIN SELECT RAISE(ABORT, 'stop merge'); END")
+        .execute(&database).await.unwrap();
+    check(pair(0), None, true).await;
+    sqlx::query("DROP TRIGGER stop_merge")
+        .execute(&database)
+        .await
+        .unwrap();
+    check(pair(0), Some(true), false).await;
+    check(pair(1), Some(true), true).await;
+    sqlx::query("UPDATE proxy_entries SET secret_ciphertext = '' WHERE id = ?")
+        .bind(id)
+        .execute(&database)
+        .await
+        .unwrap();
+    check(pair(1), Some(true), true).await;
+    check(pair(1), Some(false), true).await;
+}
+
+#[tokio::test]
+async fn stale_or_deleted_scheduled_download_cannot_publish() {
+    use sepia_gateway::proxy_refresh::refresh_scheduled_subscription;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("stale.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let pool = store.create_proxy_pool("Stale", 3, 60).await.unwrap();
+    for delete in [false, true] {
+        let (feed, started, release) = paused_feed("http://127.0.0.1:8001").await;
+        let sub = store
+            .create_proxy_subscription(pool.id, &format!("http://{feed}"), "raw", 3600, true)
+            .await
+            .unwrap();
+        let mut events = state.events.subscribe();
+        let before = store.config_version().await.unwrap();
+        let (result, ()) = tokio::join!(
+            refresh_scheduled_subscription(&state, sub.id, &client),
+            async {
+                tokio::time::timeout(std::time::Duration::from_secs(5), started)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if delete {
+                    store
+                        .delete_proxy_subscription(pool.id, sub.id)
+                        .await
+                        .unwrap();
+                } else {
+                    store
+                        .update_proxy_subscription(pool.id, sub.id, None, "raw", 7200, true)
+                        .await
+                        .unwrap();
+                }
+                release.send(()).unwrap();
+            }
+        );
+        assert!(result.is_err());
+        assert!(store.proxy_entries(pool.id).await.unwrap().is_empty());
+        if !delete {
+            let current = store.proxy_subscription(pool.id, sub.id).await.unwrap();
+            assert_eq!(current.refresh_seconds, 7200);
+            assert!(current.last_error.is_empty() && current.last_refreshed_at.is_none());
+        }
+        assert_eq!(store.config_version().await.unwrap(), before);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    }
+}
+
+#[tokio::test]
+async fn scheduled_tunnel_reencryption_keeps_health_and_spec_changes_publish() {
+    use sepia_gateway::proxy_refresh::refresh_scheduled_subscription;
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("tunnel-merge.db"))
+        .await
+        .unwrap();
+    let state = AppState::for_testing(store.clone()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let pool = store.create_proxy_pool("Tunnel", 3, 60).await.unwrap();
+    let node = |revision| {
+        let mut url = url::Url::parse("trojan://127.0.0.1:8100").unwrap();
+        url.set_username(&format!("row{revision}")).unwrap();
+        url.to_string()
+    };
+    let body = Arc::new(Mutex::new(node(1)));
+    let feed = feed_server(body.clone()).await;
+    let sub = store
+        .create_proxy_subscription(pool.id, &format!("http://{feed}"), "raw", 3600, true)
+        .await
+        .unwrap();
+    store
+        .refresh_proxy_subscription(sub.id, &client, &state.keys, None)
+        .await
+        .unwrap();
+    let original = store.proxy_entries(pool.id).await.unwrap().remove(0);
+    assert!(original.is_tunnel);
+    store
+        .record_proxy_outcome(original.id, false, 5, "offline", 3, 60)
+        .await
+        .unwrap();
+    let mut events = state.events.subscribe();
+    let before = store.config_version().await.unwrap();
+    assert!(
+        !refresh_scheduled_subscription(&state, sub.id, &client)
+            .await
+            .unwrap()
+    );
+    let same = store.proxy_entries(pool.id).await.unwrap().remove(0);
+    assert_eq!(
+        (same.id, same.local_port),
+        (original.id, original.local_port)
+    );
+    assert_eq!(
+        store.proxy_health(pool.id).await.unwrap()[&same.id].consecutive_failures,
+        1
+    );
+    assert_eq!(store.config_version().await.unwrap(), before);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+
+    *body.lock().unwrap() = node(2);
+    assert!(
+        refresh_scheduled_subscription(&state, sub.id, &client)
+            .await
+            .unwrap()
+    );
+    let entries = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_ne!(entries[0].id, original.id);
+    assert_eq!(store.config_version().await.unwrap(), before + 1);
+    assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
 }

@@ -15,6 +15,11 @@
 //! the environment variable the remote test reports an explicit SKIPPED line
 //! and leaves the backend unexercised, which is visible in `--nocapture` logs.
 
+#[path = "support/group_events.rs"]
+mod group_events;
+#[path = "support/scheduled_proxy.rs"]
+mod scheduled_proxy;
+
 use sepia_gateway::{
     KeyStore, NewProvider, NewRoute, ProviderProtocol, Store, UpsertClientKey,
     database::{DatabaseKind, install_drivers},
@@ -415,6 +420,250 @@ async fn assert_enable_endpoints_reject_a_missing_resource(
     }
 }
 
+async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState, session: &str) {
+    use axum::{Router, body::Body, http::Request, routing::get};
+    use sepia_gateway::proxy_refresh::refresh_scheduled_subscription;
+    use std::sync::{Arc, Mutex};
+    use tokio::{sync::broadcast::error::TryRecvError, time::Duration};
+    use tower::ServiceExt;
+
+    let Backend::Server(url) = backend else {
+        return; // SQLite already holds the writer lock before reading entries.
+    };
+    let side = sqlx::any::AnyPoolOptions::new()
+        .max_connections(2)
+        .connect(url)
+        .await
+        .unwrap();
+    let store = &state.store;
+    let pool = store
+        .create_proxy_pool("Concurrent edits", 3, 60)
+        .await
+        .unwrap();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let first = "http://127.0.0.1:8002";
+    let pair = |revision| format!("{first}\n{}", scheduled_proxy::plain_node(revision));
+    let body = Arc::new(Mutex::new(pair(1)));
+    let response = body.clone();
+    let app = Router::new().route(
+        "/",
+        get(move || async move { response.lock().unwrap().clone() }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed = format!("http://{}/", listener.local_addr().unwrap());
+    let server = tokio::spawn(axum::serve(listener, app).into_future());
+    let sub = store
+        .create_proxy_subscription(pool.id, &feed, "raw", 3600, true)
+        .await
+        .unwrap();
+    store
+        .refresh_proxy_subscription(sub.id, &client, &state.keys, None)
+        .await
+        .unwrap();
+    let initial = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(initial.len(), 2);
+    assert!(initial[1].has_secret);
+    let refresh = || refresh_scheduled_subscription(state, sub.id, &client);
+    let mark = &backend.marks(1)[0];
+    let probe = format!("SELECT id FROM proxy_entries WHERE id = {mark} FOR UPDATE SKIP LOCKED");
+    let clear = format!(
+        "UPDATE proxy_entries SET secret_nonce = NULL, secret_ciphertext = NULL WHERE id = {mark}"
+    );
+    let delete = format!("DELETE FROM proxy_entries WHERE id = {mark}");
+
+    // Hold the second row with a direct write outside the shared lock.
+    let hold_entry = async |sql: &str, target: i64| {
+        let mut edit = side.begin().await.unwrap();
+        let result = sqlx::query(sql)
+            .bind(target)
+            .execute(&mut *edit)
+            .await
+            .unwrap();
+        assert_eq!(result.rows_affected(), 1);
+        edit
+    };
+    let race = async |sql: &str, target: i64, input: String, expected: bool| {
+        *body.lock().unwrap() = input;
+        let before = store.config_version().await.unwrap();
+        let mut events = state.events.subscribe();
+        // Commit the edit only once the merge has locked the first row.
+        let edit = hold_entry(sql, target).await;
+        let (changed, ()) = tokio::join!(refresh(), async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let mut observer = side.begin().await.unwrap();
+                    let row = sqlx::query(&probe)
+                        .bind(initial[0].id)
+                        .fetch_optional(&mut *observer)
+                        .await
+                        .unwrap();
+                    observer.rollback().await.unwrap();
+                    if row.is_none() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("merge never locked the first entry");
+            edit.commit().await.unwrap();
+        });
+        assert_eq!(changed.unwrap(), expected);
+        let entries = store.proxy_entries(pool.id).await.unwrap();
+        assert_eq!(entries[0].id, initial[0].id);
+        let after = store.config_version().await.unwrap();
+        if expected {
+            assert_eq!(after, before + 1);
+            assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+        } else {
+            assert_eq!(after, before);
+        }
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        // A silent replay also checks the persisted value without exposing it.
+        assert!(!refresh().await.unwrap());
+        assert_eq!(store.config_version().await.unwrap(), after);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+        entries
+    };
+
+    // Restore a concurrently cleared value, reinsert a deleted node still
+    // in the feed, then stay silent if the deleted node also left the feed.
+    let restored = race(&clear, initial[1].id, pair(1), true).await;
+    assert_eq!(restored.len(), 2);
+    assert_eq!(restored[1].id, initial[1].id);
+    assert!(restored[1].has_secret);
+    let replaced = race(&delete, restored[1].id, pair(2), true).await;
+    assert_eq!(replaced.len(), 2);
+    assert_ne!(replaced[1].id, restored[1].id);
+    assert!(replaced[1].has_secret);
+
+    // Hold an edit on the second entry, queue the admin DELETE behind it,
+    // then queue the merge behind the DELETE. Observe only this test database's
+    // statements so the edit cannot commit before both writers are waiting.
+    let active = if url.starts_with("postgres") {
+        "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() \
+         AND wait_event_type = 'Lock' AND query LIKE $1"
+    } else {
+        "SELECT 1 FROM information_schema.processlist WHERE db = DATABASE() \
+         AND id <> CONNECTION_ID() AND info LIKE ?"
+    };
+    let wait_for = async |statement: &str| {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while sqlx::query(active)
+                .bind(statement)
+                .fetch_optional(&side)
+                .await
+                .unwrap()
+                .is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("never observed blocked statement {statement}"));
+    };
+    let before = store.config_version().await.unwrap();
+    let mut events = state.events.subscribe();
+    let target = replaced[1].id;
+    let mut edit = hold_entry(&clear, target).await;
+    let router = sepia_gateway::server::app(state.clone());
+    let cookie = format!("sepia_session={session}");
+    let request = Request::delete(format!("/api/v1/proxy-pools/{}/entries/{target}", pool.id))
+        .header("cookie", &cookie)
+        .body(Body::empty())
+        .unwrap();
+    let remove = router.clone().oneshot(request);
+    let (deleted, changed) = tokio::join!(remove, async {
+        wait_for("DELETE FROM proxy_entries%").await;
+        let writer =
+            sqlx::query("SELECT id FROM sepia_write_lock WHERE id = 1 FOR UPDATE SKIP LOCKED")
+                .fetch_optional(&mut *edit)
+                .await
+                .unwrap();
+        assert!(writer.is_none(), "DELETE must hold the shared writer lock");
+        let (changed, ()) = tokio::join!(refresh(), async {
+            wait_for("SELECT id FROM sepia_write_lock%").await;
+            edit.commit().await.unwrap();
+        });
+        changed
+    });
+    assert_eq!(deleted.unwrap().status(), 200);
+    assert!(changed.unwrap());
+    let merged = store.proxy_entries(pool.id).await.unwrap();
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].id, initial[0].id);
+    assert_ne!(merged[1].id, target);
+    assert!(merged[1].has_secret);
+    assert_eq!(store.config_version().await.unwrap(), before + 2);
+    for _ in 0..2 {
+        assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+    }
+    assert!(!refresh().await.unwrap());
+    assert_eq!(store.config_version().await.unwrap(), before + 2);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+
+    let remaining = race(&delete, merged[1].id, first.to_owned(), false).await;
+    assert_eq!(remaining.len(), 1);
+
+    // Queue a PUT that omits the secret behind a merge. The edit must keep
+    // the rotated value. If the merge drops the row, only the merge publishes.
+    *body.lock().unwrap() = pair(2);
+    assert!(refresh().await.unwrap());
+    let entry = store.proxy_entries(pool.id).await.unwrap().remove(1);
+    for (input, status, writes) in [(pair(3), 200, 2), (first.to_owned(), 400, 1)] {
+        *body.lock().unwrap() = input;
+        let before = store.config_version().await.unwrap();
+        let mut events = state.events.subscribe();
+        let request = Request::put(format!(
+            "/api/v1/proxy-pools/{}/entries/{}",
+            pool.id, entry.id
+        ))
+        .header("cookie", &cookie)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "scheme": entry.scheme, "host": entry.host, "port": entry.port,
+                "username": entry.username, "enabled": false
+            })
+            .to_string(),
+        ))
+        .unwrap();
+        // Hold the merge at its locking read until the PUT queues for the
+        // shared writer lock, then roll back the temporary change.
+        let blocker = hold_entry(&clear, entry.id).await;
+        let (changed, response) = tokio::join!(refresh(), async {
+            wait_for("SELECT %FROM proxy_entries WHERE pool_id = %FOR UPDATE%").await;
+            let (response, ()) = tokio::join!(router.clone().oneshot(request), async {
+                wait_for("SELECT id FROM sepia_write_lock%").await;
+                blocker.rollback().await.unwrap();
+            });
+            response.unwrap()
+        });
+        assert!(changed.unwrap());
+        assert_eq!(response.status(), status);
+        let entries = store.proxy_entries(pool.id).await.unwrap();
+        let edited = entries.iter().find(|row| row.id == entry.id);
+        if status == 200 {
+            let edited = edited.unwrap();
+            assert!(!edited.enabled);
+            assert!(edited.has_secret);
+        } else {
+            assert!(edited.is_none());
+        }
+        assert_eq!(store.config_version().await.unwrap(), before + writes);
+        for _ in 0..writes {
+            assert_eq!(events.try_recv().unwrap(), ["providers", "routes"]);
+        }
+        // A stale value restored by the PUT would trigger another rotation.
+        assert!(!refresh().await.unwrap());
+        assert_eq!(store.config_version().await.unwrap(), before + writes);
+        assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+    }
+    server.abort();
+    store.delete_proxy_pool(pool.id).await.unwrap();
+    side.close().await;
+}
+
 async fn backend_contract(backend: Backend) {
     let keys = KeyStore::testing();
 
@@ -753,6 +1002,14 @@ async fn backend_contract(backend: Backend) {
         state.store.provider(provider.id).await.unwrap().name,
         "Contract"
     );
+    group_events::channel_group_action_names_publish_after_commit(
+        &state,
+        &format!("sepia_session={session}"),
+        provider.id,
+    )
+    .await;
+    scheduled_proxy::assert_scheduled_merges(&state).await;
+    assert_scheduled_entry_races(&backend, &state, &session).await;
     assert_model_sync_toggle(state.clone(), &session, provider.id).await;
     assert_enable_endpoints_reject_a_missing_resource(
         state.clone(),
