@@ -148,21 +148,31 @@ impl Store {
             })
     }
     pub async fn provider_allowed(&self, key_id: i64, provider_id: i64) -> Result<bool, String> {
+        self.provider_policy_decision(key_id, provider_id)
+            .await?
+            .ok_or_else(|| "provider not found".into())
+    }
+    /// Only a group lookup can return `None`: a stale auxiliary candidate
+    /// disappeared, rather than being denied or failing a storage query.
+    pub(crate) async fn provider_policy_decision(
+        &self,
+        key_id: i64,
+        provider_id: i64,
+    ) -> Result<Option<bool>, String> {
         let policy = self.client_policy(key_id).await?;
         if policy.excluded_providers.contains(&provider_id) {
-            return Ok(false);
+            return Ok(Some(false));
         }
         if policy.allowed_groups.is_empty() {
-            return Ok(true);
+            return Ok(Some(true));
         }
-        let group: String = sqlx::query("SELECT group_id FROM providers WHERE id = ?")
-            .bind(provider_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?
-            .ok_or("provider not found")?
-            .get("group_id");
-        Ok(policy.allowed_groups.contains(&group))
+        let group: Option<String> =
+            sqlx::query_scalar("SELECT group_id FROM providers WHERE id = ?")
+                .bind(provider_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(group.map(|group| policy.allowed_groups.contains(&group)))
     }
     pub async fn channel_groups(&self) -> Result<Vec<crate::store::ChannelGroup>, String> {
         sqlx::query("SELECT id, name, description FROM channel_groups ORDER BY id")

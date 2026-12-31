@@ -361,7 +361,7 @@ async fn only_proxy_rejection_cools_the_node_and_never_retries_direct() {
         assert_eq!(health[&id].consecutive_failures, i64::from(status == 407));
     }
     assert!(matches!(gateway.open(PATHS[0]).await, Err(503)));
-    assert_eq!(gateway.counts().await, (2, 2, 0));
+    assert_eq!(gateway.settled().await, (2, 2, 0));
     assert!(
         matches!(direct.into_std().unwrap().accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
     );
