@@ -711,6 +711,174 @@ mod truncated_2xx {
     }
 }
 
+mod stalled_submission {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+    // Reads the whole POST — so the upstream has received the submission —
+    // counts it, then never answers.
+    async fn stalled_upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let hits = posts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(socket);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert_ne!(stream.read_line(&mut headers).await.unwrap(), 0);
+                }
+                let length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .unwrap()
+                    .1
+                    .trim()
+                    .parse::<usize>()
+                    .unwrap();
+                stream.read_exact(&mut vec![0; length]).await.unwrap();
+                hits.fetch_add(1, Ordering::SeqCst);
+                std::future::pending::<()>().await;
+            }
+        });
+        (address, posts)
+    }
+
+    struct RestoreTimeout(u64);
+
+    impl Drop for RestoreTimeout {
+        fn drop(&mut self) {
+            sepia_gateway::auxiliary::set_attempt_timeout_for_tests(self.0);
+        }
+    }
+
+    // A submission the upstream accepted but never answered within the attempt
+    // budget may already be a billable task. Replaying it (next key, next
+    // candidate, the unlimited 5 s rounds) would create a second one, so the
+    // gateway answers `upstream_outcome_unknown` after exactly one POST.
+    // Idempotent requests keep failing over as before.
+    #[tokio::test]
+    async fn an_accepted_submission_is_not_replayed_after_a_transport_timeout() {
+        let previous = sepia_gateway::auxiliary::set_attempt_timeout_for_tests(2);
+        let _restore = RestoreTimeout(previous);
+        for (path, model, body, submission) in [
+            (
+                "/v1/videos",
+                "sora-2",
+                json!({"model":"sora-2","prompt":"a cat"}),
+                true,
+            ),
+            (
+                "/v1/images/generations",
+                "gpt-image-1",
+                json!({"model":"gpt-image-1","prompt":"a cat"}),
+                true,
+            ),
+            (
+                "/v1/embeddings",
+                "text-embedding-3-small",
+                json!({"model":"text-embedding-3-small","input":"hi"}),
+                false,
+            ),
+        ] {
+            let (stalled, stalled_hits) = stalled_upstream().await;
+            let (healthy, healthy_hits) = upstream().await;
+            let directory = tempfile::tempdir().unwrap();
+            let store = Store::connect(&directory.path().join("stalled.db"))
+                .await
+                .unwrap();
+            let keys = KeyStore::testing();
+            let mut candidates = Vec::new();
+            for (name, endpoint) in [("stalled", stalled), ("healthy", healthy)] {
+                let provider = store
+                    .create_provider(
+                        NewProvider {
+                            name: name.into(),
+                            protocol: ProviderProtocol::OpenAI,
+                            endpoint: format!("http://{endpoint}/v1"),
+                            models: vec![model.into()],
+                            plugin_id: None,
+                            mode: "single".into(),
+                            rewrite: Default::default(),
+                        },
+                        "good-key",
+                        &[],
+                        &keys,
+                    )
+                    .await
+                    .unwrap();
+                candidates.push((provider.id, model.into()));
+            }
+            default_route(&store, candidates).await;
+            // Unlimited: without the fix the gateway would replay every 5 s.
+            store.set_setting("max_attempts", &json!(0)).await.unwrap();
+            let plaintext = client_key(&store, vec!["*".into()]).await;
+            let address = serve(app(AppState::for_testing(store.clone()).await)).await;
+            let response = reqwest::Client::new()
+                .post(format!("http://{address}{path}"))
+                .bearer_auth(&plaintext)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(
+                stalled_hits.load(Ordering::SeqCst),
+                1,
+                "{path}: the stalled upstream sees one POST"
+            );
+            let healthy_paths: Vec<String> = healthy_hits
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|hit| hit.0.clone())
+                .collect();
+            assert_eq!(
+                healthy_paths,
+                if submission {
+                    Vec::new()
+                } else {
+                    vec!["/v1/embeddings".to_owned()]
+                },
+                "{path}"
+            );
+            let requests = store.requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let attempts = store.attempts(&requests[0].id).await.unwrap();
+            assert_eq!(attempts.len(), if submission { 1 } else { 2 }, "{path}");
+            if submission {
+                assert_eq!(response.status(), 502, "{path}");
+                assert_eq!(response.headers()["x-should-retry"], "false", "{path}");
+                let body: Value = response.json().await.unwrap();
+                assert_eq!(body["error"]["code"], "upstream_outcome_unknown", "{path}");
+                assert_eq!(
+                    body["error"]["message"],
+                    "upstream outcome unknown; the task may already exist",
+                    "{path}"
+                );
+                assert_eq!(requests[0].status, "failed");
+                assert_eq!(attempts[0].status, "failed");
+                assert_eq!(
+                    attempts[0].error.as_deref(),
+                    Some("upstream outcome unknown; the task may already exist")
+                );
+            } else {
+                // The timed-out attempt is recorded as a retry, then the next
+                // candidate serves the request.
+                assert_eq!(response.status(), 200, "{path}");
+                assert_eq!(requests[0].status, "success");
+                assert_eq!(attempts[0].status, "retry");
+                assert_eq!(attempts[0].error.as_deref(), Some("upstream timed out"));
+                assert_eq!(attempts[1].status, "success");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn terminal_upstream_error_passes_through_verbatim() {
     let (upstream, _hits) = upstream().await;

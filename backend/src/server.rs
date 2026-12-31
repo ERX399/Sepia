@@ -625,7 +625,9 @@ pub struct ResponseLifecycle {
 }
 impl ResponseLifecycle {
     // Use the same guarded write as explicit cancellation, without aborting
-    // our own task. A competing terminal write owns the response and its history.
+    // our own task; the stored body records that maintenance, not the client,
+    // ended the response. A competing terminal write owns the response and
+    // its history.
     async fn finish_drain(
         &self,
         state: &AppState,
@@ -634,7 +636,7 @@ impl ResponseLifecycle {
     ) -> Response {
         let outcome = match state
             .store
-            .request_response_cancel(self.client_key, &self.id)
+            .interrupt_response_for_maintenance(self.client_key, &self.id)
             .await
         {
             Ok(true) => Some("cancelled"),

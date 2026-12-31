@@ -1721,3 +1721,57 @@ async fn startup_recovery_fails_orphaned_responses_and_preserves_terminals() {
     );
     assert_eq!(restarted.recover_orphaned_responses().await.unwrap(), 0);
 }
+
+// A maintenance freeze and a client cancellation both end a background
+// response as `cancelled`; only the freeze writes an error object, so a
+// client can tell whether it or the gateway stopped the job.
+#[tokio::test]
+async fn maintenance_interruption_and_user_cancellation_write_distinct_errors() {
+    let upstream = Router::new().route("/v1/chat/completions", post(|| async { reply("unused") }));
+    let (_address, store, _key, _directory) = gateway(upstream).await;
+    let request = json!({"model":"chat","input":[{"role":"user","content":"first"}]});
+    let input = vec![
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}),
+    ];
+    for (id, maintenance) in [("user-cancel", false), ("maintenance-cancel", true)] {
+        store
+            .create_response(1, id, "chat", true, None, None, &request, &input)
+            .await
+            .unwrap();
+        store
+            .update_response_json(
+                1,
+                id,
+                "in_progress",
+                &json!({"id":format!("resp_{id}"),"object":"response","status":"in_progress","output":[],"error":null}),
+            )
+            .await
+            .unwrap();
+        let cancelled = if maintenance {
+            store.interrupt_response_for_maintenance(1, id).await
+        } else {
+            store.request_response_cancel(1, id).await
+        };
+        assert!(cancelled.unwrap(), "{id}");
+        let body = store
+            .response(1, id)
+            .await
+            .unwrap()
+            .unwrap()
+            .response_json
+            .unwrap();
+        assert_eq!(body["status"], "cancelled", "{id}");
+        if maintenance {
+            assert_eq!(body["error"]["code"], "server_error", "{id}");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("maintenance"),
+                "{id}"
+            );
+        } else {
+            assert!(body["error"].is_null(), "{id}");
+        }
+    }
+}

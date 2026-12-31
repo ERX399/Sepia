@@ -526,14 +526,24 @@ async fn task_binding_write_failure_is_not_a_successful_submit() {
     assert!(attempts[0].error.as_deref().unwrap().contains("binding"));
 }
 
+// The upstream task exists and is billable once the 2xx body is bound: a
+// local failure afterwards (unreadable usage, a failed settlement) must not
+// withdraw the gateway task id the client polls with.
 #[tokio::test]
-async fn invalid_usage_rolls_back_an_inserted_task_binding() {
+async fn invalid_usage_keeps_the_inserted_task_binding() {
     let gateway = Gateway::new().await;
-    let address = serve(Router::new().fallback(any(|| async {
-        axum::Json(
-            json!({"id":"task-invalid-usage","usage":{"prompt_tokens":-1,"completion_tokens":2}}),
-        )
-    })))
+    let address = serve(Router::new().fallback(any(
+        |method: axum::http::Method| async move {
+            if method == axum::http::Method::GET {
+                return axum::Json(json!({"id":"task-invalid-usage","status":"completed"}))
+                    .into_response();
+            }
+            axum::Json(
+                json!({"id":"task-invalid-usage","usage":{"prompt_tokens":-1,"completion_tokens":2}}),
+            )
+            .into_response()
+        },
+    )))
     .await;
     gateway.provider(address, "video-a").await;
     let response = gateway
@@ -544,12 +554,76 @@ async fn invalid_usage_rolls_back_an_inserted_task_binding() {
         .send()
         .await
         .unwrap();
-    assert_eq!(response.status(), 502);
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    let id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        id.starts_with("task_"),
+        "the reply names the gateway task id"
+    );
     let tasks: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM auxiliary_tasks")
         .fetch_one(&gateway.pool)
         .await
         .unwrap();
-    assert_eq!(tasks, 0);
+    assert_eq!(tasks, 1);
+    let row = gateway.store.requests().await.unwrap().remove(0);
+    assert_eq!(row.status, "failed");
+    let attempts = gateway.store.attempts(&row.id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "failed");
+    assert_eq!(
+        attempts[0].error.as_deref(),
+        Some("upstream usage is invalid")
+    );
+    let poll = gateway.poll(&id, &gateway.key).await;
+    assert_eq!(poll.status(), 200);
+    assert_eq!(poll.json::<Value>().await.unwrap()["id"], id);
+}
+
+#[tokio::test]
+async fn settlement_failure_keeps_the_inserted_task_binding() {
+    let gateway = Gateway::new().await;
+    let (address, hits) = upstream("settlement", "task-1").await;
+    gateway.provider(address, "video-a").await;
+    sqlx::query("CREATE TRIGGER reject_success BEFORE UPDATE OF status ON requests WHEN NEW.status='success' BEGIN SELECT RAISE(FAIL,'injected'); END").execute(&gateway.pool).await.unwrap();
+    let response = gateway
+        .client
+        .post(format!("{}/v1/videos", gateway.url))
+        .bearer_auth(&gateway.key)
+        .json(&json!({"model":"video-a"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-should-retry"], "false");
+    let id = response.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        id.starts_with("task_"),
+        "the reply names the gateway task id"
+    );
+    assert_eq!(hits.lock().unwrap().len(), 1);
+    let row = gateway.store.requests().await.unwrap().remove(0);
+    let attempts = gateway.store.attempts(&row.id).await.unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].status, "failed");
+    assert_eq!(
+        attempts[0].error.as_deref(),
+        Some("request settlement unavailable")
+    );
+    // The injected failure would also reject the poll's own settlement.
+    sqlx::query("DROP TRIGGER reject_success")
+        .execute(&gateway.pool)
+        .await
+        .unwrap();
+    let poll = gateway.poll(&id, &gateway.key).await;
+    assert_eq!(poll.status(), 200);
+    assert_eq!(poll.json::<Value>().await.unwrap()["id"], id);
 }
 
 #[tokio::test]

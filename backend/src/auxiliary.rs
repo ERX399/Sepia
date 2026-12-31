@@ -22,7 +22,11 @@ use axum::{
 };
 use serde_json::{Value, json};
 use sqlx::Row;
-use std::{net::SocketAddr, time::Instant};
+use std::{
+    net::SocketAddr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -67,19 +71,25 @@ struct Prepared {
     batch_tasks: Vec<String>,
 }
 impl Prepared {
+    /// A non-idempotent upstream call that may create a billable job. Once it
+    /// has been sent, the gateway must never replay it on a transport failure.
+    fn is_submission(&self) -> bool {
+        !self.get
+            && (self.task_kind.is_some()
+                || matches!(
+                    self.path.as_str(),
+                    "images/generations"
+                        | "images/edits"
+                        | "audio/speech"
+                        | "audio/transcriptions"
+                        | "audio/translations"
+                ))
+    }
+
     /// Only after receiving a successful upstream response. A local 5xx can
     /// otherwise cause clients to repeat an already billable submission.
     fn error_after_success(&self, status: StatusCode, message: &str) -> Response {
-        let submission = self.task_kind.is_some()
-            || matches!(
-                self.path.as_str(),
-                "images/generations"
-                    | "images/edits"
-                    | "audio/speech"
-                    | "audio/transcriptions"
-                    | "audio/translations"
-            );
-        if self.get || !submission {
+        if !self.is_submission() {
             return error(status, message);
         }
         let mut response = crate::admin::coded_error(status, "upstream_outcome_unknown", message);
@@ -156,6 +166,10 @@ enum BoundedBodyError {
     TooLarge,
 }
 
+/// Recorded and reported when an auxiliary submission may have been accepted
+/// upstream but the attempt failed before the outcome was known.
+const OUTCOME_UNKNOWN: &str = "upstream outcome unknown; the task may already exist";
+
 struct TaskBindingGuard {
     store: Store,
     task_id: String,
@@ -172,14 +186,6 @@ impl TaskBindingGuard {
     }
 
     fn keep(&mut self) {
-        self.armed = false;
-    }
-
-    async fn rollback(&mut self) {
-        let _ = sqlx::query("DELETE FROM auxiliary_tasks WHERE task_id = ?")
-            .bind(&self.task_id)
-            .execute(&self.store.pool)
-            .await;
         self.armed = false;
     }
 }
@@ -925,7 +931,23 @@ fn build_request(
     crate::relay::authorize(builder, crate::protocol::Protocol::OpenAI, secret)
         // Auxiliary tasks (image/video generation) legitimately run far longer
         // than inference first-byte budgets; keep their own total budget.
-        .timeout(std::time::Duration::from_secs(300))
+        .timeout(attempt_timeout())
+}
+
+/// Total budget (seconds) of one auxiliary upstream attempt, from sending the
+/// request to the last response byte. Integration tests shorten it through
+/// `set_attempt_timeout_for_tests`.
+static ATTEMPT_TIMEOUT_SECONDS: AtomicU64 = AtomicU64::new(300);
+
+fn attempt_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(ATTEMPT_TIMEOUT_SECONDS.load(Ordering::Relaxed).max(1))
+}
+
+/// Test support: shortens the auxiliary attempt budget for the whole process
+/// and returns the previous value. Production leaves the default untouched.
+#[doc(hidden)]
+pub fn set_attempt_timeout_for_tests(seconds: u64) -> u64 {
+    ATTEMPT_TIMEOUT_SECONDS.swap(seconds, Ordering::Relaxed)
 }
 
 async fn forward(
@@ -1398,7 +1420,13 @@ async fn forward_inner(
                     let response = match upstream {
                         Ok(response) => response,
                         Err(error) => {
-                            retryable_failure = true;
+                            // A submission the gateway managed to send may have
+                            // been accepted (and billed) before the attempt failed:
+                            // a timeout waiting for headers, or any failure other
+                            // than connecting. Replaying it would create a second
+                            // task, so report the unknown outcome instead.
+                            let outcome_unknown = prepared.is_submission() && !error.is_connect();
+                            retryable_failure = !outcome_unknown;
                             if let Some(route) = route {
                                 state.routing_stats.record(
                                     route.id,
@@ -1427,8 +1455,10 @@ async fn forward_inner(
                                     provider_id: Some(provider.id),
                                     provider_key_id: Some(key_id),
                                     model,
-                                    status: "retry",
-                                    error: Some(if error.is_timeout() {
+                                    status: if outcome_unknown { "failed" } else { "retry" },
+                                    error: Some(if outcome_unknown {
+                                        OUTCOME_UNKNOWN
+                                    } else if error.is_timeout() {
                                         "upstream timed out"
                                     } else {
                                         "upstream unavailable"
@@ -1439,6 +1469,11 @@ async fn forward_inner(
                                 },
                             )
                             .await;
+                            if outcome_unknown {
+                                let _ = guard.complete("failed", 0, 0, None).await;
+                                return prepared
+                                    .error_after_success(StatusCode::BAD_GATEWAY, OUTCOME_UNKNOWN);
+                            }
                             continue 'addresses;
                         }
                     };
@@ -1667,6 +1702,10 @@ async fn forward_inner(
                     // The upstream may already have started a billable job. A
                     // binding error is terminal and must never resubmit it.
                     let mut binding_guard = None;
+                    // The gateway handle of the bound upstream task. Once the
+                    // binding row exists the task is pollable and billable, so
+                    // a later local failure keeps this handle for the client.
+                    let mut task_mapping: Option<(String, String)> = None;
                     let mut binding = if let Some(kind) = prepared.task_kind {
                         match value.as_ref().and_then(extract_task_id) {
                             None => Err((
@@ -1692,7 +1731,7 @@ async fn forward_inner(
                                     state.store.clone(),
                                     task_id.clone(),
                                 ));
-                                Some((id, task_id))
+                                task_mapping = Some((id, task_id));
                             })
                             .map_err(|cause| {
                                 eprintln!("task binding failed for {request_id}: {cause}");
@@ -1703,7 +1742,7 @@ async fn forward_inner(
                             }),
                         }
                     } else {
-                        Ok(None)
+                        Ok(())
                     };
                     let (usage_tokens, usage_error) =
                         match value.as_ref().map(usage_tokens).transpose() {
@@ -1715,16 +1754,6 @@ async fn forward_inner(
                         };
                     if let Some(message) = usage_error {
                         binding = Err((StatusCode::BAD_GATEWAY, message));
-                    }
-                    let outcome = if binding.is_ok() { "success" } else { "failed" };
-                    if let Some(route) = route {
-                        state.routing_stats.record(
-                            route.id,
-                            provider.id,
-                            model,
-                            binding.is_ok(),
-                            first_byte_ms,
-                        );
                     }
                     let (input_tokens, output_tokens, cached_tokens, cache_write_tokens) =
                         usage_tokens;
@@ -1738,6 +1767,44 @@ async fn forward_inner(
                             0,
                         )
                         .await;
+                    let cost = pricing.charge(
+                        input_tokens,
+                        output_tokens,
+                        cached_tokens,
+                        cache_write_tokens,
+                    );
+                    let settled = guard
+                        .complete(
+                            if binding.is_ok() { "success" } else { "failed" },
+                            input_tokens,
+                            output_tokens,
+                            cost,
+                        )
+                        .await;
+                    // A local failure after the upstream's 2xx: the binding
+                    // is unusable or the charge could not be settled.
+                    let local_failure = binding.err().or_else(|| {
+                        settled.as_ref().err().map(|_| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "request settlement unavailable",
+                            )
+                        })
+                    });
+                    let outcome = if local_failure.is_some() {
+                        "failed"
+                    } else {
+                        "success"
+                    };
+                    if let Some(route) = route {
+                        state.routing_stats.record(
+                            route.id,
+                            provider.id,
+                            model,
+                            local_failure.is_none(),
+                            first_byte_ms,
+                        );
+                    }
                     record_attempt(
                         &state,
                         crate::observability::NewAttempt {
@@ -1746,44 +1813,27 @@ async fn forward_inner(
                             provider_key_id: Some(key_id),
                             model,
                             status: outcome,
-                            error: binding.as_ref().err().map(|(_, message)| *message),
+                            error: local_failure.as_ref().map(|(_, message)| *message),
                             input_tokens,
                             output_tokens,
                             latency_ms: attempt_started.elapsed().as_millis() as i64,
                         },
                     )
                     .await;
-                    let cost = pricing.charge(
-                        input_tokens,
-                        output_tokens,
-                        cached_tokens,
-                        cache_write_tokens,
-                    );
-                    if guard
-                        .complete(outcome, input_tokens, output_tokens, cost)
-                        .await
-                        .is_err()
-                    {
-                        if let Some(binding_guard) = binding_guard.as_mut() {
-                            binding_guard.rollback().await;
-                        }
-                        return prepared.error_after_success(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "request settlement unavailable",
-                        );
-                    }
-                    let mapping = match binding {
-                        Ok(mapping) => mapping,
-                        Err((status, message)) => {
-                            if let Some(binding_guard) = binding_guard.as_mut() {
-                                binding_guard.rollback().await;
-                            }
+                    // Without a task handle nothing can be polled later, so the
+                    // failure is reported and SDK replays are discouraged. With
+                    // one, the client keeps the gateway task id: the upstream
+                    // task exists and is billable whatever failed locally.
+                    let kept_after_failure = match local_failure {
+                        Some((status, message)) if task_mapping.is_none() => {
                             return prepared.error_after_success(status, message);
                         }
+                        Some(_) => true,
+                        None => false,
                     };
-                    let bytes = if let Some(mapping) = mapping {
+                    let bytes = if let Some(mapping) = &task_mapping {
                         let value = value.as_mut().expect("task response JSON");
-                        map_task_response(value, &[mapping], false);
+                        map_task_response(value, std::slice::from_ref(mapping), false);
                         value.to_string().into_bytes()
                     } else if !task_mappings.is_empty() {
                         if let Some(value) = value.as_mut() {
@@ -1815,7 +1865,14 @@ async fn forward_inner(
                     if let Some(binding_guard) = binding_guard.as_mut() {
                         binding_guard.keep();
                     }
-                    return passthrough(StatusCode::OK, content_type.as_deref(), bytes);
+                    let mut response = passthrough(StatusCode::OK, content_type.as_deref(), bytes);
+                    if kept_after_failure {
+                        response.headers_mut().insert(
+                            "x-should-retry",
+                            axum::http::HeaderValue::from_static("false"),
+                        );
+                    }
+                    return response;
                 }
             }
         }

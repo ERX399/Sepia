@@ -872,3 +872,150 @@ fn interleaved_response_items_keep_their_announced_identity() {
         assert_eq!(output[usize::from(text_first)]["arguments"], "{\"a\":1}");
     }
 }
+
+// A maintenance freeze stops the gateway from polling a background response
+// the upstream already accepted. The stored outcome must say so: a client
+// that sees a plain cancellation would assume it cancelled the job itself.
+#[tokio::test]
+async fn maintenance_freeze_during_background_polling_records_a_maintenance_error() {
+    use axum::body::Body;
+    use tokio::sync::mpsc;
+
+    let (events, mut polled) = mpsc::unbounded_channel::<()>();
+    let poll_events = events.clone();
+    let upstream = Router::new()
+        .route(
+            "/v1/responses",
+            post(|| async {
+                Json(json!({"id":"resp_job","object":"response","status":"queued","model":"upstream-model","output":[]}))
+            }),
+        )
+        .route(
+            "/v1/responses/resp_job",
+            axum::routing::get(move || {
+                let events = poll_events.clone();
+                async move {
+                    events.send(()).unwrap();
+                    // The job is accepted but never finishes.
+                    std::future::pending::<Body>().await
+                }
+            }),
+        )
+        .route(
+            "/v1/responses/resp_job/cancel",
+            post(|| async { axum::http::StatusCode::OK }),
+        );
+    let upstream = serve(upstream).await;
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::connect(&directory.path().join("maintenance.db"))
+        .await
+        .unwrap();
+    let provider = store
+        .create_provider(
+            NewProvider {
+                name: "Upstream".into(),
+                protocol: ProviderProtocol::OpenAIResponsesOnly,
+                endpoint: format!("http://{upstream}"),
+                models: vec!["upstream-model".into()],
+                plugin_id: None,
+                mode: "single".into(),
+                rewrite: Default::default(),
+            },
+            "upstream-secret",
+            &[],
+            &KeyStore::testing(),
+        )
+        .await
+        .unwrap()
+        .id;
+    store
+        .create_route(NewRoute {
+            slug: "chat".into(),
+            name: "Chat".into(),
+            description: String::new(),
+            patterns: vec!["chat".into()],
+            provider_id: provider,
+            model: "upstream-model".into(),
+            is_default: true,
+            list_members: true,
+            candidates: vec![(provider, "upstream-model".into())],
+            rewrite: Default::default(),
+        })
+        .await
+        .unwrap();
+    let key = store
+        .create_client_key(UpsertClientKey {
+            name: "responses".into(),
+            models: vec!["chat".into()],
+            token_limit: 0,
+            max_amount_micros: 0,
+            rpm: 0,
+            tpm: 0,
+            expires_at: None,
+            secret: None,
+        })
+        .await
+        .unwrap()
+        .plaintext;
+    let state = AppState::for_testing(store.clone()).await;
+    let address = serve(app(state.clone())).await;
+    let client = reqwest::Client::new();
+    let created: Value = client
+        .post(format!("http://{address}/v1/responses"))
+        .bearer_auth(&key)
+        .json(&json!({"model":"chat","input":"start","background":true,
+            "tools":[{"type":"clock"}],
+            "reasoning":{"experimental":{"persistent":{"deadline":"24h"}}}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created["status"], "queued");
+    let id = created["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        polled.recv().await,
+        Some(()),
+        "the upstream job is being polled"
+    );
+    // The freeze waits for the worker, which stops polling and settles.
+    let _freeze = store
+        .maintenance()
+        .enter(std::time::Duration::from_secs(5))
+        .await
+        .unwrap();
+    let stored = store
+        .response(1, id.strip_prefix("resp_").unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, "cancelled");
+    assert!(stored.cancel_requested);
+    let body = stored.response_json.unwrap();
+    assert_eq!(body["status"], "cancelled");
+    assert_eq!(body["error"]["code"], "server_error");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("maintenance")
+    );
+    drop(_freeze);
+    // The client sees the same stored outcome once the freeze is over.
+    let fetched: Value = client
+        .get(format!("http://{address}/v1/responses/{id}"))
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(fetched["status"], "cancelled");
+    assert_eq!(fetched["error"]["code"], "server_error");
+}

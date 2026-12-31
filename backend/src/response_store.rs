@@ -545,6 +545,7 @@ impl super::Store {
         client_key_id: i64,
         id: &str,
         guard: &str,
+        error: Option<Value>,
     ) -> Result<bool, String> {
         let Some(response_json) = self
             .guarded_response_json(&mut *transaction, client_key_id, id, guard)
@@ -552,7 +553,7 @@ impl super::Store {
         else {
             return Ok(false);
         };
-        let response_json = response_json_with_status(response_json, "cancelled", None)?;
+        let response_json = response_json_with_status(response_json, "cancelled", error)?;
         // TRUE keeps the boolean assignment valid on SQLite, PostgreSQL and
         // MySQL (TINYINT(1)); the guard keeps cancellation monotonic.
         let result = sqlx::query(&format!(
@@ -567,10 +568,11 @@ impl super::Store {
         .map_err(|error| error.to_string())?;
         Ok(result.rows_affected() > 0)
     }
-    pub async fn request_response_cancel(
+    async fn cancel_active_response(
         &self,
         client_key_id: i64,
         id: &str,
+        error: Option<Value>,
     ) -> Result<bool, String> {
         let guard = format!("background AND {ACTIVE_STATUSES}");
         let mut transaction = self
@@ -579,7 +581,7 @@ impl super::Store {
             .await
             .map_err(|error| error.to_string())?;
         match self
-            .request_response_cancel_tx(&mut transaction, client_key_id, id, &guard)
+            .request_response_cancel_tx(&mut transaction, client_key_id, id, &guard, error)
             .await
         {
             Ok(cancelled) => {
@@ -594,6 +596,29 @@ impl super::Store {
                 Err(error)
             }
         }
+    }
+    /// A client cancellation: the stored body keeps its `error` untouched.
+    pub async fn request_response_cancel(
+        &self,
+        client_key_id: i64,
+        id: &str,
+    ) -> Result<bool, String> {
+        self.cancel_active_response(client_key_id, id, None).await
+    }
+    /// A maintenance freeze ends a background response the gateway can no
+    /// longer poll. The stored body names the cause so clients can tell it
+    /// from a cancellation they requested.
+    pub async fn interrupt_response_for_maintenance(
+        &self,
+        client_key_id: i64,
+        id: &str,
+    ) -> Result<bool, String> {
+        self.cancel_active_response(
+            client_key_id,
+            id,
+            Some(json!({"code": "server_error", "message": "interrupted by gateway maintenance"})),
+        )
+        .await
     }
     pub async fn create_conversation(
         &self,

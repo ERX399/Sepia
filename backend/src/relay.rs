@@ -163,10 +163,12 @@ pub(crate) async fn poll_persistent_response(
             json!({"status":"failed","output":[],"error":{"code":"server_error","message":message}}),
         )
     };
-    let mut value = match DrainWatch::until(drain, read_persistent_json(response)).await {
-        Some(Ok(value)) => value,
-        Some(Err(_)) => return failed("invalid upstream background submission response"),
-        None => return InterruptedByMaintenance,
+    // The upstream has already accepted this submission: a maintenance freeze
+    // must not discard the reply that names the task. Only a real read error
+    // fails it; the freeze interrupts the polling that follows instead.
+    let mut value = match read_persistent_json(response).await {
+        Ok(value) => value,
+        Err(_) => return failed("invalid upstream background submission response"),
     };
     let active = |value: &Value| matches!(value["status"].as_str(), Some("queued" | "in_progress"));
     if !active(&value) {
