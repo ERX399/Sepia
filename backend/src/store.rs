@@ -416,9 +416,65 @@ where
     .await?;
     Ok(hours)
 }
+/// A private write log for one invocation of plugin.migrate. Reads fall
+/// through to the installed data; a tombstone shadows a stored value. Never
+/// hold the database writer lock across guest execution or host HTTP waits.
+#[derive(Default)]
+struct PluginChanges {
+    edits: Vec<PluginEdit>,
+    bytes: usize,
+    writes: usize,
+}
+
+// Preserve guest order and spelling: two distinct strings may name one SQL
+// row. Even a delete followed by an upsert can change its stored key.
+enum PluginEdit {
+    Kv(String, Option<String>),
+    Secret(String, Option<(String, String)>),
+}
+
+impl PluginChanges {
+    // The guest can reuse its memory across calls; bound the entire buffer,
+    // including deletes. A guest ignoring this error must not commit a prefix.
+    fn reserve(&mut self, bytes: usize) -> Result<(), String> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.writes += 1;
+        self.check_limit()
+    }
+
+    fn check_limit(&self) -> Result<(), String> {
+        if self.bytes > 16 * 1024 * 1024 || self.writes > 4096 {
+            return Err("plugin migration write limit exceeded".into());
+        }
+        Ok(())
+    }
+
+    async fn apply(
+        self,
+        tx: &mut crate::database::DatabaseTransaction<'_>,
+        id: &str,
+    ) -> Result<(), String> {
+        self.check_limit()?;
+        for edit in self.edits {
+            match edit {
+                PluginEdit::Kv(key, value) => {
+                    Store::write_plugin_kv(&mut *tx, id, &key, value.as_deref()).await?;
+                }
+                PluginEdit::Secret(key, value) => {
+                    let pair = value.as_ref().map(|(n, c)| (n.as_str(), c.as_str()));
+                    Store::write_plugin_secret(&mut *tx, id, &key, pair).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: crate::database::DatabasePool,
+    // Only the clone passed to the candidate module has a write set.
+    plugin_changes: Option<std::sync::Arc<std::sync::Mutex<PluginChanges>>>,
     /// Serializes usage-rollup maintenance (`rollup.rs`); shared by every
     /// clone so one pass runs at a time.
     pub(crate) rollup_lock: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -570,6 +626,7 @@ impl Store {
         migrate(&pool, migrations).await?;
         Ok(Self {
             pool,
+            plugin_changes: None,
             rollup_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             retention_running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
@@ -4124,36 +4181,49 @@ impl Store {
             .into_iter()
             .find(|record| record.id == id))
     }
-    pub async fn insert_plugin(&self, record: &PluginRecord, replace: bool) -> Result<(), String> {
-        self.insert_plugin_checked(record, replace, None).await
+    /// This clone is private to one migration. Dropping it (including on a
+    /// timeout) discards the writes; only insert_plugin_checked publishes them.
+    pub(crate) fn for_plugin_migration(&self) -> Self {
+        Self {
+            plugin_changes: Some(Default::default()),
+            ..self.clone()
+        }
     }
-    pub(crate) async fn reviewed_plugin_matches(
+
+    pub async fn insert_plugin(&self, record: &PluginRecord, replace: bool) -> Result<(), String> {
+        self.clone()
+            .insert_plugin_checked(record, replace, None)
+            .await
+    }
+    pub(crate) async fn plugin_matches_install(
         &self,
-        id: &str,
-        sha256: &str,
-        enabled: bool,
+        record: &PluginRecord,
+        previous_sha256: &str,
     ) -> Result<bool, String> {
-        Ok(sqlx::query("SELECT 1 FROM plugins WHERE id = ? AND sha256 = ? AND enabled = ? AND status <> 'uninstalling'")
-            .bind(id)
-            .bind(sha256)
-            .bind(enabled)
+        Ok(sqlx::query("SELECT 1 FROM plugins WHERE id = ? AND sha256 = ? AND installed_at = ? AND enabled = ? AND status <> 'uninstalling'")
+            .bind(&record.id)
+            .bind(previous_sha256)
+            .bind(&record.installed_at)
+            .bind(record.enabled)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| e.to_string())?
             .is_some())
     }
     pub(crate) async fn insert_plugin_checked(
-        &self,
+        self,
         record: &PluginRecord,
         replace: bool,
-        reviewed_sha256: Option<&str>,
+        previous_sha256: Option<&str>,
     ) -> Result<(), String> {
         let manifest = serde_json::to_string(&record.manifest).map_err(|e| e.to_string())?;
         let config = serde_json::to_string(&record.config).map_err(|e| e.to_string())?;
         let ui_bundle = serde_json::to_string(&record.ui_bundle).map_err(|e| e.to_string())?;
-        if replace {
-            // An upgrade inherits the enabled state captured during review.
-            let result = sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND (? OR (sha256 = ? AND enabled = ? AND status <> 'uninstalling'))")
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let result = if replace {
+            // Keep the enabled state from review, including disabled upgrades.
+            // Also bind legacy (unreviewed) jobs to the installation they read.
+            sqlx::query("UPDATE plugins SET name = ?, version = ?, status = ?, manifest = ?, wasm = ?, ui_bundle = ?, sha256 = ?, updated_at = ? WHERE id = ? AND enabled = ? AND status <> 'uninstalling' AND (? OR (sha256 = ? AND installed_at = ?))")
                 .bind(&record.name)
                 .bind(&record.version)
                 .bind(&record.status)
@@ -4163,15 +4233,12 @@ impl Store {
                 .bind(&record.sha256)
                 .bind(&record.updated_at)
                 .bind(&record.id)
-                .bind(reviewed_sha256.is_none())
-                .bind(reviewed_sha256.unwrap_or_default())
                 .bind(record.enabled)
-                .execute(&self.pool)
+                .bind(previous_sha256.is_none())
+                .bind(previous_sha256.unwrap_or_default())
+                .bind(&record.installed_at)
+                .execute(&mut tx)
                 .await
-                .map_err(|e| e.to_string())?;
-            if reviewed_sha256.is_some() && result.rows_affected() == 0 {
-                return Err("plugin changed during installation, review it again".into());
-            }
         } else {
             sqlx::query("INSERT INTO plugins (id, name, version, enabled, status, manifest, config, wasm, ui_bundle, sha256, installed_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
                 .bind(&record.id)
@@ -4186,11 +4253,21 @@ impl Store {
                 .bind(&record.sha256)
                 .bind(&record.installed_at)
                 .bind(&record.updated_at)
-                .execute(&self.pool)
+                .execute(&mut tx)
                 .await
-                .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        .map_err(|e| e.to_string())?;
+        if result.rows_affected() != 1 {
+            return Err("plugin changed during installation, review it again".into());
+        }
+        if let Some(changes) = self.plugin_changes {
+            let changes = std::sync::Arc::try_unwrap(changes)
+                .map_err(|_| "plugin migration still in use")?
+                .into_inner()
+                .map_err(|_| "plugin migration interrupted")?;
+            changes.apply(&mut tx, &record.id).await?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())
     }
     // An upgrade can replace the package between the review check and this write.
     pub(crate) async fn enable_reviewed_plugin(
@@ -4214,39 +4291,80 @@ impl Store {
         enabled: bool,
         status: &str,
     ) -> Result<(), String> {
-        sqlx::query("UPDATE plugins SET enabled = ?, status = ?, updated_at = ? WHERE id = ?")
+        let result = sqlx::query("UPDATE plugins SET enabled = ?, status = ?, updated_at = ? WHERE id = ? AND (status <> 'uninstalling' OR ?)")
             .bind(enabled)
             .bind(status)
             .bind(Utc::now().to_rfc3339())
             .bind(id)
+            .bind(status == "uninstalling" && !enabled)
             .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
+        if result.rows_affected() != 1 {
+            return Err("plugin not found or uninstalling".into());
+        }
         Ok(())
     }
     pub async fn set_plugin_config(&self, id: &str, config: &Value) -> Result<(), String> {
-        sqlx::query("UPDATE plugins SET config = ?, updated_at = ? WHERE id = ?")
+        let result = sqlx::query("UPDATE plugins SET config = ?, updated_at = ? WHERE id = ? AND status <> 'uninstalling'")
             .bind(serde_json::to_string(config).map_err(|e| e.to_string())?)
             .bind(Utc::now().to_rfc3339())
             .bind(id)
             .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
+        if result.rows_affected() != 1 {
+            let status: Option<String> =
+                sqlx::query_scalar("SELECT status FROM plugins WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            return Err(match status.as_deref() {
+                None => "plugin not found",
+                Some("uninstalling") => "plugin is uninstalling",
+                Some(_) => "plugin configuration was not saved",
+            }
+            .into());
+        }
         Ok(())
     }
     pub async fn delete_plugin(&self, id: &str) -> Result<(), String> {
-        sqlx::query("DELETE FROM plugins WHERE id = ?")
+        let result = sqlx::query("DELETE FROM plugins WHERE id = ?")
             .bind(id)
             .execute(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
+        if result.rows_affected() != 1 {
+            return Err("plugin not found".into());
+        }
         Ok(())
     }
+    // Only compare this way in the overlay. MySQL's utf8mb4_bin uses PAD
+    // SPACE for VARCHAR; SQLite and PostgreSQL treat trailing spaces as data.
+    fn migration_key<'a>(&self, key: &'a str) -> &'a str {
+        if self.pool.kind() == crate::database::DatabaseKind::MySql {
+            key.trim_end_matches(' ')
+        } else {
+            key
+        }
+    }
+
     pub async fn plugin_kv_get(
         &self,
         plugin_id: &str,
         key: &str,
     ) -> Result<Option<String>, String> {
+        if let Some(changes) = &self.plugin_changes {
+            let key = self.migration_key(key);
+            for edit in changes.lock().unwrap().edits.iter().rev() {
+                if let PluginEdit::Kv(k, value) = edit
+                    && self.migration_key(k) == key
+                {
+                    return Ok(value.clone());
+                }
+            }
+        }
         let row = sqlx::query("SELECT value FROM plugin_kv WHERE plugin_id = ? AND key = ?")
             .bind(plugin_id)
             .bind(key)
@@ -4261,22 +4379,45 @@ impl Store {
         key: &str,
         value: &str,
     ) -> Result<(), String> {
-        sqlx::query("INSERT INTO plugin_kv (plugin_id, key, value) VALUES (?, ?, ?) ON CONFLICT(plugin_id, key) DO UPDATE SET value = excluded.value")
-            .bind(plugin_id)
-            .bind(key)
-            .bind(value)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        if let Some(changes) = &self.plugin_changes {
+            let mut changes = changes.lock().unwrap();
+            changes.reserve(key.len() + value.len())?;
+            changes
+                .edits
+                .push(PluginEdit::Kv(key.into(), Some(value.into())));
+            return Ok(());
+        }
+        Self::write_plugin_kv(&self.pool, plugin_id, key, Some(value)).await
     }
     pub async fn plugin_kv_delete(&self, plugin_id: &str, key: &str) -> Result<(), String> {
-        sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?")
-            .bind(plugin_id)
-            .bind(key)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        if let Some(changes) = &self.plugin_changes {
+            let mut changes = changes.lock().unwrap();
+            changes.reserve(key.len())?;
+            changes.edits.push(PluginEdit::Kv(key.into(), None));
+            return Ok(());
+        }
+        Self::write_plugin_kv(&self.pool, plugin_id, key, None).await
+    }
+    async fn write_plugin_kv<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+        plugin_id: &str,
+        key: &str,
+        value: Option<&str>,
+    ) -> Result<(), String> {
+        let query = if let Some(value) = value {
+            sqlx::query("INSERT INTO plugin_kv (plugin_id, key, value) VALUES (?, ?, ?) ON CONFLICT(plugin_id, key) DO UPDATE SET value = excluded.value")
+                .bind(plugin_id)
+                .bind(key)
+                .bind(value)
+        } else {
+            sqlx::query("DELETE FROM plugin_kv WHERE plugin_id = ? AND key = ?")
+                .bind(plugin_id)
+                .bind(key)
+        };
+        let result = query.execute(db).await.map_err(|e| e.to_string())?;
+        if value.is_some() && result.rows_affected() == 0 {
+            return Err("plugin KV write failed".into());
+        }
         Ok(())
     }
     pub async fn plugin_kv_keys(&self, plugin_id: &str) -> Result<Vec<String>, String> {
@@ -4285,7 +4426,29 @@ impl Store {
             .fetch_all(&self.pool)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(rows.into_iter().map(|row| row.get("key")).collect())
+        let keys = rows.into_iter().map(|row| row.get::<String, _>("key"));
+        let Some(changes) = &self.plugin_changes else {
+            return Ok(keys.collect());
+        };
+        // An upsert updates only the value, retaining the original spelling
+        // until a delete removes the row. Sort by the spelling the guest sees.
+        let mut keys = keys
+            .map(|key| (self.migration_key(&key).to_owned(), key))
+            .collect::<HashMap<_, _>>();
+        for edit in &changes.lock().unwrap().edits {
+            let PluginEdit::Kv(key, value) = edit else {
+                continue;
+            };
+            let lookup = self.migration_key(key);
+            if value.is_some() {
+                keys.entry(lookup.to_owned()).or_insert_with(|| key.clone());
+            } else {
+                keys.remove(lookup);
+            }
+        }
+        let mut keys = keys.into_values().collect::<Vec<_>>();
+        keys.sort_unstable();
+        Ok(keys)
     }
     pub async fn plugin_secret_set(
         &self,
@@ -4294,21 +4457,32 @@ impl Store {
         nonce: &str,
         ciphertext: &str,
     ) -> Result<(), String> {
-        sqlx::query("INSERT INTO plugin_secrets (plugin_id, key, nonce, ciphertext) VALUES (?, ?, ?, ?) ON CONFLICT(plugin_id, key) DO UPDATE SET nonce = excluded.nonce, ciphertext = excluded.ciphertext")
-            .bind(plugin_id)
-            .bind(key)
-            .bind(nonce)
-            .bind(ciphertext)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        if let Some(changes) = &self.plugin_changes {
+            let mut changes = changes.lock().unwrap();
+            changes.reserve(key.len() + nonce.len() + ciphertext.len())?;
+            changes.edits.push(PluginEdit::Secret(
+                key.into(),
+                Some((nonce.into(), ciphertext.into())),
+            ));
+            return Ok(());
+        }
+        Self::write_plugin_secret(&self.pool, plugin_id, key, Some((nonce, ciphertext))).await
     }
     pub async fn plugin_secret_get(
         &self,
         plugin_id: &str,
         key: &str,
     ) -> Result<Option<(String, String)>, String> {
+        if let Some(changes) = &self.plugin_changes {
+            let key = self.migration_key(key);
+            for edit in changes.lock().unwrap().edits.iter().rev() {
+                if let PluginEdit::Secret(k, value) = edit
+                    && self.migration_key(k) == key
+                {
+                    return Ok(value.clone());
+                }
+            }
+        }
         let row = sqlx::query(
             "SELECT nonce, ciphertext FROM plugin_secrets WHERE plugin_id = ? AND key = ?",
         )
@@ -4320,12 +4494,35 @@ impl Store {
         Ok(row.map(|row| (row.get("nonce"), row.get("ciphertext"))))
     }
     pub async fn plugin_secret_delete(&self, plugin_id: &str, key: &str) -> Result<(), String> {
-        sqlx::query("DELETE FROM plugin_secrets WHERE plugin_id = ? AND key = ?")
-            .bind(plugin_id)
-            .bind(key)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        if let Some(changes) = &self.plugin_changes {
+            let mut changes = changes.lock().unwrap();
+            changes.reserve(key.len())?;
+            changes.edits.push(PluginEdit::Secret(key.into(), None));
+            return Ok(());
+        }
+        Self::write_plugin_secret(&self.pool, plugin_id, key, None).await
+    }
+    async fn write_plugin_secret<'c>(
+        db: impl sqlx::Executor<'c, Database = sqlx::Any>,
+        plugin_id: &str,
+        key: &str,
+        value: Option<(&str, &str)>,
+    ) -> Result<(), String> {
+        let query = if let Some((nonce, ciphertext)) = value {
+            sqlx::query("INSERT INTO plugin_secrets (plugin_id, key, nonce, ciphertext) VALUES (?, ?, ?, ?) ON CONFLICT(plugin_id, key) DO UPDATE SET nonce = excluded.nonce, ciphertext = excluded.ciphertext")
+                .bind(plugin_id)
+                .bind(key)
+                .bind(nonce)
+                .bind(ciphertext)
+        } else {
+            sqlx::query("DELETE FROM plugin_secrets WHERE plugin_id = ? AND key = ?")
+                .bind(plugin_id)
+                .bind(key)
+        };
+        let result = query.execute(db).await.map_err(|e| e.to_string())?;
+        if value.is_some() && result.rows_affected() == 0 {
+            return Err("plugin secret write failed".into());
+        }
         Ok(())
     }
 

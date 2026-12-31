@@ -4,6 +4,8 @@ export type InstallJob = {
   pluginId: string
   startedAt: string
   phase: 'validating' | 'migrating' | 'storing' | 'reloading' | 'done' | 'failed' | string
+  /** True once the package and migration have committed, even if reload fails. */
+  stored: boolean
   error: string
 }
 

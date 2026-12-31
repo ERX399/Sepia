@@ -153,6 +153,7 @@ test('an enable in another console requires a new upgrade preview with the migra
   await select(file)
   await act(() => { confirm() })
   await act(async () => calls[0].resolve(candidate))
+  assert.match(text(modal().children), /stay disabled.*migration/i)
   assert.ok(!text(modal().children).includes(translations.pluginUpgradeEnabled[0]))
   await act(() => { confirm() })
   assert.equal(calls[1].url.searchParams.get('reviewed_installed_sha256'), installed.sha256)
@@ -168,6 +169,17 @@ test('an enable in another console requires a new upgrade preview with the migra
   await act(async () => calls[3].resolve({ phase: 'failed', error: 'plugin changed before migration' }))
   await act(() => { confirm() })
   assert.equal(calls[4].url.pathname, '/api/v1/plugins/install/preview')
+})
+
+test('a busy plugin reports a competing operation, not necessarily an install', async t => {
+  const { open, select, confirm, calls, notices } = await setup(t)
+  await open()
+  await select(file)
+  await act(() => { confirm() })
+  await act(async () => calls[0].resolve(candidate))
+  await act(() => { confirm() })
+  await act(async () => calls[1].reject(new ApiError('', 409, 'plugin_install_busy')))
+  assert.match(notices[0], /another operation/i)
 })
 
 test('a list refresh cannot retarget an open upgrade confirmation', async t => {

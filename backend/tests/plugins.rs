@@ -13,7 +13,7 @@ use std::{
     net::SocketAddr,
     sync::{Arc, Mutex},
 };
-use tokio::net::TcpListener;
+use tokio::{net::TcpListener, sync::broadcast::error::TryRecvError};
 
 #[path = "support/multipart.rs"]
 mod multipart;
@@ -915,6 +915,493 @@ async fn install_runs_as_a_job_with_phases() {
         .expect("the installed plugin is listed");
     assert_eq!(plugin["version"], "1.0.0");
     assert_eq!(plugin["status"], "disabled");
+}
+
+// A package that changes both kinds of plugin data before returning its result.
+// Its reads check the migration sees its own changes, including deletion.
+fn data_migration(version: &str, output: &str) -> Vec<u8> {
+    let mut manifest = manifest_json();
+    manifest["version"] = json!(version);
+    manifest.as_object_mut().unwrap().remove("ui");
+    let mut data = String::new();
+    let mut calls = String::new();
+    for (i, (capability, payload, result)) in [
+        ("kv.delete", json!({"key":"old"}), json!({})),
+        ("kv.set", json!({"key":"schema","value":version}), json!({})),
+        ("kv.get", json!({"key":"schema"}), json!({"value":version})),
+        ("kv.keys", json!({}), json!({"keys":["schema"]})),
+        ("secret.delete", json!({"key":"old"}), json!({})),
+        (
+            "secret.set",
+            json!({"key":"schema","value":version}),
+            json!({}),
+        ),
+        (
+            "secret.get",
+            json!({"key":"schema"}),
+            json!({"value":version}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = json!({"capability":capability,"payload":payload}).to_string();
+        let expected = json!({"ok":true,"result":result}).to_string();
+        let ptr = 4096 + 256 * i;
+        data.push_str(&format!("(data (i32.const {ptr}) {request:?})\n"));
+        calls.push_str(&format!(
+            "(local.set $reply (call $call (i32.const {ptr}) (i32.const {})))
+             (if (i32.ne (i32.wrap_i64 (local.get $reply)) (i32.const {})) (then unreachable))
+             (local.set $ptr (i32.wrap_i64 (i64.shr_u (local.get $reply) (i64.const 32))))\n",
+            request.len(),
+            expected.len()
+        ));
+        for (offset, byte) in expected.bytes().enumerate() {
+            calls.push_str(&format!(
+                "(if (i32.ne (i32.load8_u offset={offset} (local.get $ptr)) (i32.const {byte})) (then unreachable))\n"
+            ));
+        }
+    }
+    let wasm = wat::parse_str(format!(
+        r#"(module
+            (import "env" "host_call" (func $call (param i32 i32) (result i64)))
+            (memory (export "memory") 1) (data (i32.const 0) {output:?}) {data}
+            (func (export "handle") (param i32 i32) (result i64)
+                (local $reply i64) (local $ptr i32) {calls} i64.const {}))"#,
+        output.len()
+    ))
+    .unwrap();
+    package_bytes_with_wasm(&manifest, &wasm, None)
+}
+
+struct PluginSite {
+    _dir: tempfile::TempDir,
+    pool: sqlx::SqlitePool,
+    state: AppState,
+    client: reqwest::Client,
+    base: String,
+    cookie: String,
+}
+
+impl PluginSite {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugins.db");
+        let store = Store::connect(&path).await.unwrap();
+        let state = AppState::for_testing(store).await;
+        let address = serve(app(state.clone())).await;
+        let (client, cookie) = admin(address, &state).await;
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", path.display()))
+            .await
+            .unwrap();
+        Self {
+            _dir: dir,
+            pool,
+            state,
+            client,
+            base: format!("http://{address}"),
+            cookie,
+        }
+    }
+
+    async fn upgrade(&self, output: &str) -> Value {
+        let package = data_migration("2.0.0", output);
+        let result = install(&self.client, &self.base, &self.cookie, package).await;
+        assert_eq!(result.status, 202, "{result:?}");
+        result.job
+    }
+
+    async fn seed(&self, enabled: bool) {
+        let old = data_migration("1.0.0", "{}");
+        install_stored(&self.client, &self.base, &self.cookie, old).await;
+        let store = &self.state.store;
+        assert!(store.plugin_kv_keys("echo").await.unwrap().is_empty());
+        if enabled {
+            store
+                .set_plugin_enabled("echo", true, "enabled")
+                .await
+                .unwrap();
+        }
+        store
+            .plugin_kv_set("echo", "schema", "1.0.0")
+            .await
+            .unwrap();
+        store.plugin_kv_set("echo", "old", "keep").await.unwrap();
+        let (nonce, value) = self.state.keys.encrypt("fixture").unwrap();
+        store
+            .plugin_secret_set("echo", "old", &nonce, &value)
+            .await
+            .unwrap();
+    }
+
+    async fn check_version(&self, version: &str, enabled: bool) {
+        let store = &self.state.store;
+        let record = store.plugin("echo").await.unwrap().unwrap();
+        assert_eq!(record.version, version);
+        assert_eq!(record.enabled, enabled);
+        assert_eq!(
+            store
+                .plugin_kv_get("echo", "schema")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(version)
+        );
+        let old = version == "1.0.0";
+        assert_eq!(
+            store.plugin_kv_get("echo", "old").await.unwrap().is_some(),
+            old
+        );
+        assert_eq!(
+            store
+                .plugin_secret_get("echo", "old")
+                .await
+                .unwrap()
+                .is_some(),
+            old
+        );
+        let secret = store.plugin_secret_get("echo", "schema").await.unwrap();
+        assert_eq!(secret.is_none(), old);
+        if let Some((nonce, value)) = secret {
+            assert_eq!(&*self.state.keys.decrypt(&nonce, &value).unwrap(), version);
+        }
+    }
+}
+
+#[tokio::test]
+async fn upgrade_migration_data_is_discarded_on_guest_failure() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    let job = site.upgrade("invalid-json").await;
+    assert_eq!(job["phase"], "failed", "{job}");
+    assert!(
+        job["error"]
+            .as_str()
+            .unwrap()
+            .contains("plugin output json"),
+        "{job}"
+    );
+    site.check_version("1.0.0", true).await;
+    let job = site.upgrade("{}").await;
+    assert_eq!(job["phase"], "done", "{job}");
+    site.check_version("2.0.0", true).await;
+}
+
+#[tokio::test]
+async fn upgrade_migration_data_commits_only_with_the_package() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    sqlx::query("CREATE TRIGGER fail_package BEFORE UPDATE OF version ON plugins BEGIN SELECT RAISE(ABORT, 'package refused'); END")
+        .execute(&site.pool).await.unwrap();
+    let job = site.upgrade("{}").await;
+    assert_eq!(job["phase"], "failed", "{job}");
+    assert!(
+        job["error"].as_str().unwrap().contains("package refused"),
+        "{job}"
+    );
+    site.check_version("1.0.0", true).await;
+}
+
+#[tokio::test]
+async fn zero_row_package_replacement_rolls_back_without_announcing_a_commit() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    let version = site.state.store.config_version().await.unwrap();
+    let mut events = site.state.events.subscribe();
+    // IGNORE skips the replacement but does not itself roll back the trigger's write.
+    sqlx::query(
+        "CREATE TRIGGER skip_package BEFORE UPDATE OF version ON plugins BEGIN
+           UPDATE plugin_kv SET value = 'partial' WHERE plugin_id = OLD.id AND key = 'schema';
+           SELECT RAISE(IGNORE);
+         END",
+    )
+    .execute(&site.pool)
+    .await
+    .unwrap();
+    let job = site.upgrade("{}").await;
+    assert_eq!(job["phase"], "failed", "{job}");
+    assert_eq!(job["stored"], false, "{job}");
+    assert_eq!(
+        job["error"],
+        "plugin changed during installation, review it again"
+    );
+    site.check_version("1.0.0", true).await;
+    assert_eq!(site.state.store.config_version().await.unwrap(), version);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn upgrade_migration_data_storage_failure_rolls_back_every_write() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    sqlx::query("CREATE TRIGGER fail_secret BEFORE INSERT ON plugin_secrets BEGIN SELECT RAISE(ABORT, 'write refused'); END")
+        .execute(&site.pool).await.unwrap();
+    let job = site.upgrade("{}").await;
+    assert_eq!(job["phase"], "failed", "{job}");
+    site.check_version("1.0.0", true).await;
+}
+
+#[tokio::test]
+async fn disabled_upgrade_migrates_before_storing_without_enabling() {
+    let site = PluginSite::new().await;
+    site.seed(false).await;
+    let job = site.upgrade("invalid-json").await;
+    assert_eq!(job["phase"], "failed", "{job}");
+    site.check_version("1.0.0", false).await;
+    let job = site.upgrade("{}").await;
+    assert_eq!(job["phase"], "done", "{job}");
+    site.check_version("2.0.0", false).await;
+    let response = site
+        .client
+        .post(format!("{}/api/v1/plugins/echo/enabled", site.base))
+        .header("cookie", &site.cookie)
+        .json(&json!({"enabled":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    site.check_version("2.0.0", true).await;
+}
+
+#[tokio::test]
+async fn plugin_mutations_reject_non_manifest_ids_without_changing_the_installation() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    let store = &site.state.store;
+    let before = store.plugin("echo").await.unwrap().unwrap();
+    let job = install_job_of(&site.client, &site.base, &site.cookie, "echo").await;
+    let version = store.config_version().await.unwrap();
+    let mut events = site.state.events.subscribe();
+
+    // A missing row can also yield 400 on DELETE. Require the manifest's ID
+    // rejection, not an error from trying to update the database.
+    let mut manifest = manifest_json();
+    manifest["id"] = json!("echo ");
+    let bytes = package_bytes(&manifest, Some("ok"));
+    let (status, rejection) = post_install(&site.client, &site.base, &site.cookie, bytes).await;
+    assert_eq!(status, 400);
+    for id in [
+        "echo%20",
+        "%20echo",
+        "Echo",
+        "e",
+        "1echo",
+        "echo_",
+        "echo%C3%A9",
+        &"a".repeat(65),
+    ] {
+        let url = format!("{}/api/v1/plugins/{id}", site.base);
+        for request in [
+            site.client
+                .put(format!("{url}/config"))
+                .json(&json!({"changed":true})),
+            site.client
+                .post(format!("{url}/enabled"))
+                .json(&json!({"enabled":false})),
+            site.client.delete(&url),
+        ] {
+            let response = request.header("cookie", &site.cookie).send().await.unwrap();
+            assert_eq!(response.status(), 400, "{}", response.url());
+            assert_eq!(response.json::<Value>().await.unwrap(), rejection, "{id}");
+        }
+    }
+    for id in ["a0", &"a-".repeat(32)] {
+        let response = site
+            .client
+            .put(format!("{}/api/v1/plugins/{id}/config", site.base))
+            .header("cookie", &site.cookie)
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 404, "{id}");
+    }
+    site.check_version("1.0.0", true).await;
+    let after = store.plugin("echo").await.unwrap().unwrap();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.config, before.config);
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(
+        install_job_of(&site.client, &site.base, &site.cookie, "echo").await,
+        job
+    );
+    assert_eq!(store.config_version().await.unwrap(), version);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn unpacked_install_rejects_an_invalid_id_before_registering_a_job() {
+    use sepia_gateway::plugin_install::{InstallRefusal, InstalledReview, start_install};
+
+    let site = PluginSite::new().await;
+    let mut package = sepia_gateway::plugin::parse_package(&data_migration("1.0.0", "{}")).unwrap();
+    package.manifest.id.push(' ');
+    let result = start_install(&site.state, package, InstalledReview::Unreviewed).await;
+    assert!(matches!(result, Err(InstallRefusal::Rejected(_))));
+    assert!(site.state.plugin_install_jobs.get().is_none());
+}
+
+#[tokio::test]
+async fn plugin_slot_protects_upgrade_against_uninstall_and_toggle() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    let runtime = site.state.plugins.write().await;
+    let package = data_migration("2.0.0", "{}");
+    let (status, job) = post_install(&site.client, &site.base, &site.cookie, package).await;
+    assert_eq!(status, 202);
+    let url = format!("{}/api/v1/plugins/echo", site.base);
+    // A padded ID must not be trimmed into a conflict on the real slot.
+    let padded = site
+        .client
+        .put(format!("{url}%20/config"))
+        .header("cookie", &site.cookie)
+        .json(&json!({"changed":true}))
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(padded.status(), 400);
+    for request in [
+        site.client.delete(&url),
+        site.client
+            .put(format!("{url}/config"))
+            .json(&json!({"changed":true})),
+        site.client
+            .post(format!("{url}/enabled"))
+            .json(&json!({"enabled":false})),
+    ] {
+        let reply = request
+            .header("cookie", &site.cookie)
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await;
+        let status = reply.ok().map(|r| r.status().as_u16());
+        let retained = site.state.store.plugin("echo").await.unwrap().unwrap();
+        assert_eq!((status, retained.status.as_str()), (Some(409), "enabled"));
+    }
+    drop(runtime);
+    let done = wait_for_install(&site.client, &site.base, &site.cookie, &job).await;
+    assert_eq!(done["phase"], "done", "{done}");
+    site.check_version("2.0.0", true).await;
+    let response = site
+        .client
+        .delete(&url)
+        .header("cookie", &site.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(site.state.store.plugin("echo").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn plugin_slot_rejects_late_unreviewed_replacements() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    let runtime = site.state.plugins.write().await;
+    // A no-op migration isolates a zero-row replacement from host storage errors.
+    let mut manifest = manifest_json();
+    manifest["version"] = json!("2.0.0");
+    let package = package_bytes(&manifest, Some("ok"));
+    let (status, job) = post_install(&site.client, &site.base, &site.cookie, package).await;
+    assert_eq!(status, 202);
+    let store = &site.state.store;
+    store.delete_plugin("echo").await.unwrap();
+    drop(runtime);
+    let failed = wait_for_install(&site.client, &site.base, &site.cookie, &job).await;
+    assert_eq!(failed["phase"], "failed", "{failed}");
+    assert!(store.plugin("echo").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn plugin_config_requires_an_existing_writable_row() {
+    let site = PluginSite::new().await;
+    let save = || {
+        site.client
+            .put(format!("{}/api/v1/plugins/echo/config", site.base))
+            .header("cookie", &site.cookie)
+            .json(&json!({"changed":true}))
+            .send()
+    };
+    assert_eq!(save().await.unwrap().status(), 404);
+    site.seed(false).await;
+    let store = &site.state.store;
+    let version = store.config_version().await.unwrap();
+    let mut events = site.state.events.subscribe();
+    sqlx::query("CREATE TRIGGER skip_config BEFORE UPDATE OF config ON plugins BEGIN SELECT RAISE(IGNORE); END")
+        .execute(&site.pool).await.unwrap();
+    assert!(!save().await.unwrap().status().is_success());
+    sqlx::query("DROP TRIGGER skip_config")
+        .execute(&site.pool)
+        .await
+        .unwrap();
+    store
+        .set_plugin_enabled("echo", false, "uninstalling")
+        .await
+        .unwrap();
+    assert_eq!(save().await.unwrap().status(), 409);
+    assert_eq!(
+        store.plugin("echo").await.unwrap().unwrap().config,
+        json!({})
+    );
+    assert_eq!(store.config_version().await.unwrap(), version);
+    assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn plugin_slot_refuses_upgrades_during_interrupted_uninstall_but_allows_retry() {
+    let site = PluginSite::new().await;
+    site.seed(false).await;
+    let store = &site.state.store;
+    store
+        .set_plugin_enabled("echo", false, "uninstalling")
+        .await
+        .unwrap();
+    let package = data_migration("2.0.0", "{}");
+    let (status, _) = post_install(&site.client, &site.base, &site.cookie, package).await;
+    assert_eq!(status, 409);
+    let response = site
+        .client
+        .delete(format!("{}/api/v1/plugins/echo", site.base))
+        .header("cookie", &site.cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(store.plugin("echo").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn stored_upgrade_reload_failure_announces_the_committed_change() {
+    let site = PluginSite::new().await;
+    site.seed(true).await;
+    let store = &site.state.store;
+    // Keep the package valid; make a second row unreadable only after the
+    // replacement. reload() then fails while loading all modules.
+    let mut other = store.plugin("echo").await.unwrap().unwrap();
+    other.id = "other".into();
+    other.manifest.id = other.id.clone();
+    store.insert_plugin(&other, false).await.unwrap();
+    sqlx::query("CREATE TRIGGER fail_reload AFTER UPDATE OF version ON plugins BEGIN UPDATE plugins SET config = '{' WHERE id = 'other'; END")
+        .execute(&site.pool).await.unwrap();
+    let runtime = site.state.plugins.write().await;
+    let package = data_migration("2.0.0", "{}");
+    let (status, job) = post_install(&site.client, &site.base, &site.cookie, package).await;
+    assert_eq!(status, 202);
+    let mut events = site.state.events.subscribe();
+    let version = store.config_version().await.unwrap();
+    drop(runtime);
+    let failed = wait_for_install(&site.client, &site.base, &site.cookie, &job).await;
+    assert_eq!(failed["phase"], "failed", "{failed}");
+    sqlx::query("UPDATE plugins SET config = '{}' WHERE id = 'other'")
+        .execute(&site.pool)
+        .await
+        .unwrap();
+    site.check_version("2.0.0", true).await;
+    assert_eq!(failed["stored"], true, "{failed}");
+    assert_eq!(store.config_version().await.unwrap(), version + 1);
+    assert_eq!(events.try_recv().unwrap(), ["plugins"]);
+    assert!(events.try_recv().is_err());
 }
 
 #[tokio::test]

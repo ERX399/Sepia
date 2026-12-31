@@ -713,6 +713,209 @@ async fn assert_scheduled_entry_races(backend: &Backend, state: &AppState, sessi
     side.close().await;
 }
 
+// A padded ID must never select the unpadded plugin, even on MySQL where
+// the VARCHAR primary key compares equal to a value with trailing spaces.
+async fn assert_padded_plugin_id_rejected(state: &AppState, session: &str, record: &PluginRecord) {
+    use axum::{body::Body, http::Request};
+    use tokio::sync::broadcast::error::TryRecvError;
+    use tower::ServiceExt;
+
+    let router = sepia_gateway::server::app(state.clone());
+    let cookie = format!("sepia_session={session}");
+    let url = format!("/api/v1/plugins/{}%20", record.id);
+    let mut padded = record.manifest.clone();
+    padded.id.push(' ');
+    let rejection = json!({"error": {"message": padded.validate().unwrap_err()}});
+    let version = state.store.config_version().await.unwrap();
+    let mut events = state.events.subscribe();
+    for (request, body) in [
+        (Request::put(format!("{url}/config")), r#"{"changed":true}"#),
+        (
+            Request::post(format!("{url}/enabled")),
+            r#"{"enabled":false}"#,
+        ),
+        (Request::delete(url), ""),
+    ] {
+        let request = request
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), 400, "padded plugin ID: {body}");
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap(),
+            rejection
+        );
+    }
+    let after = state.store.plugin(&record.id).await.unwrap().unwrap();
+    assert_eq!(after.enabled, record.enabled);
+    assert_eq!(after.status, record.status);
+    assert_eq!(after.version, record.version);
+    assert_eq!(after.config, record.config);
+    assert_eq!(after.updated_at, record.updated_at);
+    assert_eq!(state.store.config_version().await.unwrap(), version);
+    assert_eq!(events.try_recv(), Err(TryRecvError::Empty));
+}
+
+// Run the replacement through the real guest and install transaction. MySQL's
+// utf8mb4_bin primary keys ignore trailing spaces, unlike SQLite and Postgres.
+async fn assert_plugin_migration_order(backend: &Backend, state: &AppState, kind: DatabaseKind) {
+    use sepia_gateway::plugin::Package;
+    use sepia_gateway::plugin_install::{InstalledReview, start_install};
+    use std::time::Duration;
+
+    let id = "contract-plugin";
+    let store = &state.store;
+    let padded = kind == DatabaseKind::MySql;
+    store.plugin_kv_set(id, "schema ", "old").await.unwrap();
+    let (nonce, ciphertext) = state.keys.encrypt("old").unwrap();
+    store
+        .plugin_secret_set(id, "schema ", &nonce, &ciphertext)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.plugin_kv_get(id, "schema").await.unwrap().is_some(),
+        padded
+    );
+    assert_eq!(
+        store
+            .plugin_secret_get(id, "schema")
+            .await
+            .unwrap()
+            .is_some(),
+        padded
+    );
+
+    if kind == DatabaseKind::Sqlite {
+        // Distinct keys would hide reordered SQL on SQLite. Check the deletion
+        // has already happened when the insert reaches each actual table.
+        let db = sqlx::SqlitePool::connect(&backend.url()).await.unwrap();
+        for table in ["plugin_kv", "plugin_secrets"] {
+            sqlx::query(&format!(
+                "CREATE TRIGGER check_{table}_order BEFORE INSERT ON {table}
+                 WHEN NEW.key = 'schema' AND EXISTS (SELECT 1 FROM {table}
+                   WHERE plugin_id = NEW.plugin_id AND key = 'schema ')
+                 BEGIN SELECT RAISE(ABORT, '{table}: insert before delete'); END"
+            ))
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        db.close().await;
+    }
+
+    let expected_keys = if padded {
+        vec!["both ", "schema"]
+    } else {
+        vec!["both", "both ", "removed ", "schema"]
+    };
+    let mut data = String::new();
+    let mut calls = String::new();
+    let mut ptr = 4096;
+    let mut call = |capability: &str, payload, result| {
+        let request = json!({"capability":capability,"payload":payload}).to_string();
+        let reply = json!({"ok":true,"result":result}).to_string();
+        data.push_str(&format!("(data (i32.const {ptr}) {request:?})\n"));
+        calls.push_str(&format!(
+            "(local.set $reply (call $host (i32.const {ptr}) (i32.const {})))
+             (if (i32.ne (i32.wrap_i64 (local.get $reply)) (i32.const {})) (then unreachable))
+             (local.set $p (i32.wrap_i64 (i64.shr_u (local.get $reply) (i64.const 32))))\n",
+            request.len(),
+            reply.len()
+        ));
+        for (offset, byte) in reply.bytes().enumerate() {
+            calls.push_str(&format!(
+                "(if (i32.ne (i32.load8_u offset={offset} (local.get $p)) (i32.const {byte})) (then unreachable))\n"
+            ));
+        }
+        ptr += request.len();
+    };
+    for area in ["kv", "secret"] {
+        for (op, key, value) in [
+            ("delete", "schema ", ""),
+            ("set", "schema", "new"),
+            ("set", "removed ", "keep"),
+            ("delete", "removed", ""),
+            ("set", "both ", "first"),
+            ("set", "both", "last"),
+        ] {
+            call(
+                &format!("{area}.{op}"),
+                json!({"key":key,"value":value}),
+                json!({}),
+            );
+        }
+        for (key, value) in [
+            ("schema", Some("new")),
+            ("removed ", (!padded).then_some("keep")),
+            ("both ", Some(if padded { "last" } else { "first" })),
+        ] {
+            call(
+                &format!("{area}.get"),
+                json!({"key":key}),
+                json!({"value":value}),
+            );
+        }
+    }
+    call("kv.keys", json!({}), json!({"keys":expected_keys}));
+    let package = Package {
+        manifest: serde_json::from_value(json!({
+            "id":id, "name":"Contract plugin", "version":"2.0.0", "timeout_ms":2000,
+            "permissions":["kv","secret"], "events":["plugin.migrate"]
+        }))
+        .unwrap(),
+        wasm: wat::parse_str(format!(
+            r#"(module
+                (import "env" "host_call" (func $host (param i32 i32) (result i64)))
+                (memory (export "memory") 1) (data (i32.const 0) "{{}}") {data}
+                (func (export "handle") (param i32 i32) (result i64)
+                    (local $reply i64) (local $p i32) {calls} i64.const 2))"#
+        ))
+        .unwrap(),
+        ui: Default::default(),
+        sha256: "cd".repeat(32),
+    };
+    let job = start_install(state, package, InstalledReview::Unreviewed)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !matches!(job.snapshot().phase, "done" | "failed") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(job.snapshot().phase, "done", "{:?}", job.snapshot());
+    let installed = store.plugin(id).await.unwrap().unwrap();
+    assert_eq!(installed.version, "2.0.0");
+    assert!(!installed.enabled);
+    assert_eq!(store.plugin_kv_keys(id).await.unwrap(), expected_keys);
+    for (key, expected) in [
+        ("schema", Some("new")),
+        ("schema ", padded.then_some("new")),
+        ("removed", None),
+        ("removed ", (!padded).then_some("keep")),
+        ("both", Some("last")),
+        ("both ", Some(if padded { "last" } else { "first" })),
+    ] {
+        assert_eq!(
+            store.plugin_kv_get(id, key).await.unwrap().as_deref(),
+            expected,
+            "KV {key:?}"
+        );
+        let secret = store
+            .plugin_secret_get(id, key)
+            .await
+            .unwrap()
+            .map(|(n, c)| state.keys.decrypt(&n, &c).unwrap().to_string());
+        assert_eq!(secret.as_deref(), expected, "secret {key:?}");
+    }
+}
+
 async fn backend_contract(backend: Backend) {
     let keys = KeyStore::testing();
 
@@ -1553,6 +1756,7 @@ async fn backend_contract(backend: Backend) {
     assert_eq!(loaded.sha256, record.sha256);
     assert_eq!(loaded.manifest.version, "1.2.3");
     assert!(loaded.enabled);
+    assert_padded_plugin_id_rejected(&state, &session, &loaded).await;
 
     store
         .plugin_kv_set("contract-plugin", "greeting", "こんにちは🌏")
@@ -1633,6 +1837,7 @@ async fn backend_contract(backend: Backend) {
             .config,
         json!({"changed": true})
     );
+    assert_plugin_migration_order(&backend, &state, config.kind).await;
     store.delete_plugin("contract-plugin").await.unwrap();
     assert!(store.plugin("contract-plugin").await.unwrap().is_none());
 
