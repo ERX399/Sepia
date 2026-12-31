@@ -1548,7 +1548,13 @@ pub fn apply(policy: &Policy, key: &[u8; 32], request: &mut ChatRequest) -> Outc
         for block in &mut message.content {
             match block {
                 ContentBlock::Text(text) => changed |= inspection.text(text),
-                ContentBlock::ToolResult { content, .. } => changed |= inspection.text(content),
+                ContentBlock::ToolResult { content, .. } => {
+                    for part in content {
+                        if let ContentBlock::Text(text) = part {
+                            changed |= inspection.text(text);
+                        }
+                    }
+                }
                 // Arguments are a JSON document that the protocol encoders
                 // parse again. A placeholder spliced into a key, a number or
                 // between two tokens leaves it unparsable, and the encoder
@@ -2098,7 +2104,8 @@ mod tests {
                 vec![ContentBlock::ToolResult {
                     call_id: "call_1".into(),
                     name: None,
-                    content: "token=9f8e7d6c5b4a3210".into(),
+                    content: vec![ContentBlock::Text("token=9f8e7d6c5b4a3210".into())],
+                    anthropic_cache_control: Default::default(),
                     is_error: false,
                 }],
             ));
@@ -2125,11 +2132,46 @@ mod tests {
         let ContentBlock::ToolResult { content, .. } = &request.messages[1].content[0] else {
             panic!("tool result");
         };
+        let content = content[0].as_text().unwrap();
         assert!(content.starts_with("token=<common_secret_"), "{content}");
         let restored = restore_text(text, &outcome.redactions);
         assert!(restored.contains("Jane.Doe@Example.com"), "{restored}");
         assert!(restored.contains("+1 (415) 555-2671"), "{restored}");
         assert!(restored.contains("13812345678"), "{restored}");
+    }
+
+    #[test]
+    fn redact_inspects_text_around_tool_result_images_before_encoding() {
+        use crate::protocol::{Protocol, decode_request, encode_request};
+        use serde_json::json;
+
+        let mut request = decode_request(
+            Protocol::Anthropic,
+            json!({"model":"m","max_tokens":32,"messages":[{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"c","content":[
+                    {"type":"text","text":"left@example.com"},
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGk="}},
+                    {"type":"text","text":"right@example.com"}
+                ]}
+            ]}]}),
+            None,
+        )
+        .unwrap();
+        // The aggregate may come from an earlier representation of the same
+        // message. Nested-only redaction must still rebuild it.
+        request.messages[0].text = "left@example.comright@example.com".into();
+        let outcome = apply(
+            &policy_with(Action::Redact),
+            &placeholder_key(&[7; 32]),
+            &mut request,
+        );
+        assert_eq!(outcome.decision, Decision::Redact);
+        assert!(request.messages[0].text.is_empty());
+        let native = encode_request(Protocol::Anthropic, &request, "m").unwrap();
+        let parts = &native["messages"][0]["content"][0]["content"];
+        assert!(parts[0]["text"].as_str().unwrap().starts_with("<email_"));
+        assert_eq!(parts[1]["source"]["data"], "aGk=");
+        assert!(parts[2]["text"].as_str().unwrap().starts_with("<email_"));
     }
 
     #[test]

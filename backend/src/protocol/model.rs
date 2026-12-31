@@ -61,7 +61,10 @@ pub enum ContentBlock {
     ToolResult {
         call_id: String,
         name: Option<String>,
-        content: String,
+        /// Ordered text and media, kept together under the originating call.
+        content: Vec<ContentBlock>,
+        /// Native Anthropic cache breakpoints indexed by nested content block.
+        anthropic_cache_control: std::collections::BTreeMap<usize, Value>,
         is_error: bool,
     },
     /// Opaque Anthropic thinking blocks are forwarded only to Anthropic peers.
@@ -82,6 +85,10 @@ impl ContentBlock {
     }
 }
 
+pub(super) fn tool_result_text(content: &[ContentBlock]) -> String {
+    content.iter().filter_map(ContentBlock::as_text).collect()
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
     pub role: Role,
@@ -90,6 +97,8 @@ pub struct Message {
     /// Opaque native Responses replay item (reasoning or an unknown item type).
     /// Kept separate from chat content; only the Responses encoder forwards it.
     pub responses_reasoning: Option<Value>,
+    /// Native cache breakpoints indexed by the original content block.
+    pub anthropic_cache_control: std::collections::BTreeMap<usize, Value>,
 }
 
 impl Message {
@@ -100,6 +109,7 @@ impl Message {
             content: vec![ContentBlock::Text(text.clone())],
             text,
             responses_reasoning: None,
+            anthropic_cache_control: Default::default(),
         }
     }
     pub fn with_content(role: Role, content: Vec<ContentBlock>) -> Self {
@@ -112,6 +122,7 @@ impl Message {
             text,
             content,
             responses_reasoning: None,
+            anthropic_cache_control: Default::default(),
         }
     }
 }
@@ -121,6 +132,14 @@ pub struct Tool {
     pub name: String,
     pub description: Option<String>,
     pub parameters: Value,
+    pub anthropic_cache_control: Option<Value>,
+}
+
+/// Retain block boundaries without keeping a second, unredacted system prompt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnthropicSystemBlock {
+    pub(super) newlines: usize,
+    pub(super) cache_control: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -137,6 +156,7 @@ pub enum ToolChoice {
 pub struct ChatRequest {
     pub model: String,
     pub system: Option<String>,
+    pub anthropic_system: Vec<AnthropicSystemBlock>,
     pub messages: Vec<Message>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
@@ -267,17 +287,37 @@ impl ChatRequest {
         }
     }
 
-    /// Keep provider extensions (including Anthropic's own metadata) while
-    /// excluding OpenAI controls from Anthropic and Gemini request bodies.
-    pub(super) fn non_openai_extensions(&self) -> impl Iterator<Item = (String, Value)> {
-        let from_openai = matches!(
+    /// Strip source-specific controls only when crossing protocol boundaries.
+    /// Even identically named fields like metadata can have different schemas.
+    pub(super) fn extensions_for(&self, target: Protocol) -> impl Iterator<Item = (String, Value)> {
+        let strip_openai = matches!(
             self.source_protocol,
             Protocol::OpenAI | Protocol::OpenAIResponses
-        );
+        ) && !matches!(target, Protocol::OpenAI | Protocol::OpenAIResponses);
+        let strip_anthropic =
+            self.source_protocol == Protocol::Anthropic && target != Protocol::Anthropic;
         self.passthrough
             .iter()
             .filter(move |(key, _)| {
-                !from_openai
+                !strip_anthropic
+                    || !matches!(
+                        key.as_str(),
+                        "metadata"
+                            | "thinking"
+                            | "output_config"
+                            | "output_format"
+                            | "safeguards"
+                            | "diagnostics"
+                            | "cache_control"
+                            | "top_k"
+                            | "service_tier"
+                            | "container"
+                            | "context_management"
+                            | "mcp_servers"
+                    )
+            })
+            .filter(move |(key, _)| {
+                !strip_openai
                     || !matches!(
                         key.as_str(),
                         "reasoning"
@@ -316,10 +356,18 @@ impl ChatRequest {
 pub enum FinishReason {
     #[default]
     Stop,
+    PauseTurn,
     Length,
+    ContextWindowExceeded,
     ToolUse,
     ContentFilter,
     Other,
+}
+
+impl FinishReason {
+    pub(crate) fn is_truncated(self) -> bool {
+        matches!(self, Self::Length | Self::ContextWindowExceeded)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -623,6 +671,8 @@ pub fn usage_details(value: &Value) -> Result<(u64, u64, u64), String> {
 pub fn finish(reason: Option<&str>) -> FinishReason {
     match reason {
         Some("stop" | "end_turn" | "STOP" | "stop_sequence") | None => FinishReason::Stop,
+        Some("pause_turn") => FinishReason::PauseTurn,
+        Some("model_context_window_exceeded") => FinishReason::ContextWindowExceeded,
         Some("length" | "max_tokens" | "MAX_TOKENS") => FinishReason::Length,
         Some("tool_calls" | "tool_use" | "function_call") => FinishReason::ToolUse,
         Some("content_filter" | "SAFETY" | "PROHIBITED_CONTENT" | "RECITATION" | "refusal") => {
@@ -634,8 +684,8 @@ pub fn finish(reason: Option<&str>) -> FinishReason {
 
 pub fn openai_finish(reason: FinishReason) -> &'static str {
     match reason {
-        FinishReason::Stop => "stop",
-        FinishReason::Length => "length",
+        FinishReason::Stop | FinishReason::PauseTurn => "stop",
+        FinishReason::Length | FinishReason::ContextWindowExceeded => "length",
         FinishReason::ToolUse => "tool_calls",
         FinishReason::ContentFilter => "content_filter",
         FinishReason::Other => "error",
@@ -644,7 +694,9 @@ pub fn openai_finish(reason: FinishReason) -> &'static str {
 pub fn anthropic_finish(reason: FinishReason) -> &'static str {
     match reason {
         FinishReason::Stop => "end_turn",
+        FinishReason::PauseTurn => "pause_turn",
         FinishReason::Length => "max_tokens",
+        FinishReason::ContextWindowExceeded => "model_context_window_exceeded",
         FinishReason::ToolUse => "tool_use",
         FinishReason::ContentFilter => "refusal",
         FinishReason::Other => "refusal",
@@ -652,8 +704,8 @@ pub fn anthropic_finish(reason: FinishReason) -> &'static str {
 }
 pub fn gemini_finish(reason: FinishReason) -> &'static str {
     match reason {
-        FinishReason::Stop | FinishReason::ToolUse => "STOP",
-        FinishReason::Length => "MAX_TOKENS",
+        FinishReason::Stop | FinishReason::PauseTurn | FinishReason::ToolUse => "STOP",
+        FinishReason::Length | FinishReason::ContextWindowExceeded => "MAX_TOKENS",
         FinishReason::ContentFilter => "SAFETY",
         FinishReason::Other => "OTHER",
     }

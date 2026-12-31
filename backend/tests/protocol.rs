@@ -220,12 +220,46 @@ fn converted_openai_controls_stay_on_their_supported_protocols() {
 }
 
 #[test]
-fn native_anthropic_metadata_survives_the_openai_control_filter() {
+fn anthropic_controls_are_native_only_and_shared_fields_still_convert() {
     let mut value = request(Protocol::Anthropic);
-    value["metadata"] = json!({"user_id":"example"});
-    let request = decode_request(Protocol::Anthropic, value.clone(), None).unwrap();
-    let wire = encode_request(Protocol::Anthropic, &request, "example").unwrap();
-    assert_eq!(wire["metadata"], value["metadata"]);
+    let controls = json!({
+        "metadata":{"user_id":"example"}, "thinking":{"type":"adaptive"},
+        "output_config":{"effort":"low"}, "safeguards":{}, "diagnostics":{},
+        "cache_control":{"type":"ephemeral"}, "top_k":10, "service_tier":"standard_only",
+        "container":"example", "context_management":{}, "mcp_servers":[], "output_format":{}
+    });
+    let controls = controls.as_object().unwrap();
+    value.as_object_mut().unwrap().extend(controls.clone());
+    value["vendor_extension"] = json!(true);
+    let request = decode_request(Protocol::Anthropic, value, None).unwrap();
+    assert_eq!(request.reasoning_effort().as_deref(), Some("low"));
+    for (target, limit_path) in [
+        (Protocol::OpenAI, "/max_tokens"),
+        (Protocol::OpenAIResponses, "/max_output_tokens"),
+        (Protocol::Gemini, "/generationConfig/maxOutputTokens"),
+    ] {
+        let wire = encode_request(target, &request, "example").unwrap();
+        for key in controls.keys() {
+            assert!(wire.get(key).is_none(), "{target:?} received {key}");
+        }
+        assert_eq!(wire["vendor_extension"], true);
+        assert_eq!(wire.pointer(limit_path), Some(&json!(64)));
+    }
+    let native = encode_request(Protocol::Anthropic, &request, "example").unwrap();
+    for (key, expected) in controls {
+        assert_eq!(&native[key], expected);
+    }
+}
+
+#[test]
+fn openai_metadata_is_not_an_anthropic_control() {
+    let mut value = request(Protocol::OpenAI);
+    value["metadata"] = json!({"tag":"example"});
+    let request = decode_request(Protocol::OpenAI, value.clone(), None).unwrap();
+    for target in [Protocol::OpenAI, Protocol::OpenAIResponses] {
+        let wire = encode_request(target, &request, "example").unwrap();
+        assert_eq!(wire["metadata"], value["metadata"]);
+    }
 }
 
 #[test]

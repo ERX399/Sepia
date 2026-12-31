@@ -212,6 +212,7 @@ fn tool(value: &Value) -> Result<Tool, String> {
     };
     Ok(Tool {
         name: text(function.get("name"))?,
+        anthropic_cache_control: None,
         description: function
             .get("description")
             .and_then(Value::as_str)
@@ -299,7 +300,8 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                content: content.iter().filter_map(ContentBlock::as_text).collect(),
+                content: vec![ContentBlock::Text(tool_result_text(&content))],
+                anthropic_cache_control: Default::default(),
                 is_error: false,
             }];
         }
@@ -328,6 +330,7 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .filter(|s| !s.is_empty())
             .ok_or("model is required")?,
         system,
+        anthropic_system: Vec::new(),
         messages,
         max_tokens: max_tokens(
             root.get("max_tokens")
@@ -403,7 +406,9 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             name,
             arguments,
         } => json!({"id":id,"type":"function","function":{"name":name,"arguments":arguments}}),
-        ContentBlock::ToolResult { content, .. } => json!({"type":"text","text":content}),
+        ContentBlock::ToolResult { content, .. } => {
+            json!({"type":"text","text":tool_result_text(content)})
+        }
         ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }
@@ -500,7 +505,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
             } = block
             {
                 flush_ordinary(&mut ordinary, &mut output);
-                output.push(json!({"role":"tool","tool_call_id":call_id,"content":content}));
+                output.push(json!({"role":"tool","tool_call_id":call_id,"content":tool_result_text(content)}));
             } else {
                 ordinary.push(block);
             }
@@ -573,7 +578,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         map.insert("tool_choice".into(), choice);
     }
-    for (key, value) in &request.passthrough {
+    for (key, value) in request.extensions_for(Protocol::OpenAI) {
         if key == "reasoning_effort" && value.is_null() {
             continue;
         }
@@ -582,7 +587,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         {
             continue;
         }
-        map.insert(key.clone(), value.clone());
+        map.insert(key, value);
     }
     Ok(value)
 }
