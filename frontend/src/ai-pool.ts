@@ -12,6 +12,7 @@ export type AiPoolService = {
   timeoutSeconds: number
   concurrency: number
   enabled: boolean
+  updatedAt: string
 }
 
 export type AiPoolServiceDraft = {
@@ -68,7 +69,7 @@ export function aiServiceInput(draft: AiPoolServiceDraft) {
 export type ApiAiPoolService = { id: number; name: string; provider_id: number | null; endpoint: string; model: string; models: string[]; timeout_seconds: number; concurrency: number; enabled: boolean; created_at: string; updated_at: string }
 
 export function mapAiPoolService(service: ApiAiPoolService): AiPoolService {
-  return { id: service.id, name: service.name, providerId: service.provider_id ?? null, endpoint: service.endpoint, model: service.model, models: service.models, timeoutSeconds: service.timeout_seconds, concurrency: service.concurrency, enabled: service.enabled }
+  return { id: service.id, name: service.name, providerId: service.provider_id ?? null, endpoint: service.endpoint, model: service.model, models: service.models, timeoutSeconds: service.timeout_seconds, concurrency: service.concurrency, enabled: service.enabled, updatedAt: service.updated_at }
 }
 
 export function serviceDraftFrom(service: AiPoolService): AiPoolServiceDraft {

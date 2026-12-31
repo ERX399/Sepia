@@ -33,8 +33,10 @@ test('service input trims and converts to wire fields', () => {
 
 test('service mapping round-trips through the edit draft', () => {
   const service = mapAiPoolService({ id: 7, name: 'Planner', endpoint: 'https://ai.example/v1', model: 'planner-x', models: ['planner-x', 'planner-y'], timeout_seconds: 45, concurrency: 3, enabled: false, created_at: 'x', updated_at: 'y' })
-  assert.deepEqual(service, { id: 7, name: 'Planner', providerId: null, endpoint: 'https://ai.example/v1', model: 'planner-x', models: ['planner-x', 'planner-y'], timeoutSeconds: 45, concurrency: 3, enabled: false })
+  assert.deepEqual(service, { id: 7, name: 'Planner', providerId: null, endpoint: 'https://ai.example/v1', model: 'planner-x', models: ['planner-x', 'planner-y'], timeoutSeconds: 45, concurrency: 3, enabled: false, updatedAt: 'y' })
   const edit = serviceDraftFrom(service)
+  assert.equal(edit.enabled, false)
+  assert.equal('updatedAt' in edit, false)
   assert.equal(edit.secret, '')
   assert.equal(edit.timeoutSeconds, '45')
   assert.equal(edit.concurrency, '3')

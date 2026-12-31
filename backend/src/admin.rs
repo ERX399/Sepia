@@ -4618,10 +4618,8 @@ async fn plugin_rpc(
 /// Management mutation path prefixes → workspace domains the console re-reads.
 /// Mirrors the `run(...)` domain sets used by the frontend call sites; paths
 /// outside this table (`/auth`, `/users`, `/update`) do not change workspace
-/// data, so they publish nothing. The AI service pool is mirrored to
-/// replicas, so its writes are listed with no console domain: the middleware
-/// announces the newer configuration version to replicas and publishes
-/// nothing to open consoles.
+/// data, so they publish nothing. The AI service pool has no console domain.
+/// Only replicas need its configuration version.
 const MUTATION_DOMAINS: &[(&str, &[&str])] = &[
     ("/providers", &["providers", "routes"]),
     ("/routes", &["routes"]),
@@ -4659,6 +4657,13 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     if path == "/models/metadata/sync"
         || path == "/plugins/install/preview"
         || (path.starts_with("/providers/") && path.ends_with("/models/sync"))
+    {
+        return None;
+    }
+    // The pool edit task publishes its own version even if the request is
+    // cancelled. Creates and deletes still use the middleware.
+    if path.starts_with("/ai/pool/")
+        && (method == axum::http::Method::PUT || path.ends_with("/enabled"))
     {
         return None;
     }

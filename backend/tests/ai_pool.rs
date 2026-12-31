@@ -386,6 +386,7 @@ async fn pool_crud_never_exposes_secrets_and_keeps_key_on_blank_update() {
     let base = format!("http://{address}");
     let (client, cookie) = admin(&base, &state).await;
     let (upstream, _hits) = ai_upstream(0, vec![]).await;
+    let version = state.store.config_version().await.unwrap();
 
     let created = client
         .post(format!("{base}/api/v1/ai/pool"))
@@ -395,6 +396,7 @@ async fn pool_crud_never_exposes_secrets_and_keeps_key_on_blank_update() {
         .await
         .unwrap();
     assert_eq!(created.status(), 200);
+    assert_eq!(state.store.config_version().await.unwrap(), version + 1);
     let created: Value = created.json().await.unwrap();
     let id = created["id"].as_i64().unwrap();
     assert!(created.get("secret").is_none());
@@ -414,6 +416,7 @@ async fn pool_crud_never_exposes_secrets_and_keeps_key_on_blank_update() {
         .await
         .unwrap();
     assert_eq!(updated.status(), 200);
+    assert_eq!(state.store.config_version().await.unwrap(), version + 2);
     let updated: Value = updated.json().await.unwrap();
     assert_eq!(updated["name"], "renamed");
     assert_eq!(updated["timeout_seconds"], 30);
@@ -452,6 +455,17 @@ async fn pool_crud_never_exposes_secrets_and_keeps_key_on_blank_update() {
         .await
         .unwrap();
     assert_eq!(invalid.status(), 400);
+    assert_eq!(state.store.config_version().await.unwrap(), version + 2);
+
+    let toggled = client
+        .post(format!("{base}/api/v1/ai/pool/{id}/enabled"))
+        .header("cookie", &cookie)
+        .json(&json!({"enabled":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggled.status(), 200);
+    assert_eq!(state.store.config_version().await.unwrap(), version + 3);
 
     let deleted = client
         .delete(format!("{base}/api/v1/ai/pool/{id}"))
@@ -460,6 +474,7 @@ async fn pool_crud_never_exposes_secrets_and_keeps_key_on_blank_update() {
         .await
         .unwrap();
     assert_eq!(deleted.status(), 200);
+    assert_eq!(state.store.config_version().await.unwrap(), version + 4);
     let listed: Value = client
         .get(format!("{base}/api/v1/ai/pool"))
         .header("cookie", &cookie)
@@ -533,6 +548,15 @@ async fn pool_mutations_are_admin_only_but_generation_allows_editors() {
         .post(format!("{base}/api/v1/ai/pool"))
         .header("cookie", &editor)
         .json(&service_body(&format!("http://{upstream}"), "planner-y", 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    let service_id = state.store.ai_pool_services().await.unwrap()[0].id;
+    let response = client
+        .post(format!("{base}/api/v1/ai/pool/{service_id}/enabled"))
+        .header("cookie", &editor)
+        .json(&json!({"enabled":false}))
         .send()
         .await
         .unwrap();

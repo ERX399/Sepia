@@ -99,6 +99,7 @@ function ServiceForm({ service, onClose, onSave, onRefresh }: {
 }
 
 type ServiceRow = AiPoolService & { needsRefresh?: boolean }
+type ServiceChange = AiPoolServiceDraft | { enabledOnly: boolean } | 'delete'
 
 export function AiPoolSection() {
   const { notify, providers } = useWorkspace()
@@ -113,6 +114,7 @@ export function AiPoolSection() {
   const editing = services.find(row => row.id === form) ?? null
   const pending = useRef(new Set<number>())
   const [saving, setSaving] = useState(new Set<number>())
+  const [toggleUnsupported, setToggleUnsupported] = useState(false)
   const deletion = useDeleteConfirmation()
   // SQLite can reuse a deleted ID. Reject callbacks from older snapshots
   // even before React commits the new rows.
@@ -122,12 +124,22 @@ export function AiPoolSection() {
   const edit = (service: ServiceRow) => {
     if (canWrite(service)) setForm(service.id)
   }
-  const write = async (service: ServiceRow, change: AiPoolServiceDraft | 'delete') => {
+  const write = async (service: ServiceRow, change: ServiceChange) => {
     const { id } = service
     if (!isMounted() || !canWrite(service)) return false
-    const path = `/api/v1/ai/pool/${id}`
+    const enabledOnly = change !== 'delete' && 'enabledOnly' in change
+    const path = enabledOnly ? `/api/v1/ai/pool/${id}/enabled` : `/api/v1/ai/pool/${id}`
     const replaceRow = (saved?: ServiceRow) => {
-      publish(currentServices.current.map(row => row.id === id ? saved ?? { ...row, needsRefresh: true } : row))
+      // A refresh can replace the row object while this write is in flight.
+      // Never let the late response overwrite that newer snapshot by ID alone.
+      publish(currentServices.current.map(row => {
+        if (row.id !== id) return row
+        // Without a saved row, even a concurrent snapshot can predate the write.
+        if (!saved) return { ...row, needsRefresh: true }
+        if (row === service) return saved
+        if (!saved.updatedAt || !row.updatedAt || saved.updatedAt === row.updatedAt) return { ...row, needsRefresh: true }
+        return saved.updatedAt > row.updatedAt ? saved : row
+      }))
     }
     // Hold the same lock for PUT and DELETE through readback, even if the form closes.
     pending.current.add(id)
@@ -136,6 +148,12 @@ export function AiPoolSection() {
       let saved: ServiceRow | undefined
       if (change === 'delete') {
         await api(path, { method: 'DELETE' })
+      } else if ('enabledOnly' in change) {
+        const updated = await api<ApiAiPoolService>(path, {
+          method: 'POST',
+          body: JSON.stringify({ enabled: change.enabledOnly }),
+        })
+        if (updated?.id === id) saved = mapAiPoolService(updated)
       } else {
         const updated = await api<ApiAiPoolService>(path, {
           method: 'PUT',
@@ -154,6 +172,14 @@ export function AiPoolSection() {
       return true
     } catch (cause) {
       if (!isMounted()) return false
+      if (enabledOnly && cause instanceof ApiError && cause.status === 405) {
+        setToggleUnsupported(true)
+      }
+      if (enabledOnly && cause instanceof ApiError && cause.status === 404) {
+        // A coded missing-row response must not disable a replacement row.
+        // Generic 404s may come from an older gateway without this route.
+        await load(cause.code === 'ai_pool_service_not_found' ? undefined : () => setToggleUnsupported(true))
+      }
       if (!(cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408)) {
         // A lost reply can hide a committed change. Require a fresh snapshot.
         replaceRow()
@@ -186,12 +212,12 @@ export function AiPoolSection() {
       <div><strong>{service.name}</strong><span>{service.model} · {service.providerId !== null ? t('aiServiceFromProvider', { name: providers.find((provider) => provider.id === service.providerId)?.name || String(service.providerId) }) : service.endpoint} · {t('aiServiceLimits', { timeout: service.timeoutSeconds, concurrency: service.concurrency })}</span></div>
       <Toggle
         checked={service.enabled}
-        disabled={disabled(service)}
-        onChange={() => void write(service, { ...serviceDraftFrom(service), enabled: !service.enabled })}
+        disabled={disabled(service) || toggleUnsupported}
+        onChange={() => void write(service, { enabledOnly: !service.enabled })}
         label={t('toggleNamed', { name: service.name })}
       />
       {service.needsRefresh && !saving.has(service.id) && (
-        <button type="button" className="icon-button" onClick={() => void load()} aria-label={t('refresh')}><RefreshCw size={15} /></button>
+        <button type="button" className="button secondary" onClick={() => void load()} aria-label={t('refresh')}><RefreshCw size={14} />{t('aiServiceRefreshState')}</button>
       )}
       <button type="button" className="icon-button" disabled={disabled(service)} onClick={() => edit(service)} aria-label={t('editNamed', { name: service.name })}><Pencil size={15} /></button>
       <button type="button" className="icon-button danger-icon" disabled={disabled(service) || deletion.busy} onClick={() => remove(service)} aria-label={t('deleteNamed', { name: service.name })}><Trash2 size={15} /></button>
