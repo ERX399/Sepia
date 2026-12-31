@@ -53,14 +53,7 @@ fn block_bytes(block: &ContentBlock) -> usize {
             name,
             content,
             ..
-        } => {
-            call_id.len()
-                + opt(name)
-                + content
-                    .iter()
-                    .map(|part| 256 + block_bytes(part))
-                    .sum::<usize>()
-        }
+        } => call_id.len() + opt(name) + content.len(),
         ContentBlock::Image {
             url,
             data,

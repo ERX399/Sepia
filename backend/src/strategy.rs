@@ -492,11 +492,7 @@ pub fn estimate_tokens(system: Option<&str>, messages: &[crate::protocol::Messag
         bytes += message.text.len();
         for block in &message.content {
             if let crate::protocol::ContentBlock::ToolResult { content, .. } = block {
-                bytes += content
-                    .iter()
-                    .filter_map(crate::protocol::ContentBlock::as_text)
-                    .map(str::len)
-                    .sum::<usize>();
+                bytes += content.len();
             }
         }
     }
@@ -1040,7 +1036,6 @@ mod tests {
             text: "0123456789ab".into(),
             content: vec![],
             responses_reasoning: None,
-            anthropic_cache_control: Default::default(),
         };
         assert_eq!(estimate_tokens(Some("abcd"), &[message]), 4);
         assert_eq!(estimate_tokens(None, &[]), 1);

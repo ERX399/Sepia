@@ -118,12 +118,6 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
                     call_id, content, ..
                 } => {
                     flush(&mut pending_text, &mut input);
-                    let content = match content.as_slice() {
-                        [ContentBlock::Text(text)] => Value::String(text.clone()),
-                        _ => {
-                            Value::Array(content.iter().map(input_part).collect::<Result<_, _>>()?)
-                        }
-                    };
                     input.push(
                         json!({"type":"function_call_output","call_id":call_id,"output":content}),
                     );
@@ -199,7 +193,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
             .unwrap()
             .insert("summary".into(), summary.clone());
     }
-    for (key, value) in request.extensions_for(Protocol::OpenAIResponses) {
+    for (key, value) in &request.passthrough {
         if matches!(
             key.as_str(),
             "messages"
@@ -212,7 +206,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         ) {
             continue;
         }
-        map.insert(key, value);
+        map.insert(key.clone(), value.clone());
     }
     Ok(value)
 }

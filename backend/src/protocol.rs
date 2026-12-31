@@ -64,22 +64,6 @@ pub fn encode_request(
     request: &ChatRequest,
     model: &str,
 ) -> Result<Value, String> {
-    // The Chat and Gemini codecs represent tool outputs as text or JSON only.
-    // Reject media before either encoder can flatten it into a partial result.
-    if matches!(protocol, Protocol::OpenAI | Protocol::Gemini)
-        && request
-            .messages
-            .iter()
-            .flat_map(|message| &message.content)
-            .any(|block| {
-                matches!(block, ContentBlock::ToolResult { content, .. }
-                if content.iter().any(|part| part.as_text().is_none()))
-            })
-    {
-        return Err(format!(
-            "unsupported_feature: tool_result media for {protocol:?}"
-        ));
-    }
     match protocol {
         Protocol::OpenAI => openai::encode_request(request, model),
         Protocol::Anthropic => anthropic::encode_request(request, model),

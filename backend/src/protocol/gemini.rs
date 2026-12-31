@@ -163,7 +163,6 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             let declaration = object(declaration)?;
             tools.push(Tool {
                 name: text(declaration.get("name"))?,
-                anthropic_cache_control: None,
                 description: declaration
                     .get("description")
                     .and_then(Value::as_str)
@@ -218,7 +217,6 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .filter(|s| !s.is_empty())
             .ok_or("model path is required")?,
         system,
-        anthropic_system: Vec::new(),
         messages,
         max_tokens,
         temperature,
@@ -374,8 +372,7 @@ pub fn content_block(value: &Value) -> Result<ContentBlock, String> {
                 .get("name")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
-            content: vec![ContentBlock::Text(content)],
-            anthropic_cache_control: Default::default(),
+            content,
             is_error: false,
         });
     }
@@ -435,8 +432,7 @@ fn request_contents(request: &ChatRequest) -> Result<Vec<Value>, String> {
                         (None, Some(name)) => name,
                         _ => return Err(UNRESOLVED_GEMINI_NAME.into()),
                     };
-                    let content = tool_result_text(content);
-                    parts.push(function_response_value(call_id, resolved, &content));
+                    parts.push(function_response_value(call_id, resolved, content));
                     continue;
                 }
                 _ => {}
@@ -495,15 +491,12 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
             name,
             content,
             ..
-        } => {
-            let content = tool_result_text(content);
-            match name {
-                Some(name) => function_response_value(call_id, name, &content),
-                None => {
-                    json!({"functionResponse":{"id":call_id,"response":function_response_body(&content)}})
-                }
+        } => match name {
+            Some(name) => function_response_value(call_id, name, content),
+            None => {
+                json!({"functionResponse":{"id":call_id,"response":function_response_body(content)}})
             }
-        }
+        },
         ContentBlock::AnthropicThinking(_) | ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }
@@ -556,7 +549,16 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     value
         .as_object_mut()
         .unwrap()
-        .extend(request.extensions_for(Protocol::Gemini));
+        .extend(request.non_openai_extensions().filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "generationConfig"
+                    | "generation_config"
+                    | "contents"
+                    | "systemInstruction"
+                    | "system_instruction"
+            )
+        }));
     Ok(value)
 }
 

@@ -100,50 +100,20 @@ fn content_block(value: &Value) -> Result<ContentBlock, String> {
         }),
         "thinking" | "redacted_thinking" => Ok(ContentBlock::AnthropicThinking(value.clone())),
         "tool_result" => {
-            let (content, anthropic_cache_control) = match part.get("content") {
-                Some(Value::Array(parts)) => {
-                    let blocks = parts
-                        .iter()
-                        .map(|part| match part.get("type").and_then(Value::as_str) {
-                            Some("text" | "input_text" | "output_text" | "image" | "document") => {
-                                content_block(part)
-                            }
-                            _ => Err("unsupported_feature: tool_result content block".into()),
-                        })
-                        .collect::<Result<Vec<_>, String>>()?;
-                    let has_cache_control =
-                        parts.iter().any(|part| part.get("cache_control").is_some());
-                    // Keep the existing text-only representation, including for
-                    // privacy checks that span multiple adjacent text parts.
-                    let content = if blocks.iter().all(|block| block.as_text().is_some())
-                        && !has_cache_control
-                    {
-                        vec![ContentBlock::Text(tool_result_text(&blocks))]
-                    } else {
-                        blocks
-                    };
-                    let cache_control = parts
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, part)| {
-                            part.get("cache_control")
-                                .map(|control| (index, control.clone()))
-                        })
-                        .collect();
-                    (content, cache_control)
-                }
-                Some(Value::String(value)) => (vec![ContentBlock::text(value)], Default::default()),
-                Some(value) => (
-                    vec![ContentBlock::text(value.to_string())],
-                    Default::default(),
-                ),
-                None => (vec![ContentBlock::text("")], Default::default()),
+            let content = match part.get("content") {
+                Some(Value::String(value)) => value.clone(),
+                Some(Value::Array(parts)) => parts
+                    .iter()
+                    .filter_map(|part| part.get("text"))
+                    .filter_map(Value::as_str)
+                    .collect(),
+                Some(value) => value.to_string(),
+                None => String::new(),
             };
             Ok(ContentBlock::ToolResult {
                 call_id: text(part.get("tool_use_id"))?,
                 name: None,
                 content,
-                anthropic_cache_control,
                 is_error: part
                     .get("is_error")
                     .and_then(Value::as_bool)
@@ -164,25 +134,24 @@ fn content(value: Option<&Value>) -> Result<Vec<ContentBlock>, String> {
 }
 pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequest, String> {
     let root = object(&value)?;
-    let mut anthropic_system = Vec::new();
-    let system = match root.get("system") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(Value::Array(parts)) => {
-            let mut texts = Vec::new();
-            for part in parts {
-                if let ContentBlock::Text(text) = content_block(part)? {
-                    anthropic_system.push(AnthropicSystemBlock {
-                        newlines: text.matches('\n').count(),
-                        cache_control: part.get("cache_control").cloned(),
-                    });
-                    texts.push(text);
-                }
+    let system = root
+        .get("system")
+        .filter(|value| !value.is_null())
+        .map(|value| -> Result<String, String> {
+            match value {
+                Value::String(text) => Ok(text.clone()),
+                Value::Array(parts) => Ok(parts
+                    .iter()
+                    .map(content_block)
+                    .collect::<Result<Vec<_>, _>>()?
+                    .iter()
+                    .filter_map(ContentBlock::as_text)
+                    .collect::<Vec<_>>()
+                    .join("\n")),
+                _ => Err("system must contain text".into()),
             }
-            Some(texts.join("\n"))
-        }
-        _ => return Err("system must contain text".into()),
-    };
+        })
+        .transpose()?;
     let messages = root
         .get("messages")
         .and_then(Value::as_array)
@@ -196,18 +165,10 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
                 Some("assistant") => Role::Assistant,
                 _ => Role::User,
             };
-            let body = message.get("content");
-            let mut decoded = Message::with_content(role, content(body)?);
-            if let Some(Value::Array(parts)) = body {
-                for (index, part) in parts.iter().enumerate() {
-                    if let Some(control) = part.get("cache_control") {
-                        decoded
-                            .anthropic_cache_control
-                            .insert(index, control.clone());
-                    }
-                }
-            }
-            Ok(decoded)
+            Ok(Message::with_content(
+                role,
+                content(message.get("content"))?,
+            ))
         })
         .collect::<Result<Vec<_>, String>>()?;
     if messages.is_empty() {
@@ -234,7 +195,6 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             let tool = object(value)?;
             Ok(Tool {
                 name: text(tool.get("name"))?,
-                anthropic_cache_control: tool.get("cache_control").cloned(),
                 description: tool
                     .get("description")
                     .and_then(Value::as_str)
@@ -253,7 +213,6 @@ pub fn decode_request(value: Value, path_model: Option<&str>) -> Result<ChatRequ
             .filter(|s| !s.is_empty())
             .ok_or("model is required")?,
         system,
-        anthropic_system,
         messages,
         max_tokens: Some(max_tokens(root.get("max_tokens"))?.ok_or("max_tokens is required")?),
         temperature: optional_number(root, "temperature")?,
@@ -319,100 +278,24 @@ pub fn content_block_value(block: &ContentBlock) -> Value {
         ContentBlock::ToolResult {
             call_id,
             content,
-            anthropic_cache_control,
             is_error,
             ..
         } => {
-            let content = match content.as_slice() {
-                [ContentBlock::Text(text)] if anthropic_cache_control.is_empty() => {
-                    Value::String(text.clone())
-                }
-                _ => Value::Array(
-                    content
-                        .iter()
-                        .enumerate()
-                        .map(|(index, block)| {
-                            with_cache_control(
-                                content_block_value(block),
-                                anthropic_cache_control.get(&index),
-                            )
-                        })
-                        .collect(),
-                ),
-            };
             json!({"type":"tool_result","tool_use_id":call_id,"content":content,"is_error":is_error})
         }
         ContentBlock::AnthropicThinking(value) => value.clone(),
         ContentBlock::OpenAIReasoning(_) => Value::Null,
     }
 }
-fn with_cache_control(mut block: Value, control: Option<&Value>) -> Value {
-    if let Some(control) = control {
-        block["cache_control"] = control.clone();
-    }
-    block
-}
-
-fn system_value(text: &str, blocks: &[AnthropicSystemBlock]) -> Value {
-    let Some((last, prefix)) = blocks.split_last() else {
-        return text.into();
-    };
-    // The shared prompt joins blocks with a newline. Split the current text
-    // after redaction or rewrite, skipping newlines inside each original block.
-    let mut parts = Vec::with_capacity(blocks.len());
-    let mut rest = text;
-    for block in prefix {
-        let Some((end, _)) = rest.match_indices('\n').nth(block.newlines) else {
-            return text.into();
-        };
-        parts.push(with_cache_control(
-            json!({"type":"text","text":&rest[..end]}),
-            block.cache_control.as_ref(),
-        ));
-        rest = &rest[end + 1..];
-    }
-    if !prefix.is_empty() && rest.matches('\n').count() != last.newlines {
-        // A rewrite changed the layout. Never replay stale prompt text.
-        return text.into();
-    }
-    parts.push(with_cache_control(
-        json!({"type":"text","text":rest}),
-        last.cache_control.as_ref(),
-    ));
-    Value::Array(parts)
-}
-
 pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, String> {
     if model.is_empty() {
         return Err("upstream model is required".into());
     }
-    let messages = request
-        .messages
-        .iter()
-        .filter(|message| message.responses_reasoning.is_none())
-        .map(|message| {
-            let content = message
-                .content
-                .iter()
-                .enumerate()
-                .filter(|(_, block)| !matches!(block, ContentBlock::OpenAIReasoning(_)))
-                .map(|(index, block)| {
-                    with_cache_control(
-                        content_block_value(block),
-                        message.anthropic_cache_control.get(&index),
-                    )
-                })
-                .collect::<Vec<_>>();
-            json!({"role":anthropic_role(message.role),"content":content})
-        })
-        .collect::<Vec<_>>();
+    let messages = request.messages.iter().filter(|message| message.responses_reasoning.is_none()).map(|message| json!({"role":anthropic_role(message.role),"content":message.content.iter().filter(|block| !matches!(block, ContentBlock::OpenAIReasoning(_))).map(content_block_value).collect::<Vec<_>>()})).collect::<Vec<_>>();
     let mut value = json!({"model":model,"messages":messages,"max_tokens":request.max_tokens.unwrap_or(1024),"stream":request.stream});
     let map = value.as_object_mut().unwrap();
     if let Some(text) = &request.system {
-        map.insert(
-            "system".into(),
-            system_value(text, &request.anthropic_system),
-        );
+        map.insert("system".into(), text.clone().into());
     }
     if let Some(n) = request.temperature {
         map.insert("temperature".into(), n.into());
@@ -423,10 +306,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
     if !request.stop.is_empty() {
         map.insert("stop_sequences".into(), json!(request.stop));
     }
-    let tools = request.non_gemini_tools().map(|tool| with_cache_control(
-        json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters}),
-        tool.anthropic_cache_control.as_ref(),
-    )).collect::<Vec<_>>();
+    let tools = request.non_gemini_tools().map(|tool| json!({"name":tool.name,"description":tool.description,"input_schema":tool.parameters})).collect::<Vec<_>>();
     if !tools.is_empty() {
         map.insert("tools".into(), Value::Array(tools));
     }
@@ -438,7 +318,7 @@ pub fn encode_request(request: &ChatRequest, model: &str) -> Result<Value, Strin
         };
         map.insert("tool_choice".into(), choice);
     }
-    map.extend(request.extensions_for(Protocol::Anthropic));
+    map.extend(request.non_openai_extensions());
     Ok(value)
 }
 
