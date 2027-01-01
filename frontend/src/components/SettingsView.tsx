@@ -681,7 +681,9 @@ export default function SettingsView({ themeSwitch, setThemeSwitch }: {
   const exportRequests = (format: 'json' | 'csv') => {
     const exported = requests.map((row) => ({
       ...row,
-      time: formatRequestDateTime(row.createdAt, locale),
+      // An exported record has no tooltip to carry the year, and the log keeps
+      // up to 3650 days, so the exported time is the dated one.
+      time: formatRequestDateTime(row.createdAt, locale, undefined, { year: true }),
       tokens: Number(row.tokens.split(',').join('')).toLocaleString(locale),
     }))
     if (format === 'json') {
