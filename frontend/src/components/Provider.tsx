@@ -6,6 +6,7 @@ import { api, ApiError, mapModelSyncJob, modelSyncStatusOf, needsEndpointEdit, t
 import { pollSyncJob } from '../sync-poll'
 import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint, type ProviderModelSyncStatus } from '../workspace'
 import { addSelectedModels, catalogProgress, clearKeyResults, createProbeSession, keyProgress, mergeDetectedModels, searchCatalog, type KeyDetection, type ProbeRun } from '../fetch-models'
+import { onEnterCommit } from '../key-events'
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
@@ -783,7 +784,7 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
           <button type="button" className="button text-button" disabled={!models.length} onClick={clearModels}>{t('clear')}</button>
         </div>
         <div className="model-toolbar">
-          <input className="field model-id-input" value={modelDraft} onChange={(event) => setModelDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addModel() } }} placeholder={t('modelIdPlaceholder')} aria-label={t('modelIdPlaceholder')} />
+          <input className="field model-id-input" value={modelDraft} onChange={(event) => setModelDraft(event.target.value)} onKeyDown={(event) => onEnterCommit(event, addModel)} placeholder={t('modelIdPlaceholder')} aria-label={t('modelIdPlaceholder')} />
           <button type="button" className="button secondary" disabled={!modelDraft.trim() || busy} onClick={addModel}><Plus size={13} />{t('addModel')}</button>
           <button type="button" className="button secondary" disabled={busy || !canDiscover} onClick={openFetch}><RefreshCw className={fetching ? 'spin' : ''} size={13} />{t('fetchModels')}</button>
           <button type="button" className="button secondary" title={t('keyModelsTitle')} onClick={() => setExpandedScopes([])}><Settings2 size={13} />{t('keyModelScope')}</button>

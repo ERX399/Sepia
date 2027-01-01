@@ -5,6 +5,7 @@ import { InfoTip } from './UI'
 import { BUILTIN_FUNCTIONAL_SUFFIXES, BUILTIN_ROUTER_PREFIXES, compileNormalizeRules, createModelNormalizer, normalizeModelName, validateNormalizeRules, type ExplicitMapping, type RuleError } from '../model-normalize'
 import { buildModelNamesExport, candidateCoverage, modelChannelsFilename, parseRulesFile, type WorkflowRules } from '../normalize-workflow'
 import type { TranslationKey } from '../i18n'
+import { onEnterCommit } from '../key-events'
 
 export type NormalizeRulesDraft = { prefixes: string[]; suffixes: string[]; mappings: ExplicitMapping[] }
 
@@ -22,7 +23,7 @@ function RuleList({ label, hint, placeholder, values, builtin, onChange }: { lab
       {values.map((value) => <span className="key-tag" key={value}>{value}<button type="button" onClick={() => onChange(values.filter((item) => item !== value))} aria-label={t('deleteNamed', { name: value })}><X size={11} /></button></span>)}
     </div>
     <div className="key-tag-input">
-      <input className="field" value={input} aria-label={label} placeholder={placeholder} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); add() } }} />
+      <input className="field" value={input} aria-label={label} placeholder={placeholder} onChange={(event) => setInput(event.target.value)} onKeyDown={(event) => onEnterCommit(event, add)} />
       <button type="button" className="button secondary" onClick={add}><Plus size={13} />{t('normalizeAddRule')}</button>
       <button type="button" className="button secondary" disabled={values.length === 0} onClick={() => onChange([])} title={t('normalizeBuiltinHint')}><RotateCcw size={13} />{t('reset')}</button>
     </div>
@@ -92,7 +93,7 @@ export default function ModelNormalizeEditor({ prefixes, suffixes, mappings, onC
       <div className="normalize-mapping-input">
         <input className="field" value={variant} aria-label={t('normalizeVariant')} placeholder={t('normalizeVariantPlaceholder')} onChange={(event) => setVariant(event.target.value)} />
         <ArrowRight size={14} />
-        <input className="field" value={canonical} aria-label={t('normalizeCanonical')} placeholder={t('normalizeCanonicalPlaceholder')} onChange={(event) => setCanonical(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addMapping() } }} />
+        <input className="field" value={canonical} aria-label={t('normalizeCanonical')} placeholder={t('normalizeCanonicalPlaceholder')} onChange={(event) => setCanonical(event.target.value)} onKeyDown={(event) => onEnterCommit(event, addMapping)} />
         <button type="button" className="button secondary" onClick={addMapping}><Plus size={13} />{t('normalizeAddMapping')}</button>
       </div>
       <small>{t('normalizeMappingsHint')}</small>
