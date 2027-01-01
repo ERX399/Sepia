@@ -38,6 +38,7 @@ import {
   RECEIPT_KEY_LIMIT,
   RECEIPT_MODEL_LIMIT,
   readOverviewPrefs,
+  receiptCostChange,
   tokenDetail,
   trendPoints,
   windowMinutes,
@@ -513,7 +514,10 @@ export function OverviewView({
       pricedRequests: totals.pricedRequests,
       latencyMs: stats.latency_ms ? stats.latency_ms : null,
       firstByteMs: measures?.avg_first_byte_ms ? measures.avg_first_byte_ms : null,
-      costChange: costDelta && costDelta.kind === 'change' ? costDelta.change : null,
+      // The tile's delta carries three states; the receipt row hides only the
+      // "nothing to compare" one. A `new` window (previous cost $0) prints
+      // 「新增」, exactly like the tile — it must not collapse to null.
+      costChange: receiptCostChange(costDelta),
       tokens: totals.tokens ?? { total: 0, input: 0, output: 0, reasoning: 0, cacheRead: 0 },
       cacheRate: totals.cacheRate,
       keys: [...keys.top, ...fold(keys.rest, t('dashReceiptOtherKeys', { n: keys.rest.length }))],

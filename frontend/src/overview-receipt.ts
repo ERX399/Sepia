@@ -42,7 +42,7 @@ export type ReceiptInput = {
   /** Success-only averages; null hides the row. */
   latencyMs: number | null
   firstByteMs: number | null
-  /** Cost against the previous window (0.12 = +12 %); null hides the row. */
+  /** Cost against the previous window (0.12 = +12 %); a non-finite value prints 新增 (spend the previous window had none); null hides the row. */
   costChange: number | null
   tokens: { total: number; input: number; output: number; reasoning: number; cacheRead: number }
   /** 0..1, or null when there is no cache read to hit. */

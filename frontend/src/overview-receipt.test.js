@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { costCaption, formatOverviewCost, formatPerRequest } from './overview-dashboard.ts'
+import { changeOf, costCaption, formatOverviewCost, formatPerRequest, receiptCostChange } from './overview-dashboard.ts'
 import { RECEIPT_CSS, buildReceiptSheet } from './overview-receipt.ts'
 import { formatCostMicros, formatUsdCents } from './usage.ts'
 
@@ -309,4 +309,32 @@ test('the paper keeps its own colours, face and tear line in the exported sheet'
   assert.match(RECEIPT_CSS, /font-family: ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;/)
   assert.match(RECEIPT_CSS, /conic-gradient\(from -45deg at bottom/)
   assert.doesNotMatch(RECEIPT_CSS, /@font-face|var\(--font-/)
+})
+
+test('a window that is new spend against an empty previous one keeps its vs-previous row', () => {
+  // The dashboard hands the receipt the tile delta's three states: a ratio for
+  // a real change, Infinity for "previous window had none" (新增), null when
+  // there is nothing to compare. The conversion must not drop the new state.
+  const sheet = sheetOf({ costChange: Number.POSITIVE_INFINITY })
+  assert.equal(row(sheet.summary, 'dashReceiptVsPrevious').value, 'dashReceiptNew')
+  assert.equal(row(sheet.summary, 'dashReceiptVsPrevious').tone, undefined)
+  // A finite ratio still prints its percentage with a tone.
+  assert.equal(row(sheetOf({ costChange: 0.12 }).summary, 'dashReceiptVsPrevious').value, '+12.0%')
+  // null still hides the row entirely.
+  assert.equal(row(sheetOf({ costChange: null }).summary, 'dashReceiptVsPrevious'), undefined)
+})
+
+test('the assembly step keeps every cost-delta state the tile can show', () => {
+  // This is the exact conversion OverviewView performs between the tile's
+  // delta and ReceiptInput.costChange (issue #571): the tile showed 新增 while
+  // the receipt dropped the row.
+  assert.equal(receiptCostChange(changeOf(1_000_000, 0)), Number.POSITIVE_INFINITY)
+  assert.equal(receiptCostChange(changeOf(1_000_000, 500_000)), 1)
+  assert.equal(receiptCostChange(changeOf(1_000_000, 1_000_000)), 0)
+  // Both windows empty, or no previous window at all: nothing to compare.
+  assert.equal(receiptCostChange(changeOf(0, 0)), null)
+  assert.equal(receiptCostChange(changeOf(1_000_000, null)), null)
+  assert.equal(receiptCostChange(null), null)
+  // The tile's own reading stays as it was.
+  assert.deepEqual(changeOf(1_000_000, 0), { kind: 'new' })
 })
