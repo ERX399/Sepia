@@ -399,7 +399,11 @@ export function formatPrice(micros: number | null, prefs: DisplayPrefs = display
   if (micros === null) return '—'
   // Per-million rates are often sub-yuan; keep precision instead of rounding
   // to 0.00 元. The ¥ symbol marks RMB (the table header names the currency).
-  return `¥${Number(((micros / 1_000_000) * prefs.exchangeRate).toFixed(4))}`
+  const yuan = (micros / 1_000_000) * prefs.exchangeRate
+  // A positive rate below the printed precision reports the bound, so it never
+  // reads as the ¥0 of a free channel.
+  if (yuan > 0 && yuan < 0.00005) return '<¥0.0001'
+  return `¥${Number(yuan.toFixed(4))}`
 }
 
 export function formatUsdPrice(micros: number | null): string {

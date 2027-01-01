@@ -15,7 +15,7 @@ import {
 import { formatCostMicros, formatCount } from './usage.ts'
 import { formatFull, formatPerRequest, formatTokensCompact } from './overview-dashboard.ts'
 import {
-  channelPriceDraft, channelPriceInput, formatContext, formatPrice, formatReferencePrice, formatUsdPrice,
+  channelPriceDraft, channelPriceInput, channelPriceRange, formatContext, formatPrice, formatReferencePrice, formatUsdPrice,
 } from './model-plaza.ts'
 import { buildReceiptSheet } from './overview-receipt.ts'
 
@@ -64,6 +64,26 @@ test('plaza prices and context switch on China mode', () => {
   assert.equal(formatPrice(3_000_000, usd), '$3.00')
   assert.equal(formatContext(128_000, zh), '12.80 万')
   assert.equal(formatContext(128_000, usd), '128K')
+})
+
+test('a plaza price below the printed RMB precision never prints as ¥0', (t) => {
+  // $0.000001 per million is ¥0.0000072 at 7.2: above the free-channel price,
+  // below the fourth decimal.
+  assert.equal(formatPrice(1, zh), '<¥0.0001')
+  assert.equal(formatPrice(6, zh), '<¥0.0001')
+  assert.equal(formatPrice(7, zh), '¥0.0001')
+  assert.equal(formatPrice(0, zh), '¥0')
+  assert.equal(formatPrice(null, zh), '—')
+  // The USD side prints every digit, so it needs no bound.
+  assert.equal(formatPrice(1, usd), '$0.000001')
+  // The channel range reads the active preference.
+  const previous = displayPrefs()
+  t.after(() => syncDisplayPrefs(previous))
+  syncDisplayPrefs(zh)
+  const channels = [{ inputPriceMicros: 1 }, { inputPriceMicros: 1 }]
+  assert.equal(channelPriceRange(channels, 'inputPriceMicros'), '<¥0.0001')
+  syncDisplayPrefs(usd)
+  assert.equal(channelPriceRange(channels, 'inputPriceMicros'), '$0.000001')
 })
 
 test('plaza reference prices follow the display currency while editing stays in USD', (t) => {
