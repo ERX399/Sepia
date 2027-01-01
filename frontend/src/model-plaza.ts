@@ -320,9 +320,9 @@ export function modelKind(model: string): PlazaKind {
   if (/embed|embedding|text-embedding/.test(id)) return 'embedding'
   if (/moderation|omni-moderation/.test(id)) return 'moderation'
   if (/suno|music|lyrics/.test(id)) return 'music'
+  if (/^sora|video|kling|runway|gen-|luma|veo/.test(id)) return 'video'
   if (/^dall-e|image|flux|stable-diffusion|midjourney|sd-|sdxl|gpt-image/.test(id)) return 'image'
   if (/^whisper|tts|speech|audio|transcrib/.test(id)) return 'audio'
-  if (/^sora|video|kling|runway|gen-|luma|veo/.test(id)) return 'video'
   return 'chat'
 }
 

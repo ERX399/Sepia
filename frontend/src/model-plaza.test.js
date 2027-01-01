@@ -428,6 +428,8 @@ test('modelKind classifies by naming convention', () => {
   assert.equal(modelKind('gpt-image-1'), 'image')
   assert.equal(modelKind('whisper-1'), 'audio')
   assert.equal(modelKind('sora-2'), 'video')
+  assert.equal(modelKind('wan/v2.2-a14b/image-to-video'), 'video')
+  assert.equal(modelKind('provider/text-to-video-model'), 'video')
   assert.equal(modelKind('kimi-k3'), 'chat')
 })
 
@@ -445,6 +447,22 @@ test('namespaced media keep their badge kind in filters and their original id in
     assert.equal(matches[0].variants[0].model, model)
     assert.equal(modelKind(model), kind)
   }
+})
+
+test('image-to-video model identifiers appear in video filters', () => {
+  const models = [
+    'fal-ai/wan/v2.2-A14B/image-to-video',
+    'sora-2',
+    'gpt-image-1',
+  ].map((model) => ({ model, channels: [{ provider: 'alpha' }] }))
+  const families = groupFamilies(models)
+  const videos = filterFamilies(families, [], { query: '', kind: 'video' })
+  const images = filterFamilies(families, [], { query: '', kind: 'image' })
+  assert.deepEqual(videos.map((family) => family.base), [
+    'image-to-video',
+    'sora-2',
+  ])
+  assert.deepEqual(images.map((family) => family.base), ['gpt-image-1'])
 })
 
 test('an explicit family mapping determines the kind shown and filtered', () => {
