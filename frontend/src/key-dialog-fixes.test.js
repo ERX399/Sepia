@@ -338,3 +338,34 @@ test('unnamed groups lock unique route and provider rows without changing explic
     assert.deepEqual(requests[0].body.policy.model_groups, [7])
   }
 })
+
+test('a lone decimal point in the amount is refused even after the limits are collapsed', async () => {
+  // Issue #598: the native number check only ran while the input was mounted;
+  // collapsing the section unmounted it and the save read the draft as a blank,
+  // turning an unfinished amount into "no limit".
+  const { workspace, requests, edit, form } = fixture()
+  workspace.clientKeys[0] = { ...workspace.clientKeys[0], max_amount_micros: 5_000_000 }
+  edit('A')
+  // One mount instance keeps the dialog's state across renders.
+  const render = form()
+  const limits = () => findAll(render(), 'button').find((button) => typeof button.props['aria-expanded'] === 'boolean')
+  const amount = () => findAll(render(), 'KeyField').find((field) => field.props.type === 'number').props
+  assert.equal(limits().props['aria-expanded'], false)
+  // Open the limits, then type `.` over the 5: value '' but badInput.
+  limits().props.onClick()
+  assert.equal(limits().props['aria-expanded'], true)
+  amount().onChange('', true)
+  // Collapse the limits again (the input unmounts) and save.
+  limits().props.onClick()
+  assert.equal(limits().props['aria-expanded'], false)
+  assert.equal(findAll(render(), 'KeyField').some((field) => field.props.type === 'number'), false)
+  await submit(render())
+  assert.equal(requests.length, 0, 'an unfinished amount must not be submitted')
+  // The dialog reopens the limits so the error is visible, and nothing saved.
+  assert.equal(limits().props['aria-expanded'], true)
+  // Clearing on purpose is still unlimited.
+  amount().onChange('', false)
+  await submit(render())
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].body.max_amount_micros, 0)
+})

@@ -95,3 +95,18 @@ test('clearing one scope selection never removes the other', () => {
   const bothCleared = parseKeyPolicy({ ...defaults, routeModels: [], providerModels: [] })
   assert.deepEqual(bothCleared.models, [])
 })
+
+test('an unfinished number is rejected instead of reading as a blank limit', () => {
+  // A number input holding a lone `.` reports value '' with validity.badInput
+  // true (#598). Blank means unlimited; badInput means "not done typing", and
+  // the two must not collapse once a collapsed section unmounts the input.
+  assert.equal(parseKeyPolicy({ ...defaults, maxAmount: '' }).maxAmount, null)
+  assert.throws(() => parseKeyPolicy({ ...defaults, maxAmount: '', badInput: new Set(['maxAmount']) }), /Invalid number input/)
+  assert.throws(() => parseKeyPolicy({ ...defaults, rpm: '0', badInput: new Set(['rpm']) }), /Invalid number input/)
+  // The mark is per field: a valid edit elsewhere does not clear it, and a
+  // draft that never set the field parses as before.
+  assert.equal(parseKeyPolicy({ ...defaults, maxAmount: '5', badInput: new Set() }).maxAmount, 5)
+  // The mark is form state only: it never travels with the parsed policy.
+  assert.equal('badInput' in parseKeyPolicy({ ...defaults, badInput: new Set() }), false)
+  assert.equal(parseKeyPolicy(defaults).maxAmount, null)
+})

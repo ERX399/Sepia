@@ -5,11 +5,14 @@ import { ALL_ROUTES_GROUP_ID, allRouteModels, scopedModels, setVisibleKeyModels 
 import { useTranslation, useWorkspace } from '../workspace'
 import { DialogActions, InfoTip, Modal, Toggle } from './UI'
 
-function KeyField({ label, value, onChange, placeholder = '', type = 'text', hint, required = false }: { label: string; value: string; onChange: (value: string) => void; placeholder?: string; type?: string; hint?: string; required?: boolean }) {
+function KeyField({ label, value, onChange, placeholder = '', type = 'text', hint, required = false }: { label: string; value: string; onChange: (value: string, badInput: boolean) => void; placeholder?: string; type?: string; hint?: string; required?: boolean }) {
   return (
     <label className="key-policy-field">
       <span>{label}{hint && <InfoTip text={hint} />}</span>
-      <input className="field" type={type} value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value)} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} />
+      {/* `badInput` travels with the value: a number input holding a lone `.` reports
+          value '' while the text is unparseable, and a collapsed section unmounts
+          the native check that would otherwise catch it on submit (#598). */}
+      <input className="field" type={type} value={value} placeholder={placeholder} onChange={(event) => onChange(event.target.value, event.target.validity.badInput)} required={required} min={type === 'number' ? '0' : undefined} step={type === 'number' ? 'any' : undefined} />
     </label>
   )
 }
@@ -28,6 +31,20 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const update = <K extends keyof KeyPolicyDraft>(key: K, value: KeyPolicyDraft[K]) => { setDraft((current) => ({ ...current, [key]: value })); setError('') }
+  // Number fields remember whether the browser could read their text; see
+  // KeyPolicyDraft.badInput. A later valid edit clears the mark.
+  const updateNumber = (key: 'maxAmount' | 'rpm' | 'tpm', value: string, badInput: boolean) => {
+    setDraft((current) => {
+      const marked = new Set(current.badInput)
+      if (badInput) marked.add(key); else marked.delete(key)
+      return { ...current, [key]: value, badInput: marked }
+    })
+    setError('')
+  }
+  const numberFields = (key: 'maxAmount' | 'rpm' | 'tpm') => ({
+    value: draft[key],
+    onChange: (value: string, badInput: boolean) => updateNumber(key, value, badInput),
+  })
   const toggleListItem = (key: 'routeModels' | 'providerModels' | 'allowedGroups', value: string) => update(key, draft[key].includes(value) ? draft[key].filter((item) => item !== value) : [...draft[key], value])
   const toggleExcludedProvider = (id: number) => update('excludedProviders', draft.excludedProviders.includes(id) ? draft.excludedProviders.filter((item) => item !== id) : [...draft.excludedProviders, id])
   const toggleModelGroup = (id: number) => update('modelGroups', draft.modelGroups.includes(id) ? draft.modelGroups.filter((item) => item !== id) : [...draft.modelGroups, id])
@@ -85,10 +102,10 @@ export default function KeyPolicyDialog({ onClose, onCreate, initial }: { onClos
           <h3><button type="button" className="key-section-toggle" aria-expanded={limitsOpen} onClick={() => setLimitsOpen(!limitsOpen)}><span>{t('keyLimits')}</span><ChevronDown size={15} /></button></h3>
           {limitsOpen && <>
           <div className="key-policy-grid">
-            <KeyField label={t('keyMaxAmount')} value={draft.maxAmount} onChange={(value) => update('maxAmount', value)} placeholder={t('keyAmountPlaceholder')} type="number" hint={t('keyUnlimited')} />
+            <KeyField label={t('keyMaxAmount')} {...numberFields('maxAmount')} placeholder={t('keyAmountPlaceholder')} type="number" hint={t('keyUnlimited')} />
             <KeyField label={t('keyTokenLimit')} value={draft.tokenLimit} onChange={(value) => update('tokenLimit', value)} placeholder={t('keyTokenPlaceholder')} hint={t('keyUnlimited')} />
-            <KeyField label={t('keyRpm')} value={draft.rpm} onChange={(value) => update('rpm', value)} type="number" />
-            <KeyField label={t('keyTpm')} value={draft.tpm} onChange={(value) => update('tpm', value)} type="number" />
+            <KeyField label={t('keyRpm')} {...numberFields('rpm')} type="number" />
+            <KeyField label={t('keyTpm')} {...numberFields('tpm')} type="number" />
           </div>
           <label className="key-policy-field">
             <span>{t('keyQuotas')}</span>

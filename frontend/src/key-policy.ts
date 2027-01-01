@@ -31,6 +31,13 @@ export type KeyPolicyDraft = Omit<KeyPolicy, 'models' | 'maxAmount' | 'tokenLimi
   modelQuotas: string
   ipWhitelist: string
   expiresAt: string
+  /**
+   * Number inputs whose text the browser could not parse (a lone `.`, a lone
+   * `-`): `value` reads as '' but `validity.badInput` is true. Kept apart from
+   * the string so a collapsed section, which unmounts the input and its native
+   * check, still tells "not finished typing" from "cleared on purpose" (#598).
+   */
+  badInput?: ReadonlySet<'maxAmount' | 'rpm' | 'tpm'>
 }
 
 // Provider names are display-only: exclusion policy uses stable numeric IDs,
@@ -111,11 +118,15 @@ export function parseKeyPolicy(draft: KeyPolicyDraft): KeyPolicy {
   const customValue = draft.customValue.trim()
   if (!validCustomKey(customValue)) throw new Error('Invalid custom key')
   if (draft.expiresAt && !Number.isFinite(Date.parse(draft.expiresAt))) throw new Error('Invalid expiration date')
+  // An unfinished number is not a blank: blank means unlimited, this means
+  // the browser could not read what was typed (#598).
+  if (draft.badInput?.size) throw new Error('Invalid number input')
   const maxAmount = draft.maxAmount.trim() ? nonNegative(draft.maxAmount, 'maximum amount') : null
   if (maxAmount !== null && roundsToUnlimited(draft.maxAmount, Math.round(maxAmount * 1000000))) throw new Error('Invalid maximum amount')
   const mcpEnabled = draft.mcpEnabled === true
+  const { badInput: _unfinished, ...fields } = rest
   return {
-    ...rest,
+    ...fields,
     models: [...new Set([...routeModels, ...providerModels])],
     name: draft.name.trim(),
     customValue,
