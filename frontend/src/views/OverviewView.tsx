@@ -571,11 +571,13 @@ export function OverviewView({
         })}
         onChange={(value) => {
           if (value === 'custom') {
+            // Opening the form only seeds it with the stored bounds. The period
+            // changes when the form is applied, so cancelling keeps the current
+            // period even when an earlier custom range was saved.
             // datetime-local cannot carry the stored ISO instant's zone/seconds:
             // seed the UTC wall-clock prefix (toIso reads it back as UTC).
             setRangeDraft({ from: range?.from.slice(0, 16) ?? '', to: range?.to.slice(0, 16) ?? '' })
             setRangeError(false)
-            if (range) updatePrefs({ period: 'custom' })
             return
           }
           setRangeDraft(null)
