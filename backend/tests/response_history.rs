@@ -514,7 +514,6 @@ async fn append_conversation_returns_saved_items_and_distinguishes_errors() {
     assert_eq!(listed["data"], appended["data"]);
 }
 
-
 #[tokio::test]
 async fn duplicate_conversation_item_ids_paginate_uniquely_and_delete_only_one_row() {
     let (address, _store, key, _calls, _directory) = setup().await;
