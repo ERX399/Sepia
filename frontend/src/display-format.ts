@@ -77,6 +77,18 @@ export function formatChinaCount(value: number, prefs: DisplayPrefs = active): s
 }
 
 /**
+ * A rate (tokens per minute and the like) in China mode: the same 亿 / 万
+ * thresholds as `formatChinaCount`, otherwise at most two decimals. A rate
+ * below one is a reading, not a count to round away (`0.25`, not `0`).
+ */
+export function formatChinaRate(value: number, prefs: DisplayPrefs = active): string {
+  const rate = Number.isFinite(value) ? value : 0
+  if (rate >= 100_000_000) return `${(rate / 100_000_000).toFixed(2)} 亿`
+  if (rate >= 10_000) return `${(rate / 10_000).toFixed(2)} 万`
+  return rate.toLocaleString(prefs.locale, { maximumFractionDigits: 2 })
+}
+
+/**
  * Convert a preformatted USD string (e.g. the request log's `$0.000123`) for
  * display: RMB in China mode, the original string otherwise. A non-numeric
  * string is returned unchanged.

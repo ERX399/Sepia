@@ -7,13 +7,14 @@ import {
   currencyCode,
   displayPrefs,
   formatChinaCount,
+  formatChinaRate,
   formatRmb,
   formatUsdString,
   normalizeExchangeRate,
   syncDisplayPrefs,
 } from './display-format.ts'
 import { formatCostMicros, formatCount } from './usage.ts'
-import { formatFull, formatPerRequest, formatTokensCompact } from './overview-dashboard.ts'
+import { formatFull, formatPerRequest, formatRateCompact, formatTokensCompact } from './overview-dashboard.ts'
 import {
   channelPriceDraft, channelPriceInput, formatContext, formatPrice, formatReferencePrice, formatUsdPrice,
 } from './model-plaza.ts'
@@ -42,6 +43,29 @@ test('formatChinaCount uses 万 / 亿 and skips 千', () => {
   assert.equal(formatChinaCount(1234, zh), (1234).toLocaleString('zh-CN'))
   assert.equal(formatChinaCount(12_345, zh), '1.23 万')
   assert.equal(formatChinaCount(123_456_789, zh), '1.23 亿')
+})
+
+test('formatChinaRate keeps two decimals below 万 and the 万 / 亿 units above', () => {
+  // 360 tokens over a day is 0.25 per minute; rounding it to a count prints 0.
+  assert.equal(formatChinaRate(0.25, zh), '0.25')
+  assert.equal(formatChinaRate(0.75, zh), '0.75')
+  assert.equal(formatChinaRate(1, zh), '1')
+  assert.equal(formatChinaRate(3958.504, zh), '3,958.5')
+  assert.equal(formatChinaRate(12_345, zh), '1.23 万')
+  assert.equal(formatChinaRate(123_456_789, zh), '1.23 亿')
+  assert.equal(formatChinaRate(1234.5, { ...zh, locale: 'en' }), '1,234.5')
+  assert.equal(formatChinaRate(Number.NaN, zh), '0')
+})
+
+test('formatRateCompact switches on China mode without rounding a sub-unit rate away', () => {
+  assert.equal(formatRateCompact(0.25, zh), '0.25')
+  assert.equal(formatRateCompact(0.75, zh), '0.75')
+  assert.equal(formatRateCompact(3958, zh), '3,958')
+  assert.equal(formatRateCompact(12_345, zh), '1.23 万')
+  assert.equal(formatRateCompact(0.25, usd), '0.25')
+  assert.equal(formatRateCompact(3958, usd), '3.96K')
+  assert.equal(formatRateCompact(null, zh), '—')
+  assert.equal(formatRateCompact(Number.POSITIVE_INFINITY, zh), '—')
 })
 
 test('formatCostMicros and formatCount switch on China mode', () => {
