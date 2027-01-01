@@ -185,6 +185,17 @@ export function changeOf(current: number, previous: number | null | undefined): 
   return { kind: 'change', change: (current - previous) / previous }
 }
 
+/**
+ * The receipt's encoding of a cost delta: a ratio for a real change, a
+ * non-finite marker for `new` (the sheet prints 新增), null when there is
+ * nothing to compare — no previous window, or both windows empty.
+ */
+export function receiptCostChange(delta: Change | null | undefined): number | null {
+  if (!delta) return null
+  if (delta.kind === 'change') return delta.change
+  return delta.kind === 'new' ? Number.POSITIVE_INFINITY : null
+}
+
 /** `+12.3%`, `+469%` (no decimal from 100%), `0%` below 0.05% — the sign travels in the text for assistive tech. */
 export function formatChange(change: number): string {
   const percent = change * 100
