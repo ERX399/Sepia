@@ -596,6 +596,10 @@ kbd { font-family: var(--font-mono); }
 .ov-tile-label { display: flex; align-items: center; gap: 6px; color: var(--ov-muted); font-size: var(--ov-text-body); font-weight: 500; }
 .ov-tile-link { display: inline-flex; align-items: center; gap: 2px; height: auto; padding: 0; background: transparent; color: var(--ov-accent); font-size: var(--ov-text-caption); line-height: 1; white-space: nowrap; }
 .ov-tile-link:hover { text-decoration: underline; }
+/* The receipt link while the usage detail has not been read (#582): still
+   readable, with the reason in its tooltip, but no longer a link to follow. */
+.ov-tile-link.is-disabled { color: var(--ov-muted); cursor: default; }
+.ov-tile-link.is-disabled:hover { text-decoration: none; }
 /* The figure's line is always the large figure's line, and only the figure inside it shrinks: tiles of
    different widths on one row read their figures on one baseline and start their captions on one line. */
 .ov-tile-value { margin-top: 8px; color: var(--ov-ink); font-family: var(--ov-font-mono); font-size: var(--ov-text-display); font-weight: 500; line-height: 1.47em; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }

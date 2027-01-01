@@ -204,6 +204,12 @@ export function OverviewView({
       trends.invalidate()
       readWindow.current = windowKey
       setReading(null)
+      // The open receipt belongs to the window that was just cleared. Without
+      // this it stayed `open` in state only, and reappeared by itself over the
+      // new window as soon as its totals landed — with "details unavailable"
+      // and zeroed tokens when the new usage read had failed. The receipt
+      // opens only through its gated entry points (#582), so it closes here.
+      setReceiptOpen(false)
       setKeyTrend({ failed: false })
       setRankings({})
       setRankSeries({})
