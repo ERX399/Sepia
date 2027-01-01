@@ -454,6 +454,8 @@ test('image-to-video model identifiers appear in video filters', () => {
     'fal-ai/wan/v2.2-A14B/image-to-video',
     'sora-2',
     'gpt-image-1',
+    'google/imagen-4.0-generate-001',
+    'stable-diffusion-video',
   ].map((model) => ({ model, channels: [{ provider: 'alpha' }] }))
   const families = groupFamilies(models)
   const videos = filterFamilies(families, [], { query: '', kind: 'video' })
@@ -461,8 +463,12 @@ test('image-to-video model identifiers appear in video filters', () => {
   assert.deepEqual(videos.map((family) => family.base), [
     'image-to-video',
     'sora-2',
+    'stable-diffusion-video',
   ])
-  assert.deepEqual(images.map((family) => family.base), ['gpt-image-1'])
+  assert.deepEqual(images.map((family) => family.base), [
+    'gpt-image-1',
+    'imagen-4.0-generate-001',
+  ])
 })
 
 test('an explicit family mapping determines the kind shown and filtered', () => {

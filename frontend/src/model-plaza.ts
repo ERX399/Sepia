@@ -320,7 +320,9 @@ export function modelKind(model: string): PlazaKind {
   if (/embed|embedding|text-embedding/.test(id)) return 'embedding'
   if (/moderation|omni-moderation/.test(id)) return 'moderation'
   if (/suno|music|lyrics/.test(id)) return 'music'
-  if (/^sora|video|kling|runway|gen-|luma|veo/.test(id)) return 'video'
+  // `gen-` must start a name segment: `gen-3` and `runway-gen-3` are video,
+  // but the same letters inside `imagen-3` name an image model.
+  if (/^sora|video|kling|runway|\bgen-|luma|veo/.test(id)) return 'video'
   if (/^dall-e|image|flux|stable-diffusion|midjourney|sd-|sdxl|gpt-image/.test(id)) return 'image'
   if (/^whisper|tts|speech|audio|transcrib/.test(id)) return 'audio'
   return 'chat'
