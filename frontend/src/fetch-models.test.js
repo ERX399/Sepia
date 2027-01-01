@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import {
-  addSelectedModels, catalogProgress, clearKeyResults, createProbeSession, filterModels,
+  addSelectedModels, catalogProgress, clearKeyResults, countAddedModels, createProbeSession, filterModels,
   KEY_PROBE_CONCURRENCY, keyProgress, mergeDetectedModels, runWithConcurrency, searchCatalog,
 } from './fetch-models.ts'
 
@@ -30,6 +30,15 @@ test('adding a selection keeps configured order and never duplicates', () => {
   assert.deepEqual(addSelectedModels(['gpt-a'], ['gpt-a', 'gpt-b', 'gpt-b']), ['gpt-a', 'gpt-b'])
   assert.deepEqual(addSelectedModels([], ['x', 'y']), ['x', 'y'])
   assert.deepEqual(addSelectedModels(['x'], []), ['x'])
+})
+
+test('the added count is what the merge appends, not the selection size', () => {
+  // Fetch results preselect models the list already has (#593): the notice
+  // must count only the genuinely new ones, and zero means "already in list".
+  assert.equal(countAddedModels(['demo-a'], ['demo-a']), 0)
+  assert.equal(countAddedModels(['demo-a'], ['demo-a', 'demo-b']), 1)
+  assert.equal(countAddedModels([], ['demo-b']), 1)
+  assert.equal(countAddedModels(['demo-a'], ['demo-a', 'demo-a', 'demo-b']), 1)
 })
 
 test('a bounded run keeps at most `limit` tasks in flight and reports each result as it lands', async () => {

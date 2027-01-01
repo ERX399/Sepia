@@ -203,3 +203,12 @@ export function addSelectedModels(current: string[], selected: string[]): string
   }
   return merged
 }
+
+/**
+ * How many of `selected` are actually missing from `current`: what an add
+ * action really appends. The fetch results preselect models the list already
+ * has, so the selected count alone overstates the change (issue #593).
+ */
+export function countAddedModels(current: string[], selected: string[]): number {
+  return selected.filter((model) => !current.includes(model)).length
+}

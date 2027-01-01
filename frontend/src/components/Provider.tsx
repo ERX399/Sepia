@@ -5,7 +5,7 @@ import { Dropdown } from './Dropdown'
 import { api, ApiError, mapModelSyncJob, modelSyncStatusOf, needsEndpointEdit, type ApiModelSyncJob, type ApiProxyPool, type ModelSyncJob, type ProviderKeyDraft } from '../api'
 import { pollSyncJob } from '../sync-poll'
 import { openAIEndpointPolicies, protocolOf, useTranslation, useWorkspace, type OpenAIEndpointPolicy, type Provider, type ProviderEndpoint, type ProviderModelSyncStatus } from '../workspace'
-import { addSelectedModels, catalogProgress, clearKeyResults, createProbeSession, keyProgress, mergeDetectedModels, searchCatalog, type KeyDetection, type ProbeRun } from '../fetch-models'
+import { addSelectedModels, catalogProgress, clearKeyResults, countAddedModels, createProbeSession, keyProgress, mergeDetectedModels, searchCatalog, type KeyDetection, type ProbeRun } from '../fetch-models'
 import { RewriteEditor } from './RewriteEditor'
 import { ChannelGroupsDialog } from './ChannelGroupsDialog'
 import { rewriteCount, rewriteOf, validateRewrite, type RewriteConfig } from '../rewrite'
@@ -403,8 +403,11 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   }, [syncRunning, syncProviderId, modelSyncBusy])
   const applyFetch = () => {
     if (!selectedModels.length) return
+    // The fetch results preselect models the list already has, so the notice
+    // counts what the merge actually appends, not the whole selection (#593).
+    const added = countAddedModels(models, selectedModels)
     setModels((current) => addSelectedModels(current, selectedModels))
-    notify(t('modelsAddedCount', { count: selectedModels.length }))
+    notify(added > 0 ? t('modelsAddedCount', { count: added }) : t('modelsAlreadyInList'))
     closeFetch()
   }
   const toggleSelected = (model: string) => setSelectedModels((current) => current.includes(model) ? current.filter((item) => item !== model) : [...current, model])
