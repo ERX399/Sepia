@@ -134,6 +134,10 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   const testing = runs.find((run) => run.kind === 'check')
   const probing = runs.find((run) => run.kind === 'probe')
   const fetching = runs.some((run) => run.kind === 'fetch')
+  // A save or a running probe locks every control that edits the model list:
+  // the list the save submits is the one it read, so later edits could only
+  // be dropped by the save that closes this editor (#594).
+  const busy = saving || runs.length > 0
   const [keyDrafts, setKeyDrafts] = useState<KeyDraft[]>(() => initialDrafts(provider).keys)
   const [groupOpen, setGroupOpen] = useState(false)
   const [models, setModels] = useState<string[]>(provider?.modelsList || [])
@@ -227,6 +231,10 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
   const pluginHint = bindingChanged ? 'pluginBindingChanged' : !selectedPlugin ? 'pluginUnavailable'
     : canDiscover ? 'pluginProviderHint' : 'pluginModelsUnavailable'
   const addModel = () => {
+    // Enter in the input and the Add button share one gate: while a save is
+    // in flight the list is already on its way out, so a later edit could
+    // only be dropped by the save that closes this editor (#594).
+    if (busy) return
     const id = modelDraft.trim()
     if (!id) { notify(t('modelIdRequired')); return }
     if (models.includes(id)) { notify(t('modelExists')); return }
@@ -450,8 +458,13 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
       (results) => notify(t('keyProbeSummary', { ok: results.filter((result) => result.probe.ok).length, total: results.length })))
   }
   const clearModels = () => {
+    if (busy) return
     setModels([])
     notify(t('modelsCleared'))
+  }
+  const removeModel = (model: string) => {
+    if (busy) return
+    setModels((current) => current.filter((item) => item !== model))
   }
   const addKey = (endpointId: number) => setKeyDrafts((current) => [...current, createKeyDraft(endpointId)])
   const reviseKey = (id: number) => {
@@ -500,7 +513,6 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
     setExpandedScopes((current) => current && current.filter((item) => item !== id))
     setKeyDrafts((current) => current.map((key) => key.id === id ? { ...key, models: null, scopeError: null } : key))
   }
-  const busy = saving || runs.length > 0
   const missingPool = pools !== null && proxyPoolId !== null && !pools.some((pool) => pool.id === proxyPoolId)
   const canSubmit = () => !busy && poolsCurrent() && !missingPool
   const changePool = (value: string) => {
@@ -780,16 +792,16 @@ export function ProviderDialog({ open, saving, onClose, onSave, onDelete, onTest
       <section className="model-manager">
         <div className="channel-section-title">
           <h3>{t('modelManagement')}<span className="model-count tabular">{models.length}</span></h3>
-          <button type="button" className="button text-button" disabled={!models.length} onClick={clearModels}>{t('clear')}</button>
+          <button type="button" className="button text-button" disabled={!models.length || busy} onClick={clearModels}>{t('clear')}</button>
         </div>
         <div className="model-toolbar">
-          <input className="field model-id-input" value={modelDraft} onChange={(event) => setModelDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addModel() } }} placeholder={t('modelIdPlaceholder')} aria-label={t('modelIdPlaceholder')} />
+          <input className="field model-id-input" value={modelDraft} disabled={busy} onChange={(event) => setModelDraft(event.target.value)} onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); addModel() } }} placeholder={t('modelIdPlaceholder')} aria-label={t('modelIdPlaceholder')} />
           <button type="button" className="button secondary" disabled={!modelDraft.trim() || busy} onClick={addModel}><Plus size={13} />{t('addModel')}</button>
           <button type="button" className="button secondary" disabled={busy || !canDiscover} onClick={openFetch}><RefreshCw className={fetching ? 'spin' : ''} size={13} />{t('fetchModels')}</button>
           <button type="button" className="button secondary" title={t('keyModelsTitle')} onClick={() => setExpandedScopes([])}><Settings2 size={13} />{t('keyModelScope')}</button>
         </div>
         <div className={`model-chip-list ${models.length ? '' : 'is-empty'}`}>
-          {models.map((model) => <span className="model-chip" key={model}><code title={model}>{model}</code><button type="button" onClick={() => setModels((current) => current.filter((item) => item !== model))} aria-label={t('removeModel', { name: model })}><X size={12} /></button></span>)}
+          {models.map((model) => <span className="model-chip" key={model}><code title={model}>{model}</code><button type="button" disabled={busy} onClick={() => removeModel(model)} aria-label={t('removeModel', { name: model })}><X size={12} /></button></span>)}
           {!models.length && <span>{t('noModelsConfigured')}</span>}
         </div>
         {fetchFailed && models.length > 0 && <small className="setting-note"><AlertCircle size={13} />{t('savedModelsNote')}</small>}
