@@ -147,3 +147,37 @@ test('a confirmed create after a 500 refreshes once and closes the active editor
   assert.equal(ui.one('ProviderDialog').open, false)
   assert.deepEqual(ui.notices, ['partial'])
 })
+
+test('while a save is in flight, Enter, remove and clear cannot edit the model list', async t => {
+  // Issue #594: the Add button honoured `busy` but Enter in the input (and the
+  // chip remove / list clear buttons) did not, so edits made during the save
+  // looked accepted, then vanished when the save closed the editor.
+  const ui = await mount(t)
+  await ui.edit('A')
+  const input = () => ui.one('input', node => node.label === 'modelIdPlaceholder')
+  // The Add button's children are an icon plus text, which the probe keeps
+  // only as `text` when they are a bare string; identify it as the toolbar's
+  // first secondary button (Fetch is the second, scope the third).
+  const toolbar = () => ui.all('button').filter(node => node.className === 'button secondary')
+  const addButton = () => toolbar()[0]
+  const removeButtons = () => ui.all('button').filter(node => typeof node.label === 'string' && node.label.startsWith('removeModel'))
+  const clearButton = () => ui.all('button').find(node => node.text === 'clear')
+  assert.equal(input().disabled, false)
+  await act(async () => input().onChange({ target: { value: 'demo-b' } }))
+  await act(async () => { void ui.submit() })
+  assert.equal(ui.writes.length, 1)
+  // Saving: every model-list control is locked, Enter included.
+  assert.equal(addButton().disabled, true)
+  assert.equal(input().disabled, true)
+  assert.equal(removeButtons()[0].disabled, true)
+  assert.equal(clearButton().disabled, true)
+  await act(async () => input().onKeyDown({ key: 'Enter', preventDefault() {} }))
+  assert.deepEqual(ui.notices, [])
+  await act(async () => removeButtons()[0].onClick())
+  await act(async () => clearButton().onClick())
+  assert.equal(removeButtons().length, 1)
+  // Let the save finish: the list it submitted is the one it read.
+  await act(async () => ui.writes[0].resolve())
+  await act(async () => ui.refreshes[0].resolve())
+  assert.equal(ui.all('form').length, 0)
+})
