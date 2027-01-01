@@ -433,6 +433,89 @@ async fn create_conversation_rejects_malformed_items_without_creating_a_conversa
 }
 
 #[tokio::test]
+async fn append_conversation_returns_saved_items_and_distinguishes_errors() {
+    let (address, _store, key, _calls, directory) = setup().await;
+    let client = reqwest::Client::new();
+    let root = format!("http://{address}/v1/conversations");
+    let conversation: Value = client
+        .post(&root)
+        .bearer_auth(&key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let url = format!("{root}/{}/items", conversation["id"].as_str().unwrap());
+    let item = json!({"type":"message","role":"user","content":"hello"});
+    let append = |url: &str, items: Value| {
+        client
+            .post(url)
+            .bearer_auth(&key)
+            .json(&json!({"items": items}))
+    };
+    let appended: Value = append(&url, json!([item]))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        appended["data"][0]["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+    );
+    assert_eq!(
+        append(&url, json!([item, null]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    assert_eq!(
+        append(&format!("{root}/conv_missing/items"), json!([item]))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("history.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER fail_append BEFORE INSERT ON conversation_items WHEN NEW.position = 2 BEGIN SELECT RAISE(ABORT, 'internal test error'); END")
+        .execute(&pool).await.unwrap();
+    let failed = append(&url, json!([item, item])).send().await.unwrap();
+    assert_eq!(failed.status(), 500);
+    let body: Value = failed.json().await.unwrap();
+    assert_eq!(body["error"]["message"], "conversation state unavailable");
+    let listed: Value = client
+        .get(&url)
+        .bearer_auth(&key)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed["data"], appended["data"]);
+}
+
+
+#[tokio::test]
 async fn duplicate_conversation_item_ids_paginate_uniquely_and_delete_only_one_row() {
     let (address, _store, key, _calls, _directory) = setup().await;
     let client = reqwest::Client::new();

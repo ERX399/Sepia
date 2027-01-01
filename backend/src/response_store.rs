@@ -127,6 +127,23 @@ pub(crate) const INVALID_CONVERSATION_ITEM_CURSOR: &str = "invalid conversation 
 /// single public item; callers must report them instead of guessing a row.
 pub(crate) const AMBIGUOUS_CONVERSATION_ITEM: &str = "conversation item id is ambiguous";
 
+#[derive(Debug)]
+pub enum AppendConversationError {
+    InvalidItem(String),
+    NotFound,
+    Storage(sqlx::Error),
+}
+
+impl std::fmt::Display for AppendConversationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidItem(message) => formatter.write_str(message),
+            Self::NotFound => formatter.write_str("conversation not found"),
+            Self::Storage(error) => error.fmt(formatter),
+        }
+    }
+}
+
 // A deleted tail position can be reused. Persist a fresh ID with the JSON and
 // item_id on insert, reserving position-based fallbacks for historical data.
 fn new_conversation_item_id() -> String {
@@ -335,7 +352,8 @@ impl super::Store {
                 &conversation,
                 &items,
             )
-            .await?;
+            .await
+            .map_err(|error| error.to_string())?;
         }
         Ok(Some(transaction))
     }
@@ -740,11 +758,20 @@ impl super::Store {
         client_key_id: i64,
         id: &str,
         items: &[Value],
-    ) -> Result<(), String> {
-        let mut transaction = self.pool.begin().await.map_err(|e| e.to_string())?;
-        self.append_conversation_items_tx(&mut transaction, client_key_id, id, items)
+    ) -> Result<Vec<Value>, AppendConversationError> {
+        let mut transaction = self
+            .pool
+            .begin()
+            .await
+            .map_err(AppendConversationError::Storage)?;
+        let inserted = self
+            .append_conversation_items_tx(&mut transaction, client_key_id, id, items)
             .await?;
-        transaction.commit().await.map_err(|e| e.to_string())
+        transaction
+            .commit()
+            .await
+            .map_err(AppendConversationError::Storage)?;
+        Ok(inserted)
     }
     async fn append_conversation_items_tx(
         &self,
@@ -752,7 +779,12 @@ impl super::Store {
         client_key_id: i64,
         id: &str,
         items: &[Value],
-    ) -> Result<(), String> {
+    ) -> Result<Vec<Value>, AppendConversationError> {
+        let items = items
+            .iter()
+            .map(|item| conversation_item(item.clone(), new_conversation_item_id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(AppendConversationError::InvalidItem)?;
         let result =
             sqlx::query("UPDATE conversations SET updated_at=? WHERE id=? AND client_key_id=?")
                 .bind(chrono::Utc::now().to_rfc3339())
@@ -760,9 +792,9 @@ impl super::Store {
                 .bind(client_key_id)
                 .execute(&mut *transaction)
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(AppendConversationError::Storage)?;
         if result.rows_affected() == 0 {
-            return Err("conversation not found".into());
+            return Err(AppendConversationError::NotFound);
         }
         let next: i64 = sqlx::query(
             "SELECT COALESCE(MAX(position)+1,0) FROM conversation_items WHERE conversation_id=?",
@@ -770,13 +802,12 @@ impl super::Store {
         .bind(id)
         .fetch_one(&mut *transaction)
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(AppendConversationError::Storage)?
         .get(0);
         for (offset, item) in items.iter().enumerate() {
-            let item = conversation_item(item.clone(), new_conversation_item_id)?;
-            sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(id).bind(next + offset as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut *transaction).await.map_err(|e| e.to_string())?;
+            sqlx::query("INSERT INTO conversation_items (conversation_id,position,item_id,item_json) VALUES (?,?,?,?)").bind(id).bind(next + offset as i64).bind(item.get("id").and_then(Value::as_str)).bind(item.to_string()).execute(&mut *transaction).await.map_err(AppendConversationError::Storage)?;
         }
-        Ok(())
+        Ok(items)
     }
     /// Load stored history in stable row order. Internal response expansion must not
     /// use caller-controlled item IDs as a pagination cursor.

@@ -604,6 +604,7 @@ pub async fn add_conversation_items(
     Path(id): Path<String>,
     Json(body): Json<Value>,
 ) -> Response {
+    use crate::response_store::AppendConversationError;
     let items = body
         .get("items")
         .and_then(Value::as_array)
@@ -620,8 +621,19 @@ pub async fn add_conversation_items(
         .append_conversation_items(client.id, &id, &items)
         .await
     {
-        Ok(()) => Json(json!({"object":"list","data":items,"has_more":false})).into_response(),
-        Err(_) => error(StatusCode::NOT_FOUND, "conversation not found"),
+        Ok(inserted) => {
+            Json(json!({"object":"list","data":inserted,"has_more":false})).into_response()
+        }
+        Err(AppendConversationError::InvalidItem(message)) => {
+            error(StatusCode::BAD_REQUEST, message)
+        }
+        Err(AppendConversationError::NotFound) => {
+            error(StatusCode::NOT_FOUND, "conversation not found")
+        }
+        Err(AppendConversationError::Storage(_)) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "conversation state unavailable",
+        ),
     }
 }
 pub async fn list_conversation_items(
