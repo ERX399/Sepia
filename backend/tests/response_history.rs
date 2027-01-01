@@ -405,6 +405,34 @@ async fn retrying_a_deleted_tail_id_preserves_the_new_idless_item() {
 }
 
 #[tokio::test]
+async fn create_conversation_rejects_malformed_items_without_creating_a_conversation() {
+    let (address, _store, key, _calls, _directory) = setup().await;
+    let client = reqwest::Client::new();
+    let root = format!("http://{address}/v1/conversations");
+    for items in [
+        json!({"type":"message","role":"user","content":"ignored"}),
+        json!([null]),
+    ] {
+        let response = client
+            .post(&root)
+            .bearer_auth(&key)
+            .json(&json!({"items":items}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+    }
+    let empty = client
+        .post(&root)
+        .bearer_auth(&key)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), 200);
+}
+
+#[tokio::test]
 async fn duplicate_conversation_item_ids_paginate_uniquely_and_delete_only_one_row() {
     let (address, _store, key, _calls, _directory) = setup().await;
     let client = reqwest::Client::new();
