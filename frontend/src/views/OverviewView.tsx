@@ -607,7 +607,7 @@ export function OverviewView({
       </button>
       {/* With the cost tile hidden, its receipt link moves to the toolbar. */}
       {costHidden && (
-        <button type="button" className="icon-button ov-tool" aria-label={t('dashReceiptOpen')} title={t('dashReceiptOpen')} disabled={!stats} onClick={() => setReceiptOpen(true)}>
+        <button type="button" className="icon-button ov-tool" aria-label={t('dashReceiptOpen')} title={t('dashReceiptOpen')} disabled={!stats || !usage} onClick={() => setReceiptOpen(true)}>
           <Receipt size={16} />
         </button>
       )}
@@ -652,7 +652,7 @@ export function OverviewView({
       case 'tpm':
       case 'cache_rate':
       case 'cost':
-        return <OverviewTile id={id as TileId} data={tileData} onOpenRequests={() => navigate('Requests')} onOpenReceipt={() => setReceiptOpen(true)} />
+        return <OverviewTile id={id as TileId} data={tileData} receiptReady={usage !== null} onOpenRequests={() => navigate('Requests')} onOpenReceipt={() => setReceiptOpen(true)} />
       case 'model_trend':
         return <OverviewModelTrend hasLensTabs={hidden('model_usage')} />
       case 'model_usage':

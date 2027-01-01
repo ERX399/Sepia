@@ -128,11 +128,13 @@ function TileSkeleton({ wide }: { wide: boolean }) {
 export function OverviewTile({
   id,
   data,
+  receiptReady,
   onOpenRequests,
   onOpenReceipt,
 }: {
   id: TileId
   data: TileData
+  receiptReady: boolean
   onOpenRequests: () => void
   onOpenReceipt: () => void
 }) {
@@ -268,7 +270,9 @@ export function OverviewTile({
         <Tile
           label={t('dashTotalCost')}
           tip={t('dashCostHint')}
-          link={<TileLink onClick={onOpenReceipt} icon={<Receipt size={12} aria-hidden="true" />}>{t('dashReceiptOpen')}</TileLink>}
+          link={receiptReady
+            ? <TileLink onClick={onOpenReceipt} icon={<Receipt size={12} aria-hidden="true" />}>{t('dashReceiptOpen')}</TileLink>
+            : <span className="ov-tile-link is-disabled" aria-disabled="true" title={t('dashReceiptItemsUnavailable')}><Receipt size={12} aria-hidden="true" />{t('dashReceiptOpen')}</span>}
         >
           <div className="ov-tile-value">
             {formatOverviewCost(data.costMicros)}
