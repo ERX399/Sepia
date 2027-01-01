@@ -1036,6 +1036,7 @@ export const translations = {
   noModelsDetected: ['No models detected', '未检测到模型', 'モデルが検出されませんでした'],
   addSelected: ['Add selected ({count})', '添加所选（{count}）', '選択を追加（{count}）'],
   modelsAddedCount: ['{count} models added to the list', '已添加 {count} 个模型到列表', '{count}件のモデルをリストに追加しました'],
+  modelsAlreadyInList: ['The selected models are already in the list', '所选模型已在列表中', '選択したモデルは既にリストにあります'],
   candidateProvider: ['Candidate {number} provider', '候选 {number} 供应商', '候補{number}プロバイダー'],
   routeDragInvalid: ['Could not reorder candidates. Check the current order and drag again.', '无法调整候选顺序，请确认当前顺序后重新拖动。', '候補の順序を変更できませんでした。現在の順序を確認してもう一度ドラッグしてください。'],
   routeProviderChanged: ['The provider for candidate {number} changed or is missing. Select the provider again.', '候选 {number} 的供应商已变更或不存在，请重新选择供应商。', '候補{number}のプロバイダーが変更されたか、存在しません。もう一度選択してください。'],
