@@ -89,7 +89,7 @@ export const translations = {
   logTps: ['TPS', 'TPS', 'TPS'],
   logCost: ['Cost', '费用', '費用'],
   logReasoning: ['Reasoning', '思考', '思考'],
-  logReasoningUnit: [' tokens', '字', 'トークン'],
+  logReasoningUnit: [' tokens', ' Token', 'トークン'],
   logElapsed: ['Elapsed', '已用时', '経過'],
   logOutputChars: ['Generated', '已生成', '生成済み'],
   logOutputCharsUnit: [' chars', '字', '字'],
