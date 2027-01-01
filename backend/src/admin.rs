@@ -4600,6 +4600,20 @@ fn stale_plugin_review() -> Response {
     )
 }
 
+fn plugin_refusal(reason: crate::plugin_install::InstallRefusal) -> Response {
+    use crate::plugin_install::InstallRefusal;
+    match reason {
+        InstallRefusal::ReviewChanged => stale_plugin_review(),
+        InstallRefusal::Busy => coded_error(
+            StatusCode::CONFLICT,
+            "plugin_install_busy",
+            "another operation on this plugin is already running",
+        ),
+        InstallRefusal::Rejected(message) => error(StatusCode::BAD_REQUEST, message),
+        InstallRefusal::Unavailable(message) => error(StatusCode::INTERNAL_SERVER_ERROR, message),
+    }
+}
+
 async fn install_plugin(
     State(state): State<AppState>,
     Query(review): Query<PluginReview>,
@@ -4627,20 +4641,7 @@ async fn install_plugin(
     // `plugin_install.rs`) the console follows through `plugin_install_status`.
     let job = match crate::plugin_install::start_install(&state, parsed, installed).await {
         Ok(job) => job,
-        Err(crate::plugin_install::InstallRefusal::ReviewChanged) => return stale_plugin_review(),
-        Err(crate::plugin_install::InstallRefusal::Busy) => {
-            return coded_error(
-                StatusCode::CONFLICT,
-                "plugin_install_busy",
-                "an installation of this plugin is already running",
-            );
-        }
-        Err(crate::plugin_install::InstallRefusal::Rejected(message)) => {
-            return error(StatusCode::BAD_REQUEST, message);
-        }
-        Err(crate::plugin_install::InstallRefusal::Unavailable(message)) => {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, message);
-        }
+        Err(reason) => return plugin_refusal(reason),
     };
     (StatusCode::ACCEPTED, Json(job.snapshot())).into_response()
 }
@@ -4672,6 +4673,10 @@ async fn set_plugin_enabled(
     Query(review): Query<PluginReview>,
     Enabled(enabled): Enabled,
 ) -> Response {
+    let _claim = match state.plugin_install_jobs.claim(&id) {
+        Ok(claim) => claim,
+        Err(reason) => return plugin_refusal(reason),
+    };
     let plugin_changes = state.plugins.change_guard().await;
     let record = match state.store.plugin(&id).await {
         Ok(Some(record)) => record,
@@ -4746,13 +4751,26 @@ async fn set_plugin_config(
     if !config.is_object() {
         return error(StatusCode::BAD_REQUEST, "config must be an object");
     }
+    let _claim = match state.plugin_install_jobs.claim(&id) {
+        Ok(claim) => claim,
+        Err(reason) => return plugin_refusal(reason),
+    };
     let _plugin_changes = state.plugins.change_guard().await;
-    if let Err(message) = state.store.set_plugin_config(&id, &config).await {
-        return error(StatusCode::BAD_REQUEST, message);
+    match state.store.set_plugin_config(&id, &config).await {
+        Ok(()) => StatusCode::OK.into_response(),
+        Err(message) if message == "plugin not found" => error(StatusCode::NOT_FOUND, message),
+        Err(message) if message == "plugin is uninstalling" => error(StatusCode::CONFLICT, message),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plugin configuration was not saved",
+        ),
     }
-    StatusCode::OK.into_response()
 }
 async fn delete_plugin(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let _claim = match state.plugin_install_jobs.claim(&id) {
+        Ok(claim) => claim,
+        Err(reason) => return plugin_refusal(reason),
+    };
     let plugin_changes = state.plugins.change_guard().await;
     if let Err(message) = state
         .store
@@ -4939,10 +4957,11 @@ fn mutation_domains(path: &str, method: &axum::http::Method) -> Option<&'static 
     // Catalog jobs announce the committed change themselves, once, when they
     // have applied a catalog: starting, reading, joining or cancelling one
     // changes nothing an open console re-reads. The separate
-    // /providers/{id}/model-sync setting still uses this middleware. A package
-    // preview only parses the archive.
+    // /providers/{id}/model-sync setting still uses this middleware. A preview
+    // only parses the archive; an install job announces its own commit.
     if path == "/models/metadata/sync"
         || path == "/plugins/install/preview"
+        || (path == "/plugins/install" && method == axum::http::Method::POST)
         || (path.starts_with("/providers/") && path.ends_with("/models/sync"))
     {
         return None;

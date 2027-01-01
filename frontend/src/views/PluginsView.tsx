@@ -42,6 +42,7 @@ function parseInstallJob(raw: unknown): InstallJob | null {
     pluginId: typeof job.plugin_id === 'string' ? job.plugin_id : '',
     startedAt: typeof job.started_at === 'string' ? job.started_at : '',
     phase: job.phase,
+    stored: job.stored === true,
     error: typeof job.error === 'string' ? job.error : '',
   }
 }
@@ -358,6 +359,15 @@ export function PluginsView() {
         void refresh(undefined, ['plugins'], { background: true }).catch(() => {})
         return
       }
+      if (job?.phase === 'failed' && job.stored) {
+        // Retrying would migrate an already committed package. Never let a
+        // stale list or a second refresh error replace the runtime warning.
+        setInstallOpen(false)
+        changeReview(null)
+        notify(t('pluginStoredReloadFailed'))
+        void refresh(undefined, ['plugins'], { background: true }).catch(() => {})
+        return
+      }
       if (job?.phase === 'failed') {
         // An accepted upgrade can still fail if the installed state changes during validation.
         const message = `${t('pluginInstallFailed', { message: job.error })} ${t('pluginInstallPreviousKept')}`
@@ -385,8 +395,7 @@ export function PluginsView() {
         await requireNewPreview(t('pluginReviewChanged'))
         return
       }
-      // The gateway installs one version of a plugin at a time and refuses
-      // a second package of it while the first is still running.
+      // Installation shares a per-plugin slot with other management writes.
       notify(
         cause instanceof ApiError && cause.code === 'plugin_install_busy'
           ? t('pluginInstallBusy')
@@ -649,7 +658,9 @@ export function PluginsView() {
           {!preview && <p className="plugin-package-hint">{t('pluginPackageHint')}</p>}
           {current && <><strong>{t('pluginCurrentVersion')}</strong>{reviewDetails(current)}</>}
           {preview && <><strong>{t('pluginPackage')}</strong>{reviewDetails(preview)}</>}
-          {current?.enabled && <p className="setting-note plugin-danger">{t('pluginUpgradeEnabled')}</p>}
+          {current && (
+            <p className="setting-note plugin-danger">{t(current.enabled ? 'pluginUpgradeEnabled' : 'pluginUpgradeDisabled')}</p>
+          )}
           {installing && installPhase && (
             <p className="plugin-package-hint" role="status" aria-live="polite">
               {t(installPhase)}

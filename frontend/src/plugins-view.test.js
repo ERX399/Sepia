@@ -93,6 +93,20 @@ test('a failed install alone shows the failure and previous-version explanation'
   assert.deepEqual(calls.lists, [])
 })
 
+for (const failedRefresh of [false, true]) {
+  test(`stored package with failed runtime reload is not a rollback (refresh failure: ${failedRefresh})`, async t => {
+    const failed = { ...job, phase: 'failed', stored: true, error: 'reload failed' }
+    const { calls, alert, first } = await install(t, [failed], {
+      reload: async () => { if (failedRefresh) throw offline },
+    })
+    await tick(t, 1500)
+    assert.deepEqual(calls.notices, ['pluginStoredReloadFailed'])
+    assert.deepEqual(calls.lists, [background])
+    assert.equal(alert(), undefined)
+    assert.equal(first('Modal'), undefined)
+  })
+}
+
 test('a confirmed install with stale list still closes the upload form', async t => {
   const { calls, first } = await install(t, [done], { reload: async () => { throw offline } })
   await tick(t, 1500)

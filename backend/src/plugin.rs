@@ -153,9 +153,7 @@ impl Manifest {
         if self.host_api != HOST_API {
             return Err(format!("unsupported host_api {}", self.host_api));
         }
-        if !valid_id(&self.id) {
-            return Err("plugin id must match ^[a-z][a-z0-9-]{1,63}$".into());
-        }
+        validate_id(&self.id)?;
         if self.name.trim().is_empty() {
             return Err("plugin name required".into());
         }
@@ -254,6 +252,12 @@ fn declared_http_origin(value: &str) -> Result<url::Origin, String> {
         return Err(invalid.into());
     }
     Ok(http_url(value).map_err(|_| invalid)?.origin())
+}
+
+pub(crate) fn validate_id(id: &str) -> Result<(), String> {
+    valid_id(id)
+        .then_some(())
+        .ok_or_else(|| "plugin id must match ^[a-z][a-z0-9-]{1,63}$".into())
 }
 
 fn valid_id(id: &str) -> bool {
