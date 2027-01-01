@@ -156,6 +156,14 @@ impl Gateway {
         response.json().await.unwrap()
     }
 
+    fn embeddings(&self, model: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/v1/embeddings", self.url))
+            .bearer_auth(&self.key)
+            .json(&json!({"model":model,"input":"hello"}))
+            .timeout(std::time::Duration::from_secs(12))
+    }
+
     async fn poll(&self, id: &str, key: &str) -> reqwest::Response {
         self.client
             .get(format!("{}/v1/videos/{id}", self.url))
@@ -164,6 +172,450 @@ impl Gateway {
             .await
             .unwrap()
     }
+}
+
+async fn unlimited_with_lookup_failure(backup: SocketAddr) -> (Gateway, i64) {
+    let (primary, _) = upstream("broken", "unused").await;
+    unlimited_with_lookup_failure_at(primary, backup).await
+}
+
+async fn unlimited_with_lookup_failure_at(
+    primary: SocketAddr,
+    backup: SocketAddr,
+) -> (Gateway, i64) {
+    let gateway = Gateway::new().await;
+    gateway
+        .store
+        .set_setting("max_attempts", &json!(0))
+        .await
+        .unwrap();
+    gateway.provider(primary, "broken").await;
+    let provider = gateway.provider(backup, "backup").await;
+    sqlx::query(
+        "INSERT INTO route_candidates (route_id, provider_id, model, position)
+         SELECT id, ?, 'backup', 1 FROM routes WHERE slug = 'broken'",
+    )
+    .bind(provider)
+    .execute(&gateway.pool)
+    .await
+    .unwrap();
+    gateway
+        .state
+        .snapshots
+        .refresh(&gateway.store)
+        .await
+        .unwrap();
+    // Fail only the first candidate's live endpoint query, not snapshot loading.
+    sqlx::raw_sql(
+        "ALTER TABLE provider_endpoints RENAME TO saved_endpoints;
+         CREATE VIEW provider_endpoints AS
+         SELECT id, provider_id, position,
+                CASE WHEN provider_id = (SELECT id FROM providers WHERE name = 'broken')
+                     THEN json('invalid') ELSE endpoint END AS endpoint
+         FROM saved_endpoints;",
+    )
+    .execute(&gateway.pool)
+    .await
+    .unwrap();
+    (gateway, provider)
+}
+
+#[tokio::test]
+async fn unlimited_lookup_failure_allows_retryable_backup_to_recover() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let calls = hits.clone();
+    let backup = serve(Router::new().fallback(any(move || {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            if first {
+                StatusCode::SERVICE_UNAVAILABLE.into_response()
+            } else {
+                (StatusCode::ACCEPTED, axum::Json(json!({"ok":true}))).into_response()
+            }
+        }
+    })))
+    .await;
+    let (gateway, provider) = unlimited_with_lookup_failure(backup).await;
+    let response = gateway.embeddings("broken").send().await.unwrap();
+    assert_eq!(
+        (response.status().as_u16(), hits.load(Ordering::SeqCst)),
+        (202, 2)
+    );
+    let requests = gateway.store.requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].status, "success");
+    let attempts = gateway.store.attempts(&requests[0].id).await.unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|a| a.provider_id == Some(provider)));
+    assert_eq!(attempts[0].status, "retry");
+    assert_eq!(attempts[1].status, "success");
+    assert_no_reservations(&gateway).await;
+}
+
+#[tokio::test]
+async fn unlimited_lookup_failure_waits_for_cooling_backup() {
+    let (backup, hits) = upstream("backup", "unused").await;
+    let (gateway, provider) = unlimited_with_lookup_failure(backup).await;
+    let key = gateway.store.provider_keys(provider).await.unwrap()[0].id;
+    let until = chrono::Utc::now() + chrono::Duration::seconds(1);
+    gateway
+        .state
+        .key_health
+        .lock()
+        .await
+        .cooldowns
+        .insert(key, until);
+    let response = gateway.embeddings("broken").send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(chrono::Utc::now() >= until);
+    assert_eq!(hits.lock().unwrap().len(), 1);
+    assert_no_reservations(&gateway).await;
+}
+
+async fn recover_during_backup_cooldown(gateway: &Gateway, provider: i64) -> reqwest::Response {
+    let key = gateway.store.provider_keys(provider).await.unwrap()[0].id;
+    let health = &gateway.state.key_health;
+    let mut gate = health.lock().await;
+    let until = chrono::Utc::now() + chrono::Duration::seconds(2);
+    gate.cooldowns.insert(key, until);
+    let request = tokio::spawn(gateway.embeddings("broken").send());
+
+    // The first endpoint query fails before key selection. On this single-thread
+    // runtime a FIFO handoff (failed immediate reacquire) can only be the backup.
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            tokio::task::yield_now().await;
+            drop(gate);
+            match health.try_lock() {
+                Ok(next) => gate = next,
+                Err(_) => break,
+            }
+        }
+        // Wait for the backup to read its cooldown before clearing the view's
+        // fault condition. Confirm the live query works before the next round.
+        let _after_selection = health.lock().await;
+        let restored: i64 = sqlx::query_scalar(
+            "UPDATE providers SET name = 'restored' WHERE name = 'broken' RETURNING id",
+        )
+        .fetch_one(&gateway.pool)
+        .await
+        .unwrap();
+        let endpoints = gateway.store.provider_endpoints(restored).await.unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert!(chrono::Utc::now() < until);
+    })
+    .await
+    .expect("backup must select a cooling key after the failed lookup");
+    let response = request.await.unwrap().unwrap();
+    assert!(chrono::Utc::now() >= until);
+    response
+}
+
+#[tokio::test]
+async fn unlimited_lookup_failure_only_overrides_model_quota_in_the_same_round() {
+    use sepia_gateway::policy::{ClientPolicy, ModelQuota};
+
+    for (recover, status, outcome, message) in [
+        (false, 500, "failed", "provider endpoints unavailable"),
+        (true, 429, "quota_denied", "model quota exceeded"),
+    ] {
+        let (primary, primary_hits) = upstream("broken", "unused").await;
+        let (backup, backup_hits) = upstream("backup", "unused").await;
+        let (gateway, provider) = unlimited_with_lookup_failure_at(primary, backup).await;
+        let store = &gateway.store;
+        let owner = store
+            .authenticate_client(&gateway.key)
+            .await
+            .unwrap()
+            .unwrap();
+        let quota = ModelQuota { rpm: 0, tpm: 1 };
+        let policy = ClientPolicy {
+            model_quotas: [("broken".into(), quota), ("backup".into(), quota)].into(),
+            ..Default::default()
+        };
+        store.set_client_policy(owner.id, &policy).await.unwrap();
+        let response = if recover {
+            recover_during_backup_cooldown(&gateway, provider).await
+        } else {
+            gateway.embeddings("broken").send().await.unwrap()
+        };
+        let requests = store.requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(store.attempts(&requests[0].id).await.unwrap().is_empty());
+        assert!(primary_hits.lock().unwrap().is_empty());
+        assert!(backup_hits.lock().unwrap().is_empty());
+        assert_no_reservations(&gateway).await;
+        assert_eq!(
+            (
+                response.status().as_u16(),
+                requests[0].status.as_str(),
+                response.json::<Value>().await.unwrap()
+            ),
+            (status, outcome, json!({"error":{"message":message}})),
+            "recovered before next round: {recover}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unlimited_lookup_failure_without_eligible_backup_is_terminal() {
+    let (backup, hits) = upstream("backup", "unused").await;
+    let (gateway, provider) = unlimited_with_lookup_failure(backup).await;
+    sqlx::query("UPDATE provider_keys SET disabled = 1 WHERE provider_id = ?")
+        .bind(provider)
+        .execute(&gateway.pool)
+        .await
+        .unwrap();
+    let response = gateway
+        .embeddings("broken")
+        .timeout(std::time::Duration::from_secs(4))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":{"message":"provider endpoints unavailable"}})
+    );
+    assert!(hits.lock().unwrap().is_empty());
+    assert_eq!(gateway.store.requests().await.unwrap()[0].status, "failed");
+    assert_no_reservations(&gateway).await;
+}
+
+#[tokio::test]
+async fn poll_storage_failure_is_not_an_unknown_task() {
+    let gateway = Gateway::new().await;
+    let (address, hits) = upstream("video", "task-1").await;
+    gateway.provider(address, "video").await;
+    let task = gateway.submit("/v1/videos", "video").await;
+    assert_eq!(gateway.poll("missing", &gateway.key).await.status(), 404);
+    sqlx::query("ALTER TABLE auxiliary_tasks RENAME TO offline_tasks")
+        .execute(&gateway.pool)
+        .await
+        .unwrap();
+    let video = gateway
+        .poll(task["id"].as_str().unwrap(), &gateway.key)
+        .await;
+    let batch = gateway
+        .client
+        .post(format!("{}/suno/fetch", gateway.url))
+        .bearer_auth(&gateway.key)
+        .json(&json!({"ids":["song"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        (video.status().as_u16(), batch.status().as_u16()),
+        (500, 500)
+    );
+    for response in [video, batch] {
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":{"message":"task lookup unavailable"}})
+        );
+    }
+    assert_eq!(hits.lock().unwrap().len(), 1);
+    assert_eq!(gateway.store.requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn deleted_provider_in_group_policy_is_unavailable_not_a_lookup_failure() {
+    use sepia_gateway::policy::ClientPolicy;
+
+    let gateway = Gateway::new().await;
+    let (address, hits) = upstream("removed", "unused").await;
+    let provider = gateway.provider(address, "removed").await;
+    let store = &gateway.store;
+    let owner = store
+        .authenticate_client(&gateway.key)
+        .await
+        .unwrap()
+        .unwrap();
+    let policy = ClientPolicy {
+        allowed_groups: vec!["official".into()],
+        ..Default::default()
+    };
+    store.set_client_policy(owner.id, &policy).await.unwrap();
+    assert!(store.provider_allowed(owner.id, provider).await.unwrap());
+
+    // The in-flight route snapshot can still refer to a removed channel.
+    assert!(store.delete_provider(provider).await.unwrap());
+    let response = gateway.embeddings("removed").send().await.unwrap();
+    assert_eq!(response.status(), 503);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":{"message":"no upstream candidate available"}})
+    );
+    // Other callers (including realtime) distinguish missing from denied.
+    assert_eq!(
+        store.provider_allowed(owner.id, provider).await,
+        Err("provider not found".into())
+    );
+    assert!(hits.lock().unwrap().is_empty());
+    assert_no_reservations(&gateway).await;
+}
+
+#[tokio::test]
+async fn poll_storage_failure_during_client_authentication() {
+    let gateway = Gateway::new().await;
+    assert_eq!(gateway.poll("missing", &gateway.key).await.status(), 404);
+    // Authentication expands model groups before the explicit policy check.
+    sqlx::query("ALTER TABLE client_key_policies RENAME TO offline_policies")
+        .execute(&gateway.pool)
+        .await
+        .unwrap();
+    let response = gateway.poll("missing", &gateway.key).await;
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":{"message":"client authentication unavailable"}})
+    );
+    assert!(gateway.store.requests().await.unwrap().is_empty());
+}
+
+#[test]
+fn poll_storage_failure_logs_only_a_sanitized_authentication_cause() {
+    // Isolate stderr from concurrently running tests without a global log hook.
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "poll_storage_failure_during_client_authentication",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        !output.stderr.is_empty(),
+        "missing client lookup diagnostic"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).trim()
+            == "client authentication unavailable (key or policy lookup): database connection or preflight failed",
+        "expected one sanitized diagnostic without credentials or driver details"
+    );
+}
+
+#[tokio::test]
+async fn poll_storage_failure_is_not_a_policy_denial() {
+    use sepia_gateway::policy::ClientPolicy;
+
+    let gateway = Gateway::new().await;
+    let (address, hits) = upstream("video", "task-1").await;
+    let provider = gateway.provider(address, "video").await;
+    let task = gateway.submit("/v1/videos", "video").await;
+    let id = task["id"].as_str().unwrap();
+    let owner = gateway
+        .store
+        .authenticate_client(&gateway.key)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut policy = ClientPolicy {
+        excluded_providers: vec![provider],
+        allowed_groups: vec!["official".into()],
+        ..Default::default()
+    };
+    gateway
+        .store
+        .set_client_policy(owner.id, &policy)
+        .await
+        .unwrap();
+    assert_eq!(
+        gateway.store.provider_allowed(owner.id, provider).await,
+        Ok(false)
+    );
+    assert_eq!(gateway.poll(id, &gateway.key).await.status(), 503);
+    policy.excluded_providers.clear();
+    gateway
+        .store
+        .set_client_policy(owner.id, &policy)
+        .await
+        .unwrap();
+    // Only the live group check fails, not client authentication or quota admission.
+    sqlx::query("ALTER TABLE providers RENAME COLUMN group_id TO offline_group")
+        .execute(&gateway.pool)
+        .await
+        .unwrap();
+    let response = gateway.poll(id, &gateway.key).await;
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":{"message":"provider policy unavailable"}})
+    );
+    assert_eq!(hits.lock().unwrap().len(), 1);
+    assert_no_reservations(&gateway).await;
+}
+
+async fn assert_no_reservations(gateway: &Gateway) {
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM quota_reservations")
+        .fetch_one(&gateway.pool)
+        .await
+        .unwrap();
+    assert_eq!(pending, 0);
+}
+
+#[tokio::test]
+async fn poll_storage_failure_settling_an_unavailable_channel_is_not_a_denial() {
+    let gateway = Gateway::new().await;
+    let (address, hits) = upstream("video", "task-1").await;
+    gateway.provider(address, "video").await;
+    let task = gateway.submit("/v1/videos", "video").await;
+    let id = task["id"].as_str().unwrap();
+    sqlx::query("UPDATE provider_keys SET disabled = 1")
+        .execute(&gateway.pool)
+        .await
+        .unwrap();
+    assert_eq!(gateway.poll(id, &gateway.key).await.status(), 503);
+    assert_no_reservations(&gateway).await;
+    sqlx::query("CREATE TRIGGER reject_failed BEFORE UPDATE OF status ON requests WHEN NEW.status='failed' BEGIN SELECT RAISE(FAIL,'injected'); END").execute(&gateway.pool).await.unwrap();
+    let response = gateway.poll(id, &gateway.key).await;
+    assert_eq!(response.status(), 500);
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"error":{"message":"request settlement unavailable"}})
+    );
+    assert_eq!(hits.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn poll_storage_failure_is_not_a_missing_key_or_legacy_fallback() {
+    let mut outcomes = Vec::new();
+    for (setup, fault) in [
+        (
+            "UPDATE provider_keys SET disabled = 1",
+            "ALTER TABLE provider_keys RENAME TO offline_keys",
+        ),
+        (
+            "UPDATE auxiliary_tasks SET endpoint = NULL",
+            "ALTER TABLE provider_keys RENAME COLUMN models TO offline_models",
+        ),
+        (
+            "UPDATE auxiliary_tasks SET endpoint = NULL",
+            "ALTER TABLE provider_endpoints RENAME TO offline_endpoints",
+        ),
+        (
+            "UPDATE auxiliary_tasks SET endpoint = NULL, provider_key_id = NULL",
+            "ALTER TABLE provider_keys RENAME TO offline_keys",
+        ),
+    ] {
+        let gateway = Gateway::new().await;
+        let (address, hits) = upstream("video", "task-1").await;
+        gateway.provider(address, "video").await;
+        let task = gateway.submit("/v1/videos", "video").await;
+        let id = task["id"].as_str().unwrap();
+        sqlx::query(setup).execute(&gateway.pool).await.unwrap();
+        sqlx::query(fault).execute(&gateway.pool).await.unwrap();
+        let response = gateway.poll(id, &gateway.key).await;
+        outcomes.push((response.status().as_u16(), hits.lock().unwrap().len()));
+        assert!(!response.text().await.unwrap().contains("offline_"));
+        assert_no_reservations(&gateway).await;
+    }
+    // The only upstream call in each case was the initial submit.
+    assert_eq!(outcomes, [(500, 1); 4]);
 }
 
 #[tokio::test]

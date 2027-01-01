@@ -487,10 +487,16 @@ pub(crate) async fn lookup_client(
     match store.authenticate_client(token).await {
         Ok(Some(client)) => Ok(client),
         Ok(None) => Err((StatusCode::UNAUTHORIZED, "invalid API key")),
-        Err(_) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "client authentication unavailable",
-        )),
+        Err(cause) => {
+            eprintln!(
+                "client authentication unavailable (key or policy lookup): {}",
+                crate::db_settings::sanitize_error(&cause)
+            );
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "client authentication unavailable",
+            ))
+        }
     }
 }
 

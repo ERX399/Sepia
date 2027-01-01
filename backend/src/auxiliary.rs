@@ -21,7 +21,6 @@ use axum::{
     routing::{get, post},
 };
 use serde_json::{Value, json};
-use sqlx::Row;
 use std::{
     net::SocketAddr,
     sync::atomic::{AtomicU64, Ordering},
@@ -152,6 +151,7 @@ impl Payload {
         }
     }
 }
+#[derive(sqlx::FromRow)]
 struct TaskRow {
     provider_id: i64,
     provider_key_id: Option<i64>,
@@ -582,8 +582,21 @@ async fn translations(
     forward(state, headers, peer.ip(), prepared).await
 }
 
-async fn task_row(store: &Store, client_key_id: i64, task_id: &str, kind: &str) -> Option<TaskRow> {
-    let row = sqlx::query(
+fn storage_failure(message: &'static str, cause: &str) -> &'static str {
+    eprintln!(
+        "auxiliary {message}: {}",
+        crate::db_settings::sanitize_error(cause)
+    );
+    message
+}
+
+async fn task_row(
+    store: &Store,
+    client_key_id: i64,
+    task_id: &str,
+    kind: &str,
+) -> Result<TaskRow, (StatusCode, &'static str)> {
+    sqlx::query_as(
         "SELECT provider_id, provider_key_id, model, COALESCE(upstream_task_id, task_id) AS upstream_task_id, endpoint FROM auxiliary_tasks WHERE task_id = ? AND client_key_id = ? AND kind = ?",
     )
     .bind(task_id)
@@ -591,14 +604,11 @@ async fn task_row(store: &Store, client_key_id: i64, task_id: &str, kind: &str) 
     .bind(kind)
     .fetch_optional(&store.pool)
     .await
-    .ok()??;
-    Some(TaskRow {
-        provider_id: row.get("provider_id"),
-        provider_key_id: row.get("provider_key_id"),
-        model: row.get("model"),
-        upstream_task_id: row.get("upstream_task_id"),
-        endpoint: row.get("endpoint"),
-    })
+    .map_err(|cause| {
+        let message = storage_failure("task lookup unavailable", &cause.to_string());
+        (StatusCode::INTERNAL_SERVER_ERROR, message)
+    })?
+    .ok_or((StatusCode::NOT_FOUND, "unknown task"))
 }
 async fn insert_task(
     store: &Store,
@@ -982,10 +992,10 @@ async fn forward_inner(
     };
     let policy = match state.store.client_policy(client.id).await {
         Ok(policy) => policy,
-        Err(_) => {
+        Err(cause) => {
             return error(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "client policy unavailable",
+                storage_failure("client policy unavailable", &cause),
             );
         }
     };
@@ -999,8 +1009,9 @@ async fn forward_inner(
     let mut task_mappings = Vec::new();
     if let Some(task_id) = &prepared.required_task {
         let kind = if prepared.suno { "suno" } else { "video" };
-        let Some(task) = task_row(&state.store, client.id, task_id, kind).await else {
-            return error(StatusCode::NOT_FOUND, "unknown task");
+        let task = match task_row(&state.store, client.id, task_id, kind).await {
+            Ok(task) => task,
+            Err((status, message)) => return error(status, message),
         };
         let Some(path) = task_poll_path(&prepared.path, &task.upstream_task_id) else {
             return error(
@@ -1013,8 +1024,9 @@ async fn forward_inner(
         pinned = Some(task);
     } else {
         for task_id in &prepared.batch_tasks {
-            let Some(task) = task_row(&state.store, client.id, task_id, "suno").await else {
-                return error(StatusCode::NOT_FOUND, "unknown task");
+            let task = match task_row(&state.store, client.id, task_id, "suno").await {
+                Ok(task) => task,
+                Err((status, message)) => return error(status, message),
             };
             task_mappings.push((task.upstream_task_id.clone(), task_id.clone()));
             if let Some(first) = &pinned {
@@ -1213,6 +1225,9 @@ async fn forward_inner(
     let providers = &snapshot.providers;
     let mut attempts_used = 0;
     let mut quota_error = None;
+    // Other candidates can still serve an unpinned request. Don't turn a
+    // failed lookup into an empty channel or a legacy address fallback.
+    let mut lookup_error;
     // A transient failure elsewhere can start another round. Remember only
     // this request's rejected keys for the same provider, address, model and path.
     let mut rejected_keys = std::collections::HashMap::<_, Vec<i64>>::new();
@@ -1232,6 +1247,9 @@ async fn forward_inner(
             .unwrap_or(snapshot.max_attempts)
     };
     loop {
+        // Every round repeats live lookups. Only a failure in this round
+        // takes precedence over a model quota denial.
+        lookup_error = None;
         let attempts_before_round = attempts_used;
         let mut next_ready = None;
         // Mirror of inference: a round of purely terminal outcomes (every
@@ -1254,13 +1272,17 @@ async fn forward_inner(
             if !provider.protocol.is_openai() {
                 continue;
             }
-            if !state
+            match state
                 .store
-                .provider_allowed(client.id, provider.id)
+                .provider_policy_decision(client.id, provider.id)
                 .await
-                .unwrap_or(false)
             {
-                continue;
+                Ok(Some(true)) => {}
+                Ok(Some(false) | None) => continue,
+                Err(cause) => {
+                    lookup_error = Some(storage_failure("provider policy unavailable", &cause));
+                    continue;
+                }
             }
             // New tasks retain the exact submitting address, even after edits.
             // Legacy rows have no snapshot and retain their key/address lookup.
@@ -1271,10 +1293,15 @@ async fn forward_inner(
                 }],
                 None => match state.store.provider_endpoints(provider.id).await {
                     Ok(addresses) if !addresses.is_empty() => addresses,
-                    _ => vec![crate::store::ProviderEndpoint {
+                    Ok(_) => vec![crate::store::ProviderEndpoint {
                         id: 0,
                         endpoint: provider.endpoint.clone(),
                     }],
+                    Err(cause) => {
+                        lookup_error =
+                            Some(storage_failure("provider endpoints unavailable", &cause));
+                        continue;
+                    }
                 },
             };
             let addresses: Vec<_> = match pinned_key
@@ -1282,11 +1309,15 @@ async fn forward_inner(
                 .filter(|_| pinned.as_ref().is_none_or(|task| task.endpoint.is_none()))
             {
                 Some(key_id) => {
-                    let owner = state
-                        .store
-                        .provider_keys(provider.id)
-                        .await
-                        .unwrap_or_default()
+                    let keys = match state.store.provider_keys(provider.id).await {
+                        Ok(keys) => keys,
+                        Err(cause) => {
+                            lookup_error =
+                                Some(storage_failure("provider keys unavailable", &cause));
+                            continue;
+                        }
+                    };
+                    let owner = keys
                         .into_iter()
                         .find(|key| key.id == *key_id)
                         .and_then(|key| key.endpoint_id);
@@ -1314,18 +1345,15 @@ async fn forward_inner(
                     if max_attempts != 0 && attempts_used >= max_attempts {
                         break 'candidates;
                     }
-                    let (key_id, secret) = match pinned_key {
-                        Some(key_id) => match state
+                    let selected = match pinned_key {
+                        Some(key_id) => state
                             .store
-                            .upstream_key_by_id(provider.id, *key_id, &state.keys)
+                            .find_upstream_key_by_id(provider.id, *key_id, &state.keys)
                             .await
-                        {
-                            Ok(secret) => (*key_id, secret),
-                            Err(_) => continue 'addresses,
-                        },
+                            .map(|secret| secret.map(|secret| (*key_id, secret))),
                         None => {
                             let health = state.key_health.lock().await;
-                            match state
+                            state
                                 .store
                                 .upstream_key_for_attempt_excluding(
                                     provider.id,
@@ -1338,10 +1366,15 @@ async fn forward_inner(
                                     &state.keys,
                                 )
                                 .await
-                            {
-                                Ok(Some(key)) => key,
-                                _ => continue 'addresses,
-                            }
+                        }
+                    };
+                    let (key_id, secret) = match selected {
+                        Ok(Some(key)) => key,
+                        Ok(None) => continue 'addresses,
+                        Err(cause) => {
+                            lookup_error =
+                                Some(storage_failure("provider key unavailable", &cause));
+                            continue 'addresses;
                         }
                     };
                     attempted_keys.push(key_id);
@@ -1802,14 +1835,13 @@ async fn forward_inner(
                         .await;
                     // A local failure after the upstream's 2xx: the binding
                     // is unusable or the charge could not be settled.
-                    let local_failure = binding.err().or_else(|| {
-                        settled.as_ref().err().map(|_| {
-                            (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "request settlement unavailable",
-                            )
-                        })
+                    let settlement_failure = settled.err().map(|cause| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            storage_failure("request settlement unavailable", &cause),
+                        )
                     });
+                    let local_failure = binding.err().or(settlement_failure);
                     let outcome = if local_failure.is_some() {
                         "failed"
                     } else {
@@ -1896,6 +1928,8 @@ async fn forward_inner(
                 }
             }
         }
+        // A lookup error affects the final response, not another candidate's
+        // retry or cooldown. On its own it schedules neither.
         if max_attempts != 0 {
             break;
         }
@@ -1928,15 +1962,24 @@ async fn forward_inner(
             None => break,
         }
     }
-    if let Some(message) = quota_error {
-        let _ = guard.complete("quota_denied", 0, 0, None).await;
-        return error(StatusCode::TOO_MANY_REQUESTS, message);
+    let (outcome, status, message) = if let Some(message) = lookup_error {
+        ("failed", StatusCode::INTERNAL_SERVER_ERROR, message)
+    } else if let Some(message) = quota_error.as_deref() {
+        ("quota_denied", StatusCode::TOO_MANY_REQUESTS, message)
+    } else {
+        (
+            "failed",
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no upstream candidate available",
+        )
+    };
+    if let Err(cause) = guard.complete(outcome, 0, 0, None).await {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            storage_failure("request settlement unavailable", &cause),
+        );
     }
-    let _ = guard.complete("failed", 0, 0, None).await;
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "no upstream candidate available",
-    )
+    error(status, message)
 }
 /// Attempt records are observability: a write failure is logged and the
 /// request continues, exactly like the streaming path. Returning 500 here
