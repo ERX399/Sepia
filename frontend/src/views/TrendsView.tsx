@@ -43,7 +43,7 @@ const trendValue = (row: UsageSeriesRow, metric: TrendMetric) =>
   metric === 'cost' ? costDisplayValue(usageSeriesValue(row, metric)) : usageSeriesValue(row, metric)
 
 export function TrendsView() {
-  const { providers, routes, channelGroups, analytics, refresh, notify } =
+  const { providers, routes, channelGroups, analytics, analyticsPeriod, refresh, notify } =
     useWorkspace()
   const t = useTranslation()
   const locale = useLocale()
@@ -54,15 +54,28 @@ export function TrendsView() {
   const [dimension, setDimension] = useState<UsageDimension>('provider')
   const [trendMetric, setTrendMetric] = useState<TrendMetric>('requests')
   const [seriesAttempt, setSeriesAttempt] = useState(0)
-  const periodLabel = t(analyticsPeriodLabelKey(period))
+  const [analyticsReads, setAnalyticsReads] = useState(0)
+  // The cards, the main chart and the rankings read the shared analytics
+  // snapshot, which belongs to the period it was read for until the read for
+  // the selected one lands. They follow that period, never the selected one,
+  // so a new label never sits above the previous period's numbers. Only a
+  // read still on its way counts as switching: a failed one leaves the
+  // previous snapshot labelled as what it is, with no loading hint.
+  const shownPeriod = analyticsPeriod || period
+  const periodLabel = t(analyticsPeriodLabelKey(shownPeriod))
+  const switching = analyticsReads > 0 && analyticsPeriod !== period
+  const readAnalytics = (next: string) => {
+    setAnalyticsReads(count => count + 1)
+    refresh(next, ['analytics'])
+      .catch((cause) => notify(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setAnalyticsReads(count => count - 1))
+  }
 
   // Aggregate cards read only the analytics domain; never refetch the shared
   // request list with a narrower period — that would silently shrink the
   // Requests page's period-independent history.
   useEffect(() => {
-    refresh('30 days', ['analytics']).catch((cause) =>
-      notify(cause instanceof Error ? cause.message : String(cause)),
-    )
+    readAnalytics('30 days')
   }, [])
 
   // A terminal event may leave the arrival count unchanged. Refresh on each
@@ -75,9 +88,9 @@ export function TrendsView() {
   const seriesRows = series.data?.series ?? []
   const seriesWindow = series.data?.window
 
-  const data = analyticsTrendBuckets(period, analytics.series, new Date(), analytics.window).map((point) => ({
+  const data = analyticsTrendBuckets(shownPeriod, analytics.series, new Date(), analytics.window).map((point) => ({
     ...point,
-    time: chartTimeLabel(point.time, period, locale, undefined, analytics.window?.bucket_seconds),
+    time: chartTimeLabel(point.time, shownPeriod, locale, undefined, analytics.window?.bucket_seconds),
     cost: costDisplayValue(point.cost_micros),
     latency: point.latency_ms === undefined ? undefined : Math.round(point.latency_ms),
   }))
@@ -224,9 +237,7 @@ export function TrendsView() {
                 aria-pressed={period === item}
                 onClick={() => {
                   setPeriod(item)
-                  refresh(item, ['analytics']).catch((cause) =>
-                    notify(cause instanceof Error ? cause.message : String(cause)),
-                  )
+                  readAnalytics(item)
                 }}
               >
                 {t(analyticsPeriodLabelKey(item))}
@@ -236,7 +247,7 @@ export function TrendsView() {
         }
       />
 
-      <dl className="analytics-highlight glass-panel tabular">
+      <dl className="analytics-highlight glass-panel tabular" aria-busy={switching}>
         <div>
           <dt>{t('totalRequests')}</dt>
           <dd>{formatCount(analytics.requests, locale)}</dd>
@@ -288,6 +299,7 @@ export function TrendsView() {
               </h3>
               <p>
                 {periodLabel} {t('acrossProviders')}
+                {switching && <> <span role="status">{t('loading')}</span></>}
               </p>
             </div>
             <span className="chart-unit">
@@ -308,7 +320,10 @@ export function TrendsView() {
           <div className="panel-heading">
             <div>
               <h3>{t('requestsByProvider')}</h3>
-              <p>{periodLabel} · {providers.length.toLocaleString(locale)} {t('providersShort')}</p>
+              <p>
+                {periodLabel} · {providers.length.toLocaleString(locale)} {t('providersShort')}
+                {switching && <> · <span>{t('loading')}</span></>}
+              </p>
             </div>
           </div>
           {activeProviders.length ? (
