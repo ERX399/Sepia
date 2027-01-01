@@ -109,7 +109,7 @@ export function RequestLogCards({
         // and total tokens stay hidden until the terminal row bills them.
         const metrics: { icon: typeof Clock; color: string; text: string; title: string; strong?: string }[] = active
           ? [
-              { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: t('time') },
+              { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: formatRequestDateTime(row.createdAt, locale, undefined, { year: true }) },
               { icon: KeyRound, color: '#f97316', text: row.key, title: t('apiKey') },
               ...(row.clientIp ? [{ icon: Globe, color: '#0ea5e9', text: row.clientIp, title: t('clientIp') }] : []),
               ...(row.firstByteMs !== null ? [{ icon: Zap, color: '#f59e0b', text: `${t('logFirstByte')} ${row.firstByteMs < 1000 ? `${row.firstByteMs}ms` : `${(row.firstByteMs / 1000).toFixed(2)}s`}`, title: t('firstByte') }] : []),
@@ -121,7 +121,7 @@ export function RequestLogCards({
               ...(progress && progress.outputTokens > 0 ? [{ icon: Sigma, color: '#f43f5e', text: `${t('logOutput')} ${number(progress.outputTokens)}`, title: t('logOutput'), strong: 'log-metric-rose' }] : []),
             ]
           : [
-              { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: t('time') },
+              { icon: Clock, color: brandColor, text: formatRequestDateTime(row.createdAt, locale), title: formatRequestDateTime(row.createdAt, locale, undefined, { year: true }) },
               { icon: KeyRound, color: '#f97316', text: row.key, title: t('apiKey') },
               ...(row.clientIp ? [{ icon: Globe, color: '#0ea5e9', text: row.clientIp, title: t('clientIp') }] : []),
               ...(row.firstByteMs !== null ? [{ icon: Zap, color: '#f59e0b', text: `${t('logFirstByte')} ${row.firstByteMs < 1000 ? `${row.firstByteMs}ms` : `${(row.firstByteMs / 1000).toFixed(2)}s`}`, title: t('firstByte') }] : []),

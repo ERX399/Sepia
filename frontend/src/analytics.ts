@@ -112,8 +112,15 @@ export function customRangeError(range: CustomRange): 'bounds' | 'order' | 'span
 
 // Request records span days (retention allows up to 3650 days), so every
 // request surface renders the date with the time: a bare clock time cannot
-// identify a record.
-export function formatRequestDateTime(value: string, locale: string, timeZone?: string) {
+// identify a record. Compact list cells leave the year out and carry the full
+// date in a tooltip; the detail view prints it (`year`), since records from
+// different years would otherwise read the same.
+export function formatRequestDateTime(
+  value: string,
+  locale: string,
+  timeZone?: string,
+  { year = false }: { year?: boolean } = {},
+) {
   const date = new Date(value)
   if (Number.isNaN(date.getTime())) return value
   const options = timeZone ? { timeZone } : {}
@@ -124,7 +131,13 @@ export function formatRequestDateTime(value: string, locale: string, timeZone?: 
     second: '2-digit',
     hour12: false,
   })
-  return `${date.toLocaleDateString(locale, { ...options, month: 'numeric', day: 'numeric' })} ${time}`
+  const day = date.toLocaleDateString(locale, {
+    ...options,
+    ...(year ? { year: 'numeric' } : {}),
+    month: 'numeric',
+    day: 'numeric',
+  })
+  return `${day} ${time}`
 }
 
 /**

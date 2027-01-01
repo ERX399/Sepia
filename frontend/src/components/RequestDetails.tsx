@@ -338,7 +338,7 @@ export function RequestDetails({ request }: { request: RequestRecord }) {
         </div>
         <div>
           <dt>{t('time')}</dt>
-          <dd className="mono tabular">{formatRequestDateTime(request.createdAt, locale)}</dd>
+          <dd className="mono tabular">{formatRequestDateTime(request.createdAt, locale, undefined, { year: true })}</dd>
         </div>
         <div>
           <dt>{t('model')}</dt>
