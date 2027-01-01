@@ -6,7 +6,7 @@
 import { analyticsPeriods, customRangeError, overviewPeriods, providerSeriesBuckets, type CustomRange, type OverviewPeriod, type WindowEcho } from './analytics.ts'
 import { clientFamily, formatCostMicros, formatUsdCents, type KeyUsageRow, type UsageGroup, type UsageMeasures, type UsageSeriesRow } from './usage.ts'
 import { heatmapBuckets } from './overview-heatmap.ts'
-import { displayPrefs, formatChinaCount, formatRmb, type DisplayPrefs } from './display-format.ts'
+import { displayPrefs, formatChinaCount, formatChinaRate, formatRmb, type DisplayPrefs } from './display-format.ts'
 import type { ApiAnalyticsTotals, ApiClientKey, ApiProviderAggregate, ApiProviderSeriesPoint } from './api.ts'
 import type { TranslationKey } from './i18n'
 
@@ -210,10 +210,10 @@ export function formatTokensCompact(value: number, prefs: DisplayPrefs = display
   return prefs.chinaMode ? formatChinaCount(value, prefs) : COMPACT_TOKENS.format(value)
 }
 
-/** A token rate: compact, two decimals (`3.96K`). */
+/** A token rate: compact, two decimals (`3.96K`); China mode keeps the decimals below 万 (`0.25`). */
 export function formatRateCompact(value: number | null, prefs: DisplayPrefs = displayPrefs()): string {
   if (value === null || !Number.isFinite(value)) return NO_READING
-  return prefs.chinaMode ? formatChinaCount(value, prefs) : COMPACT_RATE.format(value)
+  return prefs.chinaMode ? formatChinaRate(value, prefs) : COMPACT_RATE.format(value)
 }
 
 /** A request rate: exact digits, at most three decimals (`0.232`, `14.5`). */
