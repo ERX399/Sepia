@@ -118,10 +118,12 @@ test('a failed read leaves the previous snapshot labelled as its own period, wit
 })
 
 test('a snapshot left by another page is named, not relabelled as the selected period', async t => {
-  // Arriving from an Overview set to "today": the shared analytics is today's
-  // until the trends read for 30 days lands.
-  const view = await setup(t, 'today')
-  assert.match(view.trendSubtitle().children[0], /^dashPeriodToday$/)
+  // Arriving from an Overview set to "all time" that just refreshed: its manual
+  // refresh reads the shared analytics for `all`, and that snapshot is what the
+  // page shows until the trends read for 30 days lands. (A calendar period never
+  // reaches the shared snapshot: the Overview maps it to 30 days there.)
+  const view = await setup(t, 'all')
+  assert.match(view.trendSubtitle().children[0], /^allTime$/)
   assert.equal(view.busy(), true)
   assert.equal(view.loading(), true)
   await view.land('30 days', snapshot(30, 30_000_000))
