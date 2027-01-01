@@ -80,7 +80,12 @@ export function RequestsTable({
                 onClick={() => onSelect(row)}
                 className={`clickable-row ${nested ? 'request-run-item' : ''}`}
               >
-                <td className="request-time muted mono tabular">{formatRequestDateTime(row.createdAt, locale)}</td>
+                <td
+                  className="request-time muted mono tabular"
+                  title={formatRequestDateTime(row.createdAt, locale, undefined, { year: true })}
+                >
+                  {formatRequestDateTime(row.createdAt, locale)}
+                </td>
                 <td className="request-model">
                   <span className="model-name mono">
                     <Bot size={13} />
