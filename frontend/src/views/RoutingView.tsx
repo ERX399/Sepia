@@ -49,6 +49,7 @@ import {
 import { resolveThemeMode, systemPrefersLight } from '../theme'
 import { RouteCards } from '../components/RouteCards'
 import { enabledFirst } from '../management-list'
+import { onEnterCommit } from '../key-events'
 import { type RouteUpdateQueue, type RouteEdit } from '../route-persist'
 
 type ProbeResult = {
@@ -335,12 +336,7 @@ function RouteForm({ route, queue, onClose }: {
               className="field"
               value={patternDraft}
               onChange={(event) => setPatternDraft(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') {
-                  event.preventDefault()
-                  addPattern()
-                }
-              }}
+              onKeyDown={(event) => onEnterCommit(event, addPattern)}
               placeholder={t('patternPlaceholder')}
               aria-label={t('patternPlaceholder')}
             />

@@ -4,6 +4,7 @@ import { act } from 'react'
 import { ApiError, mapProvider, needsEndpointEdit } from './api.ts'
 import * as models from './fetch-models.ts'
 import * as drafts from './key-drafts.ts'
+import * as keyEvents from './key-events.ts'
 import * as rewrite from './rewrite.ts'
 import * as management from './management-list.ts'
 import { completeWorkspaceMutation } from './workspace-data.ts'
@@ -32,7 +33,7 @@ async function mount(t, { overview = false, create = false } = {}) {
   }
   const ui = componentTest(t, workspace, {
     api: { api, ApiError, needsEndpointEdit, providerInput: () => ({}) },
-    'fetch-models': models, 'key-drafts': drafts, rewrite, 'management-list': management,
+    'fetch-models': models, 'key-drafts': drafts, 'key-events': keyEvents, rewrite, 'management-list': management,
     'use-live-read': { useLiveRead: () => ({}) }, nav: { resolveHashPage: () => 'Overview' },
     'self-update': { formatVersion: () => '' },
   })
@@ -180,4 +181,23 @@ test('while a save is in flight, Enter, remove and clear cannot edit the model l
   await act(async () => ui.writes[0].resolve())
   await act(async () => ui.refreshes[0].resolve())
   assert.equal(ui.all('form').length, 0)
+})
+
+test('an Enter that confirms an IME candidate does not add the unfinished text as a model', async t => {
+  // Issue #599: typing `demo-moxing` under an IME, Enter picks the candidate;
+  // the model list must not gain `demo-moxing`. A later plain Enter still adds.
+  const ui = await mount(t)
+  await ui.edit('A')
+  const input = () => ui.one('input', node => node.label === 'modelIdPlaceholder')
+  const models = () => ui.all('button').filter(node => typeof node.label === 'string' && node.label.startsWith('removeModel')).map(node => node.label.slice('removeModel-'.length))
+  assert.deepEqual(models(), ['m'])
+  await act(async () => input().onChange({ target: { value: 'demo-moxing' } }))
+  await act(async () => input().onKeyDown({ key: 'Enter', keyCode: 229, nativeEvent: { isComposing: true }, preventDefault() {} }))
+  assert.deepEqual(models(), ['m'], 'composing Enter must not add')
+  assert.deepEqual(ui.notices, [])
+  // The candidate is confirmed and the text settles; Enter now adds.
+  await act(async () => input().onChange({ target: { value: 'demo-模型' } }))
+  await act(async () => input().onKeyDown({ key: 'Enter', keyCode: 13, nativeEvent: { isComposing: false }, preventDefault() {} }))
+  assert.deepEqual(models(), ['m', 'demo-模型'])
+  assert.deepEqual(ui.notices, ['modelAdded-demo-模型'])
 })
